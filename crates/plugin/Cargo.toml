@@ -1,0 +1,60 @@
+[package]
+name = "vxt-plugin"
+version = "0.1.0"
+description = "VXT Emulator: CLAP and VST3 instrument that runs the user's own V-Synth XT OS package through vxt-engine"
+edition = "2024"
+rust-version = "1.97"
+license = "GPL-3.0-only"
+publish = false
+
+# This crate is its own workspace. nih-plug's `standalone` feature pulls in midir with alsa 0.7,
+# which conflicts with the cpal 0.18 used by the poc frontend in the main workspace (cargo rejects
+# two packages that link the same native library in one resolution). Build it from this folder.
+[workspace]
+members = [".", "xtask"]
+exclude = ["vendor/baseview", "vendor/egui-baseview"]
+resolver = "3"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[[bin]]
+name = "vxt-standalone"
+path = "src/main.rs"
+
+[dependencies]
+log = "0.4"
+# nih-plug is pinned to a commit; the same rev is in Cargo.lock.
+nih_plug = { git = "https://github.com/robbert-vdh/nih-plug", rev = "de421011f41a6d10fc8c7a6084e4f4dee0143683", default-features = false, features = ["vst3", "standalone", "assert_process_allocs"] }
+vxt-engine = { path = "../engine" }
+nih_plug_egui = { git = "https://github.com/robbert-vdh/nih-plug", rev = "de421011f41a6d10fc8c7a6084e4f4dee0143683" }
+rfd = "0.15"
+rubato = "5.1"
+png = "0.17"
+audioadapter-buffers = "5.2"
+# The version epaint already uses; rasterises the chassis labels (src/skin/chassis.rs).
+ab_glyph = "0.2.32"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Per-thread CPU and process rusage for the perf log (see src/threads.rs).
+libc = "0.2"
+mach2 = "0.4"
+
+[dev-dependencies]
+assert_no_alloc = "1.1"
+
+[lints.rust]
+unsafe_code = "allow"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+
+# Vendored copies of the baseview / egui-baseview revisions in Cargo.lock, with the macOS OpenGL
+# context fix (save and restore the host's current CGL context, release the window's GL objects
+# on close). See vendor/README.md and README.md.
+[patch."https://github.com/RustAudio/baseview.git"]
+baseview = { path = "vendor/baseview" }
+
+[patch."https://github.com/BillyDM/egui-baseview.git"]
+egui-baseview = { path = "vendor/egui-baseview" }

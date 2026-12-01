@@ -1,0 +1,1304 @@
+//! Inline code for the common SH-4 instructions: moves, integer ALU, compares, shifts, stack and
+//! displacement loads and stores, the branches with their delay slots, and single-precision FPU
+//! arithmetic, compares, moves and conversions.
+//!
+//! Every inline step has the same effect as [`sh4::Cpu::step_at`] on that step: the registers,
+//! the T bit, FPU registers and FPUL, memory, `pc`, `cur_pc`, `in_slot`, `retired`, and the run
+//! totals (`cycles`, `steps`, `last_pc`) all end with the values the interpreter gives. A memory
+//! access is inline only when the address is aligned and lies in a RAM bank, and a store only when
+//! its page holds no compiled code. These checks come before any effect of the step, so when one
+//! fails the step runs through the helper from the start, as it would have without inlining.
+//! Anything else (MMIO, flash, P4, misalignment, exceptions, double precision, system and other
+//! instructions) is the helper.
+//!
+//! The block key fixes FPSCR.PR, SZ and FR, and FPSCR.FD, so the FPU code is specialised at
+//! compile time for the visible register bank and single precision. FPSCR.DN is not in the key:
+//! it is read at run time for the denormal flush, as the interpreter does.
+
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+use cranelift_codegen::ir::immediates::Ieee32;
+use cranelift_codegen::ir::{Block, FuncRef, InstBuilder, MemFlagsData, Type, Value, types};
+use cranelift_frontend::{FunctionBuilder, Variable};
+use sh4::cpu::jit_layout as cpu_off;
+use sh4::decode::{Op, d4, decode, m, n, s8imm, s12, u8imm};
+use std::mem::offset_of;
+
+use crate::Key;
+use crate::discover::StepInfo;
+use crate::footprint::Footprint;
+use crate::regcache::{Consts, Reg, RegCache};
+use crate::runtime::BlockCtx;
+
+/// What the block key lets the inline code assume about the CPU.
+#[derive(Clone, Copy, Debug)]
+#[allow(clippy::struct_excessive_bools, reason = "one flag per key bit the code depends on")]
+pub struct Mode {
+    /// The visible FR bank (FPSCR.FR).
+    pub bank: usize,
+    /// FPU instructions may run inline: FPU enabled and single precision (FPSCR.PR = 0).
+    pub fpu: bool,
+    /// The FMOV family may run inline: `fpu` and FPSCR.SZ = 0.
+    pub fmov: bool,
+    /// FPSCR.DN: denormal inputs and results are flushed to zero.
+    pub dn: bool,
+    /// SR.FD: the FPU is disabled (FPU instructions raise).
+    pub fd: bool,
+    /// SR.MD: privileged mode (privileged instructions do not raise).
+    pub md: bool,
+}
+
+impl Mode {
+    /// The mode of a block key.
+    #[must_use]
+    pub fn of(key: Key) -> Self {
+        let bits = key.bits();
+        let (pr, sz, fr, fd) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0);
+        Self {
+            bank: usize::from(fr),
+            fpu: !fd && !pr,
+            fmov: !fd && !pr && !sz,
+            dn: bits & 0x40 != 0,
+            fd,
+            md: bits & 0x20 != 0,
+        }
+    }
+}
+
+/// What an inline step does.
+#[derive(Clone, Copy, Debug)]
+pub enum Plan {
+    /// One instruction that is not a branch.
+    Simple(Op),
+    /// A branch: non-delayed (`slot == None`), or delayed with the slot's instruction.
+    Branch { op: Op, slot: Option<Op> },
+}
+
+/// Integer instructions without a memory access that the inline emitter handles.
+const fn is_int_simple(op: Op) -> bool {
+    matches!(
+        op,
+        Op::Nop
+            | Op::MovRR
+            | Op::MovI
+            | Op::AddI
+            | Op::Add
+            | Op::Sub
+            | Op::And
+            | Op::Or
+            | Op::Xor
+            | Op::Not
+            | Op::Tst
+            | Op::CmpEq
+            | Op::CmpEqI
+            | Op::CmpHi
+            | Op::CmpGe
+            | Op::CmpGt
+            | Op::CmpPz
+            | Op::CmpPl
+            | Op::Shll
+            | Op::Shlr
+            | Op::Shar
+            | Op::Shll2
+            | Op::Shll8
+            | Op::Shlr2
+            | Op::Shlr8
+            | Op::Dt
+            | Op::ExtsB
+            | Op::ExtsW
+            | Op::ExtuB
+            | Op::ExtuW
+            | Op::SwapB
+            | Op::SwapW
+            | Op::Xtrct
+            | Op::AndI
+            | Op::OrI
+            | Op::XorI
+            | Op::Mova
+            | Op::Shad
+            | Op::Shld
+    )
+}
+
+/// Integer instructions with one memory access (inline when the access is plain RAM): the longword
+/// forms, the byte and word forms, the R0-indexed and GBR-relative forms, and the system-register
+/// `.L` moves that touch MACH, MACL, GBR.
+const fn is_int_mem(op: Op) -> bool {
+    matches!(
+        op,
+        Op::MovLPc
+            | Op::MovWPc
+            | Op::MovLLoad
+            | Op::MovLStore
+            | Op::MovLPush
+            | Op::MovLPop
+            | Op::LdsLPr
+            | Op::StsLPr
+            | Op::MovLLoadDisp
+            | Op::MovLStoreDisp
+            | Op::MovLLoadR0
+            | Op::MovLStoreR0
+            | Op::MovLLoadGbr
+            | Op::MovLStoreGbr
+            | Op::MovBLoad
+            | Op::MovWLoad
+            | Op::MovBLoadDisp
+            | Op::MovWLoadDisp
+            | Op::MovBLoadR0
+            | Op::MovWLoadR0
+            | Op::MovBLoadGbr
+            | Op::MovWLoadGbr
+            | Op::MovBStore
+            | Op::MovWStore
+            | Op::MovBStoreDisp
+            | Op::MovWStoreDisp
+            | Op::MovBStoreR0
+            | Op::MovWStoreR0
+            | Op::MovBStoreGbr
+            | Op::MovWStoreGbr
+            | Op::MovBPush
+            | Op::MovWPush
+            | Op::MovBPop
+            | Op::MovWPop
+            | Op::LdsLMach
+            | Op::LdsLMacl
+            | Op::StsLMach
+            | Op::StsLMacl
+            | Op::LdcLGbr
+            | Op::StcLGbr
+    )
+}
+
+/// Memory forms of the system moves that only exist in privileged mode (user mode raises).
+const fn is_priv_mem(op: Op) -> bool {
+    matches!(
+        op,
+        Op::LdcLSsr
+            | Op::LdcLSpc
+            | Op::LdcLVbr
+            | Op::LdcLDbr
+            | Op::StcLSsr
+            | Op::StcLSpc
+            | Op::StcLVbr
+            | Op::StcLDbr
+            | Op::StcLSgr
+    )
+}
+
+/// FPSCR and FPUL memory and register forms. They are FPU instructions, so they raise when SR.FD is set.
+const fn is_fpu_sys(op: Op) -> bool {
+    matches!(op, Op::LdsFpscr | Op::StsFpscr | Op::LdsLFpscr | Op::StsLFpscr | Op::LdsLFpul | Op::StsLFpul)
+}
+
+/// FPU instructions without a memory access, in single precision with the FPU enabled.
+const fn is_fpu_simple(op: Op) -> bool {
+    matches!(
+        op,
+        Op::Fadd
+            | Op::Fsub
+            | Op::Fmul
+            | Op::Fmac
+            | Op::FcmpEq
+            | Op::FcmpGt
+            | Op::Fabs
+            | Op::Fneg
+            | Op::Fldi0
+            | Op::Fldi1
+            | Op::Flds
+            | Op::Fsts
+            | Op::Float
+            | Op::Ftrc
+            | Op::LdsFpul
+            | Op::StsFpul
+    )
+}
+
+/// FMOV-family instructions (single precision, 4-byte accesses).
+const fn is_fpu_mem(op: Op) -> bool {
+    matches!(op, Op::FmovLoad | Op::FmovStore | Op::FmovPop | Op::FmovPush | Op::FmovLoadR0 | Op::FmovStoreR0)
+}
+
+/// Whether the inline emitter runs `op` in this mode.
+fn supported(op: Op, mode: Mode) -> bool {
+    is_int_simple(op)
+        || is_int_mem(op)
+        || (mode.md && (is_priv_mem(op) || op == Op::StcSr))
+        || (!mode.fd && is_fpu_sys(op))
+        || (mode.fpu && is_fpu_simple(op))
+        || (mode.fmov && (is_fpu_mem(op) || op == Op::Fmov))
+}
+
+/// Plan for a step, or `None` when the helper must run it.
+#[must_use]
+pub fn plan(step: StepInfo, key: Key) -> Option<Plan> {
+    let mode = Mode::of(key);
+    let op = decode(step.raw);
+    // FRCHG and FSCHG toggle FPSCR in memory and do not depend on the FPU mode. In a FD block
+    // they raise the FPU-disabled exception, which the helper gives.
+    if matches!(op, Op::Frchg | Op::Fschg) {
+        return (!key.fpu_disabled()).then_some(Plan::Simple(op));
+    }
+    if supported(op, mode) {
+        return Some(Plan::Simple(op));
+    }
+    // A delay slot that writes FPSCR changes the key of the block's successor, so it stays a
+    // helper step (the block ends after it, as it does for the step itself).
+    let slot_ok = |slot: Op| supported(slot, mode) && !matches!(slot, Op::LdsFpscr | Op::LdsLFpscr);
+    match op {
+        Op::Bt | Op::Bf => Some(Plan::Branch { op, slot: None }),
+        Op::BtS | Op::BfS | Op::Bra | Op::Bsr | Op::Jmp | Op::Jsr | Op::Rts => {
+            let slot = decode(step.slot);
+            slot_ok(slot).then_some(Plan::Branch { op, slot: Some(slot) })
+        }
+        _ => None,
+    }
+}
+
+/// Field offsets of the context and the CPU, as the generated code uses them.
+mod off {
+    use super::{BlockCtx, offset_of};
+
+    pub const CTX_CYCLES: i32 = offset_of!(BlockCtx, cycles) as i32;
+    pub const CTX_STEPS: i32 = offset_of!(BlockCtx, steps) as i32;
+    pub const CTX_LAST_PC: i32 = offset_of!(BlockCtx, last_pc) as i32;
+    pub const FPSCR: i32 = offset_of!(sh4::Cpu, fpscr) as i32;
+}
+
+/// The run state a block keeps in Cranelift variables: the run's totals (`cycles`, `steps`,
+/// `last_pc` in the context) and the CPU's retirement and PC fields. The variables are the
+/// authority while the block runs. They are written back ([`Vars::store`]) before a helper call
+/// (which reads and writes the same fields), before a chain, and before the block returns, and
+/// read back ([`Vars::load`]) after a helper call and at block entry.
+#[derive(Clone, Copy)]
+pub struct Vars {
+    /// Cycles of the completed steps of the run (`BlockCtx::cycles`).
+    pub cycles: Variable,
+    /// Completed steps of the run (`BlockCtx::steps`).
+    pub steps: Variable,
+    /// PC of the last completed step (`BlockCtx::last_pc`).
+    pub last_pc: Variable,
+    /// `Cpu::retired`.
+    pub retired: Variable,
+    /// `Cpu::pc`.
+    pub pc: Variable,
+    /// `Cpu::cur_pc`.
+    pub cur_pc: Variable,
+    /// `Cpu::in_slot`.
+    pub in_slot: Variable,
+}
+
+impl Vars {
+    /// Declare the variables in `b`. Call once per block, before any use.
+    pub fn declare(b: &mut FunctionBuilder) -> Self {
+        Self {
+            cycles: b.declare_var(types::I64),
+            steps: b.declare_var(types::I64),
+            last_pc: b.declare_var(types::I32),
+            retired: b.declare_var(types::I64),
+            pc: b.declare_var(types::I32),
+            cur_pc: b.declare_var(types::I32),
+            in_slot: b.declare_var(types::I8),
+        }
+    }
+
+    /// Define every variable from the context and the CPU (`cpu` is the function's CPU pointer).
+    pub fn load(self, b: &mut FunctionBuilder, ctx: Value, cpu: Value) {
+        let trusted = MemFlagsData::trusted();
+        let v = b.ins().load(types::I64, trusted, ctx, off::CTX_CYCLES);
+        b.def_var(self.cycles, v);
+        let v = b.ins().load(types::I64, trusted, ctx, off::CTX_STEPS);
+        b.def_var(self.steps, v);
+        let v = b.ins().load(types::I32, trusted, ctx, off::CTX_LAST_PC);
+        b.def_var(self.last_pc, v);
+        let v = b.ins().load(types::I64, trusted, cpu, cpu_off::RETIRED as i32);
+        b.def_var(self.retired, v);
+        let v = b.ins().load(types::I32, trusted, cpu, cpu_off::PC as i32);
+        b.def_var(self.pc, v);
+        let v = b.ins().load(types::I32, trusted, cpu, cpu_off::CUR_PC as i32);
+        b.def_var(self.cur_pc, v);
+        let v = b.ins().load(types::I8, trusted, cpu, cpu_off::IN_SLOT as i32);
+        b.def_var(self.in_slot, v);
+    }
+
+    /// Write every variable to the context and the CPU.
+    pub fn store(self, b: &mut FunctionBuilder, ctx: Value, cpu: Value) {
+        let trusted = MemFlagsData::trusted();
+        let v = b.use_var(self.cycles);
+        b.ins().store(trusted, v, ctx, off::CTX_CYCLES);
+        let v = b.use_var(self.steps);
+        b.ins().store(trusted, v, ctx, off::CTX_STEPS);
+        let v = b.use_var(self.last_pc);
+        b.ins().store(trusted, v, ctx, off::CTX_LAST_PC);
+        let v = b.use_var(self.retired);
+        b.ins().store(trusted, v, cpu, cpu_off::RETIRED as i32);
+        let v = b.use_var(self.pc);
+        b.ins().store(trusted, v, cpu, cpu_off::PC as i32);
+        let v = b.use_var(self.cur_pc);
+        b.ins().store(trusted, v, cpu, cpu_off::CUR_PC as i32);
+        let v = b.use_var(self.in_slot);
+        b.ins().store(trusted, v, cpu, cpu_off::IN_SLOT as i32);
+    }
+}
+
+/// A memory access of an inline step: the guest address and whether it is a store.
+#[derive(Clone, Copy)]
+struct Access {
+    addr: Value,
+    write: bool,
+    /// Bytes accessed: 1, 2 or 4.
+    width: u8,
+}
+
+/// Emits the inline code for the steps of one block; the helper handles the rest.
+pub struct InlineEmitter {
+    /// The block's run state variables.
+    pub vars: Vars,
+    /// The step helper, called for steps the inline code does not handle.
+    pub helper: FuncRef,
+    /// The block's key: it fixes the FPU mode and the register bank.
+    pub key: Key,
+    /// The cached guest registers (see [`RegCache`]).
+    pub regs: RegCache,
+}
+
+impl InlineEmitter {
+    /// Emit one step. Returns the packed `(cycles << 1) | exit` value.
+    pub fn emit(&mut self, b: &mut FunctionBuilder, ctx: Value, step: StepInfo) -> Value {
+        let v = self.vars;
+        let mode = Mode::of(self.key);
+        let fp = Footprint::of_step(step, self.key);
+        let Some(plan) = plan(step, self.key) else {
+            return helper_call(b, ctx, self.helper, v, &mut self.regs, step.pc, fp);
+        };
+        let helper = self.helper;
+        let rc = &mut self.regs;
+        let next_pc = step.pc.wrapping_add(2);
+        match plan {
+            Plan::Simple(op) => {
+                let access = mem_access(b, rc, op, step.pc, step.raw);
+                with_access(b, ctx, access, helper, step.pc, fp, v, rc, |b, rc, ptr| {
+                    effect(b, rc, op, step.raw, step.pc, ptr, mode);
+                    finish(b, v, next_pc, step.pc, false, 1, 1, step.pc);
+                })
+            }
+            Plan::Branch { op, slot: None } => {
+                // BT/BF: taken jumps to the target, not taken falls through; one cycle either way.
+                let t = t_bit(b, rc);
+                let taken = if op == Op::Bt { t } else { b.ins().bxor_imm_u(t, 1) };
+                let target = b.ins().iconst(types::I32, i64::from(branch_target(step.pc, step.raw, false)));
+                let fall = b.ins().iconst(types::I32, i64::from(next_pc));
+                let pc_next = b.ins().select(taken, target, fall);
+                finish_dyn(b, v, pc_next, step.pc, false, 1, 1, step.pc);
+                b.ins().iconst(types::I32, 0)
+            }
+            Plan::Branch { op: op @ (Op::BtS | Op::BfS), slot: Some(slot) } => {
+                cond_slot(b, ctx, helper, rc, v, fp, step, op, slot, mode)
+            }
+            Plan::Branch { op, slot: Some(slot) } => {
+                // Unconditional delayed branch. Its target is read before the slot runs.
+                let slot_pc = next_pc;
+                let slot_access = mem_access(b, rc, slot, slot_pc, step.slot);
+                with_access(b, ctx, slot_access, helper, step.pc, fp, v, rc, |b, rc, ptr| {
+                    let target = unconditional_target(b, rc, op, step.pc, step.raw);
+                    if matches!(op, Op::Bsr | Op::Jsr) {
+                        let link = b.ins().iconst(types::I32, i64::from(step.pc.wrapping_add(4)));
+                        rc.set(b, Reg::PR, link);
+                    }
+                    effect(b, rc, slot, step.slot, slot_pc, ptr, mode);
+                    finish_dyn(b, v, target, slot_pc, true, 2, 2, step.pc);
+                })
+            }
+        }
+    }
+}
+
+/// The branch target of a PC-relative branch: `pc + 4 + disp * 2` for BT/BF/S forms and
+/// `pc + 4 + disp12 * 2` for BRA/BSR (delayed), both relative to the branch's own PC.
+pub(crate) const fn branch_target(pc: u32, raw: u16, long: bool) -> u32 {
+    if long {
+        pc.wrapping_add(4).wrapping_add(s12(raw).wrapping_mul(2))
+    } else {
+        pc.wrapping_add(4).wrapping_add(s8imm(raw).wrapping_mul(2))
+    }
+}
+
+/// The T bit as a 0/1 `i32` value.
+fn t_bit(b: &mut FunctionBuilder, rc: &mut RegCache) -> Value {
+    rc.get(b, Reg::T)
+}
+
+/// The target of an unconditional delayed branch, read before the slot runs.
+fn unconditional_target(b: &mut FunctionBuilder, rc: &mut RegCache, op: Op, pc: u32, raw: u16) -> Value {
+    match op {
+        Op::Bra | Op::Bsr => b.ins().iconst(types::I32, i64::from(branch_target(pc, raw, true))),
+        Op::Jmp | Op::Jsr => reg(b, rc, n(raw)),
+        Op::Rts => rc.get(b, Reg::PR),
+        _ => unreachable!("not an unconditional delayed branch: {op:?}"),
+    }
+}
+
+/// BT/S and BF/S: when taken, the branch and its slot run in this step (2 cycles); when not taken,
+/// the step is the branch alone (1 cycle) and the slot is the next step. The slot may access memory:
+/// when that access is not plain RAM, the whole step runs on the helper, which takes the same branch
+/// (T has not changed) and runs the slot.
+#[allow(clippy::too_many_arguments, reason = "the step's context, one value each")]
+fn cond_slot(
+    b: &mut FunctionBuilder,
+    ctx: Value,
+    helper: FuncRef,
+    rc: &mut RegCache,
+    v: Vars,
+    fp: Footprint,
+    step: StepInfo,
+    op: Op,
+    slot: Op,
+    mode: Mode,
+) -> Value {
+    let t = t_bit(b, rc);
+    let taken_flag = if op == Op::BtS { t } else { b.ins().bxor_imm_u(t, 1) };
+    let taken = b.create_block();
+    let not_taken = b.create_block();
+    let end = b.create_block();
+    b.append_block_param(end, types::I32);
+    b.ins().brif(taken_flag, taken, &[], not_taken, &[]);
+
+    let before = rc.unflushed_mask();
+    b.switch_to_block(taken);
+    let slot_pc = step.pc.wrapping_add(2);
+    let access = mem_access(b, rc, slot, slot_pc, step.slot);
+    let packed = with_access(b, ctx, access, helper, step.pc, fp, v, rc, |b, rc, ptr| {
+        let target = b.ins().iconst(types::I32, i64::from(branch_target(step.pc, step.raw, false)));
+        effect(b, rc, slot, step.slot, slot_pc, ptr, mode);
+        finish_dyn(b, v, target, slot_pc, true, 2, 2, step.pc);
+    });
+    let taken_mask = rc.unflushed_mask();
+    b.ins().jump(end, &[packed.into()]);
+
+    b.switch_to_block(not_taken);
+    rc.set_unflushed_mask(before);
+    let next = b.ins().iconst(types::I32, i64::from(step.pc.wrapping_add(2)));
+    finish_dyn(b, v, next, step.pc, false, 1, 1, step.pc);
+    let zero = b.ins().iconst(types::I32, 0);
+    b.ins().jump(end, &[zero.into()]);
+
+    b.switch_to_block(end);
+    rc.set_unflushed_mask(taken_mask & before);
+    b.block_params(end)[0]
+}
+
+/// Bytes a memory operation of `op` accesses: 1, 2 or 4.
+const fn mem_width(op: Op) -> u8 {
+    match op {
+        Op::MovBLoad
+        | Op::MovBLoadDisp
+        | Op::MovBLoadR0
+        | Op::MovBLoadGbr
+        | Op::MovBStore
+        | Op::MovBStoreDisp
+        | Op::MovBStoreR0
+        | Op::MovBStoreGbr
+        | Op::MovBPush
+        | Op::MovBPop => 1,
+        Op::MovWPc
+        | Op::MovWLoad
+        | Op::MovWLoadDisp
+        | Op::MovWLoadR0
+        | Op::MovWLoadGbr
+        | Op::MovWStore
+        | Op::MovWStoreDisp
+        | Op::MovWStoreR0
+        | Op::MovWStoreGbr
+        | Op::MovWPush
+        | Op::MovWPop => 2,
+        _ => 4,
+    }
+}
+
+/// The Cranelift type of a `width`-byte memory value.
+const fn mem_ty(width: u8) -> Type {
+    match width {
+        1 => types::I8,
+        2 => types::I16,
+        _ => types::I32,
+    }
+}
+
+/// Load a `width`-byte value from `ptr`, sign-extended to I32.
+fn load_sx(b: &mut FunctionBuilder, ptr: Value, width: u8) -> Value {
+    let v = b.ins().load(mem_ty(width), MemFlagsData::trusted(), ptr, 0);
+    if width == 4 { v } else { b.ins().sextend(types::I32, v) }
+}
+
+/// Store the low `width` bytes of the I32 value `v` to `ptr`.
+fn store_w(b: &mut FunctionBuilder, ptr: Value, width: u8, v: Value) {
+    let x = if width == 4 { v } else { b.ins().ireduce(mem_ty(width), v) };
+    b.ins().store(MemFlagsData::trusted(), x, ptr, 0);
+}
+
+/// The address `GBR + offset`, with GBR read from the CPU (GBR is not cached).
+fn gbr_addr(b: &mut FunctionBuilder, rc: &RegCache, offset: i64) -> Value {
+    let gbr = b.ins().load(types::I32, MemFlagsData::trusted(), rc.k.cpu, offset_of!(sh4::Cpu, gbr) as i32);
+    b.ins().iadd_imm_u(gbr, offset)
+}
+
+/// Offset in `Cpu` of the field a memory-form system move reads or writes.
+fn sys_field(op: Op) -> i32 {
+    (match op {
+        Op::LdcLGbr | Op::StcLGbr => offset_of!(sh4::Cpu, gbr),
+        Op::LdcLVbr | Op::StcLVbr => offset_of!(sh4::Cpu, vbr),
+        Op::LdcLSsr | Op::StcLSsr => offset_of!(sh4::Cpu, ssr),
+        Op::LdcLSpc | Op::StcLSpc => offset_of!(sh4::Cpu, spc),
+        Op::LdcLDbr | Op::StcLDbr => offset_of!(sh4::Cpu, dbr),
+        Op::StcLSgr => offset_of!(sh4::Cpu, sgr),
+        Op::LdsLMach | Op::StsLMach => offset_of!(sh4::Cpu, mach),
+        Op::LdsLMacl | Op::StsLMacl => offset_of!(sh4::Cpu, macl),
+        _ => unreachable!("not a system memory move: {op:?}"),
+    }) as i32
+}
+
+/// Memory access of an instruction, if it has one; its address from the registers and the FPU
+/// bank as they are before the instruction. `pc` is the instruction's own PC (PC-relative forms).
+fn mem_access(b: &mut FunctionBuilder, rc: &mut RegCache, op: Op, pc: u32, raw: u16) -> Option<Access> {
+    let (ni, mi) = (n(raw), m(raw));
+    let width = mem_width(op);
+    let imm = u8imm(raw);
+    // GBR forms scale the displacement by the access width; the R0 forms are not scaled.
+    let scaled = i64::from(imm) * i64::from(width);
+    let disp = i64::from(d4(raw)) * i64::from(width);
+    let (addr, write) = match op {
+        Op::MovLPc => {
+            let a = (pc & !3).wrapping_add(4).wrapping_add(imm * 4);
+            (b.ins().iconst(types::I32, i64::from(a)), false)
+        }
+        Op::MovWPc => {
+            let a = pc.wrapping_add(4).wrapping_add(imm * 2);
+            (b.ins().iconst(types::I32, i64::from(a)), false)
+        }
+        Op::MovLLoad | Op::MovBLoad | Op::MovWLoad | Op::MovLPop | Op::MovBPop | Op::MovWPop | Op::FmovPop | Op::FmovLoad => {
+            (reg(b, rc, mi), false)
+        }
+        Op::MovLLoadDisp | Op::MovBLoadDisp | Op::MovWLoadDisp => {
+            let base = reg(b, rc, mi);
+            (b.ins().iadd_imm_u(base, disp), false)
+        }
+        Op::MovLLoadR0 | Op::MovBLoadR0 | Op::MovWLoadR0 | Op::FmovLoadR0 => {
+            let r0 = reg(b, rc, 0);
+            let rm = reg(b, rc, mi);
+            (b.ins().iadd(r0, rm), false)
+        }
+        Op::MovLLoadGbr | Op::MovBLoadGbr | Op::MovWLoadGbr => (gbr_addr(b, rc, scaled), false),
+        Op::MovLStore | Op::MovBStore | Op::MovWStore | Op::FmovStore => (reg(b, rc, ni), true),
+        Op::MovLStoreDisp => {
+            let base = reg(b, rc, ni);
+            (b.ins().iadd_imm_u(base, disp), true)
+        }
+        Op::MovBStoreDisp | Op::MovWStoreDisp => {
+            let base = reg(b, rc, mi);
+            (b.ins().iadd_imm_u(base, disp), true)
+        }
+        Op::MovLStoreR0 | Op::MovBStoreR0 | Op::MovWStoreR0 | Op::FmovStoreR0 => {
+            let r0 = reg(b, rc, 0);
+            let rn = reg(b, rc, ni);
+            (b.ins().iadd(r0, rn), true)
+        }
+        Op::MovLStoreGbr | Op::MovBStoreGbr | Op::MovWStoreGbr => (gbr_addr(b, rc, scaled), true),
+        Op::MovLPush | Op::MovBPush | Op::MovWPush | Op::StsLPr | Op::FmovPush => {
+            let base = reg(b, rc, ni);
+            (b.ins().iadd_imm_u(base, -i64::from(width)), true)
+        }
+        Op::LdsLPr
+        | Op::LdsLMach
+        | Op::LdsLMacl
+        | Op::LdcLGbr
+        | Op::LdsLFpul
+        | Op::LdsLFpscr
+        | Op::LdcLSsr
+        | Op::LdcLSpc
+        | Op::LdcLVbr
+        | Op::LdcLDbr => (reg(b, rc, ni), false),
+        Op::StsLMach
+        | Op::StsLMacl
+        | Op::StcLGbr
+        | Op::StcLSsr
+        | Op::StcLSpc
+        | Op::StcLVbr
+        | Op::StcLDbr
+        | Op::StcLSgr
+        | Op::StsLFpul
+        | Op::StsLFpscr => {
+            let base = reg(b, rc, ni);
+            (b.ins().iadd_imm_u(base, -4), true)
+        }
+        _ => return None,
+    };
+    Some(Access { addr, write, width })
+}
+
+/// Run `body` once the access (if any) is known to be plain RAM. Without an access the body runs
+/// in the current block. With one, a failed check branches to the helper, and `body` gets the host
+/// pointer of the access; the returned value is the step's packed result.
+#[allow(clippy::too_many_arguments, reason = "the step's context, one value each")]
+fn with_access(
+    b: &mut FunctionBuilder,
+    ctx: Value,
+    access: Option<Access>,
+    helper: FuncRef,
+    pc: u32,
+    fp: Footprint,
+    v: Vars,
+    rc: &mut RegCache,
+    body: impl FnOnce(&mut FunctionBuilder, &mut RegCache, Option<Value>),
+) -> Value {
+    let Some(access) = access else {
+        body(b, rc, None);
+        return b.ins().iconst(types::I32, 0);
+    };
+    let slow = b.create_block();
+    let join = b.create_block();
+    b.append_block_param(join, types::I32);
+    let before = rc.unflushed_mask();
+    let ptr = check_ram(b, rc.k, access, slow);
+    body(b, rc, Some(ptr));
+    let fast = rc.unflushed_mask();
+    let zero = b.ins().iconst(types::I32, 0);
+    b.ins().jump(join, &[zero.into()]);
+
+    b.switch_to_block(slow);
+    rc.set_unflushed_mask(before);
+    let packed = helper_call(b, ctx, helper, v, rc, pc, fp);
+    let slow_mask = rc.unflushed_mask();
+    b.ins().jump(join, &[packed.into()]);
+
+    b.switch_to_block(join);
+    rc.set_unflushed_mask(fast & slow_mask);
+    b.block_params(join)[0]
+}
+
+/// Check that an access is aligned, lies in a RAM bank, and (for a store) that its page holds no
+/// compiled code. Leaves the builder in the block where the access may proceed, and returns the
+/// host pointer of the access. Any failed check branches to `slow`.
+///
+/// The bank is found in the run's RAM map (`BlockCtx::ram_map`, whose entries are the function's
+/// invariant `k.ram_map`): one load from the 16 MiB chunk of the address. A null entry (P4, a chunk
+/// that is not RAM, or a part of a bank that is not a whole chunk) fails the check, and the helper
+/// then does the access exactly as the interpreter does. The code-page bitmap is also an entry
+/// invariant (`k`), not reloaded per access.
+fn check_ram(b: &mut FunctionBuilder, k: Consts, access: Access, slow: Block) -> Value {
+    let trusted = MemFlagsData::trusted();
+    let addr = access.addr;
+    let chunk = b.ins().ushr_imm_u(addr, 24);
+    let chunk = b.ins().uextend(types::I64, chunk);
+    let entry = b.ins().ishl_imm_u(chunk, 3);
+    let entry = b.ins().iadd(k.ram_map, entry);
+    let host = b.ins().load(types::I64, trusted, entry, 0);
+    let within = b.ins().band_imm_u(addr, 0x00FF_FFFF);
+    let within = b.ins().uextend(types::I64, within);
+    let ptr = b.ins().iadd(host, within);
+
+    // Two branches rather than one test of both: a null entry, then (for a word or longword) the
+    // alignment. A byte is always aligned.
+    let proceed = b.create_block();
+    if access.width > 1 {
+        let aligned_check = b.create_block();
+        b.ins().brif(host, aligned_check, &[], slow, &[]);
+        b.switch_to_block(aligned_check);
+        let low = b.ins().band_imm_u(addr, i64::from(access.width) - 1);
+        let aligned = b.ins().icmp_imm_u(IntCC::Equal, low, 0);
+        b.ins().brif(aligned, proceed, &[], slow, &[]);
+    } else {
+        b.ins().brif(host, proceed, &[], slow, &[]);
+    }
+    b.switch_to_block(proceed);
+    if access.write {
+        // The code-page bit of the access's page must be clear.
+        let phys = b.ins().band_imm_u(addr, 0x1FFF_FFFF);
+        let word = b.ins().ushr_imm_u(phys, 18);
+        let word64 = b.ins().uextend(types::I64, word);
+        let byte = b.ins().ishl_imm_u(word64, 3);
+        let slot_addr = b.ins().iadd(k.code_bits, byte);
+        let word_val = b.ins().load(types::I64, trusted, slot_addr, 0);
+        let shift = b.ins().ushr_imm_u(phys, 12);
+        let shift = b.ins().band_imm_u(shift, 63);
+        let shift64 = b.ins().uextend(types::I64, shift);
+        let shifted = b.ins().ushr(word_val, shift64);
+        let code = b.ins().band_imm_u(shifted, 1);
+        let clean = b.create_block();
+        b.ins().brif(code, slow, &[], clean, &[]);
+        b.switch_to_block(clean);
+    }
+    ptr
+}
+
+/// Call the step helper for the step at `pc`, whose registers are `fp`; returns its packed result.
+/// Before the call the dirty registers the step may read or write, and the run state, go to
+/// memory. After it, the run state and the held registers the step may write are read back (see
+/// `footprint`).
+fn helper_call(b: &mut FunctionBuilder, ctx: Value, helper: FuncRef, v: Vars, rc: &mut RegCache, pc: u32, fp: Footprint) -> Value {
+    rc.flush_regs(b, fp.read | fp.write);
+    v.store(b, ctx, rc.k.cpu);
+    let pc = b.ins().iconst(types::I32, i64::from(pc));
+    let call = b.ins().call(helper, &[ctx, pc]);
+    let packed = b.inst_results(call)[0];
+    v.load(b, ctx, rc.k.cpu);
+    rc.reload_regs(b, fp.write);
+    rc.forget(fp.write);
+    packed
+}
+
+/// Read guest register `i`.
+fn reg(b: &mut FunctionBuilder, rc: &mut RegCache, i: usize) -> Value {
+    rc.get(b, Reg::r(i))
+}
+
+/// Write guest register `i`.
+fn set_reg(b: &mut FunctionBuilder, rc: &mut RegCache, i: usize, v: Value) {
+    rc.set(b, Reg::r(i), v);
+}
+
+/// Raw bits of FR`i` in `bank`.
+fn load_fr(b: &mut FunctionBuilder, rc: &mut RegCache, bank: usize, i: usize) -> Value {
+    rc.get(b, Reg::fr(bank, i))
+}
+
+/// Store raw bits to FR`i` in `bank`, whose value is not known to be unaffected by the flush.
+fn store_fr(b: &mut FunctionBuilder, rc: &mut RegCache, bank: usize, i: usize, v: Value) {
+    rc.set(b, Reg::fr(bank, i), v);
+    rc.set_unflushed(Reg::fr(bank, i), false);
+}
+
+/// Toggle the FPSCR bit `bit` in memory (FRCHG, FSCHG). FPSCR is not cached: it is read only by
+/// the helpers and by the key, which the block does not change inside a step.
+fn toggle_fpscr(b: &mut FunctionBuilder, cpu: Value, bit: u32) {
+    let v = b.ins().load(types::I32, MemFlagsData::trusted(), cpu, off::FPSCR);
+    let v = b.ins().bxor_imm_u(v, i64::from(bit));
+    b.ins().store(MemFlagsData::trusted(), v, cpu, off::FPSCR);
+}
+
+/// Set the T bit from an `i32` holding 0 or 1.
+fn set_t(b: &mut FunctionBuilder, rc: &mut RegCache, t: Value) {
+    rc.set(b, Reg::T, t);
+}
+
+/// Set the T bit from a comparison result (`i8`, 0 or 1).
+fn set_t_cond(b: &mut FunctionBuilder, rc: &mut RegCache, cond: Value) {
+    let t = b.ins().uextend(types::I32, cond);
+    set_t(b, rc, t);
+}
+
+/// Apply FPSCR.DN to an f32 value: with DN set, a denormal (0 < |x| < 2^-126) becomes the zero of
+/// its sign. DN is part of the block key, so the caller decides whether this applies at compile
+/// time. The product of a denormal and +0 is the signed zero and no other value changes: a zero
+/// is already its own signed zero, a NaN fails the comparison (it is unordered) and an infinity
+/// is not below the smallest normal. The whole flush stays in FP registers.
+fn flush_f32(b: &mut FunctionBuilder, x: Value) -> Value {
+    let mag = b.ins().fabs(x);
+    let tiny = b.ins().f32const(Ieee32::with_float(f32::MIN_POSITIVE));
+    let small = b.ins().fcmp(FloatCC::LessThan, mag, tiny);
+    let zero = b.ins().f32const(Ieee32::with_float(0.0));
+    let signed_zero = b.ins().fmul(x, zero);
+    b.ins().select(small, signed_zero, x)
+}
+
+/// FR`i` of `bank` as f32 after the DN flush (the operand the interpreter reads). A value known to
+/// be unaffected by the flush is used as it is (see `RegCache::is_unflushed`).
+fn fr_in(b: &mut FunctionBuilder, rc: &mut RegCache, bank: usize, i: usize, dn: bool) -> Value {
+    let reg = Reg::fr(bank, i);
+    let x = rc.get_f32(b, reg);
+    if dn && !rc.is_unflushed(reg) { flush_f32(b, x) } else { x }
+}
+
+/// The f32 result of an operation after the DN flush: the value the interpreter stores.
+fn result_f32(b: &mut FunctionBuilder, dn: bool, r: Value) -> Value {
+    if dn { flush_f32(b, r) } else { r }
+}
+
+/// Store an f32 value to FR`i` of `bank`, and record whether the flush leaves it unchanged.
+fn store_fr_f32(b: &mut FunctionBuilder, rc: &mut RegCache, bank: usize, i: usize, v: Value, unflushed: bool) {
+    rc.set_f32(b, Reg::fr(bank, i), v);
+    rc.set_unflushed(Reg::fr(bank, i), unflushed);
+}
+
+/// The register-and-T effect of an instruction (no pc, cycle or count updates). `ptr` is the host
+/// pointer of its memory access, when it has one.
+#[allow(clippy::too_many_lines, reason = "one arm per instruction, which is the table")]
+#[allow(clippy::many_single_char_names, reason = "the emitter's short local names")]
+fn effect(b: &mut FunctionBuilder, rc: &mut RegCache, op: Op, raw: u16, pc: u32, ptr: Option<Value>, mode: Mode) {
+    let (ni, mi) = (n(raw), m(raw));
+    let trusted = MemFlagsData::trusted();
+    let bank = mode.bank;
+    let dn = mode.dn;
+    let cpu = rc.k.cpu;
+    let host = || ptr.expect("memory op has a host pointer");
+    match op {
+        Op::Nop => {}
+        Op::MovRR => {
+            let v = reg(b, rc, mi);
+            set_reg(b, rc, ni, v);
+        }
+        Op::MovI => {
+            let v = b.ins().iconst(types::I32, i64::from(s8imm(raw)));
+            set_reg(b, rc, ni, v);
+        }
+        Op::AddI => {
+            let v = reg(b, rc, ni);
+            let k = b.ins().iconst(types::I32, i64::from(s8imm(raw)));
+            let v = b.ins().iadd(v, k);
+            set_reg(b, rc, ni, v);
+        }
+        Op::Add | Op::Sub | Op::And | Op::Or | Op::Xor => {
+            let a = reg(b, rc, ni);
+            let c = reg(b, rc, mi);
+            let v = match op {
+                Op::Add => b.ins().iadd(a, c),
+                Op::Sub => b.ins().isub(a, c),
+                Op::And => b.ins().band(a, c),
+                Op::Or => b.ins().bor(a, c),
+                _ => b.ins().bxor(a, c),
+            };
+            set_reg(b, rc, ni, v);
+        }
+        Op::Not => {
+            let c = reg(b, rc, mi);
+            let v = b.ins().bnot(c);
+            set_reg(b, rc, ni, v);
+        }
+        Op::ExtsB | Op::ExtsW => {
+            let v = reg(b, rc, mi);
+            let bits = if op == Op::ExtsB { 24 } else { 16 };
+            let s = b.ins().ishl_imm_u(v, bits);
+            let r = b.ins().sshr_imm_u(s, bits);
+            set_reg(b, rc, ni, r);
+        }
+        Op::ExtuB => {
+            let v = reg(b, rc, mi);
+            let r = b.ins().band_imm_u(v, 0xFF);
+            set_reg(b, rc, ni, r);
+        }
+        Op::ExtuW => {
+            let v = reg(b, rc, mi);
+            let r = b.ins().band_imm_u(v, 0xFFFF);
+            set_reg(b, rc, ni, r);
+        }
+        Op::SwapB => {
+            // Rn = Rm with its two low bytes exchanged.
+            let v = reg(b, rc, mi);
+            let hi = b.ins().band_imm_u(v, 0xFFFF_0000);
+            let lo = b.ins().band_imm_u(v, 0xFF);
+            let lo = b.ins().ishl_imm_u(lo, 8);
+            let mid = b.ins().ushr_imm_u(v, 8);
+            let mid = b.ins().band_imm_u(mid, 0xFF);
+            let hi = b.ins().bor(hi, lo);
+            let r = b.ins().bor(hi, mid);
+            set_reg(b, rc, ni, r);
+        }
+        Op::SwapW => {
+            // Rn = Rm rotated by 16 bits.
+            let v = reg(b, rc, mi);
+            let up = b.ins().ishl_imm_u(v, 16);
+            let down = b.ins().ushr_imm_u(v, 16);
+            let r = b.ins().bor(up, down);
+            set_reg(b, rc, ni, r);
+        }
+        Op::Xtrct => {
+            // Rn = the middle 32 bits of Rm:Rn.
+            let m_v = reg(b, rc, mi);
+            let n_v = reg(b, rc, ni);
+            let up = b.ins().ishl_imm_u(m_v, 16);
+            let down = b.ins().ushr_imm_u(n_v, 16);
+            let r = b.ins().bor(up, down);
+            set_reg(b, rc, ni, r);
+        }
+        Op::AndI | Op::OrI | Op::XorI => {
+            // R0 op zero-extended imm8.
+            let a = reg(b, rc, 0);
+            let k = i64::from(u8imm(raw));
+            let r = match op {
+                Op::AndI => b.ins().band_imm_u(a, k),
+                Op::OrI => b.ins().bor_imm_u(a, k),
+                _ => b.ins().bxor_imm_u(a, k),
+            };
+            set_reg(b, rc, 0, r);
+        }
+        Op::Dt => {
+            let v = reg(b, rc, ni);
+            let v = b.ins().iadd_imm_u(v, -1);
+            set_reg(b, rc, ni, v);
+            let zero = b.ins().icmp_imm_u(IntCC::Equal, v, 0);
+            set_t_cond(b, rc, zero);
+        }
+        Op::Tst => {
+            let a = reg(b, rc, ni);
+            let c = reg(b, rc, mi);
+            let and = b.ins().band(a, c);
+            let zero = b.ins().icmp_imm_u(IntCC::Equal, and, 0);
+            set_t_cond(b, rc, zero);
+        }
+        Op::CmpEq | Op::CmpHi | Op::CmpGe | Op::CmpGt => {
+            let a = reg(b, rc, ni);
+            let c = reg(b, rc, mi);
+            let cc = match op {
+                Op::CmpEq => IntCC::Equal,
+                Op::CmpHi => IntCC::UnsignedGreaterThan,
+                Op::CmpGe => IntCC::SignedGreaterThanOrEqual,
+                _ => IntCC::SignedGreaterThan,
+            };
+            let cond = b.ins().icmp(cc, a, c);
+            set_t_cond(b, rc, cond);
+        }
+        Op::CmpEqI => {
+            let a = reg(b, rc, 0);
+            let k = b.ins().iconst(types::I32, i64::from(s8imm(raw)));
+            let cond = b.ins().icmp(IntCC::Equal, a, k);
+            set_t_cond(b, rc, cond);
+        }
+        Op::CmpPz | Op::CmpPl => {
+            let a = reg(b, rc, ni);
+            let zero = b.ins().iconst(types::I32, 0);
+            let cc = if op == Op::CmpPz { IntCC::SignedGreaterThanOrEqual } else { IntCC::SignedGreaterThan };
+            let cond = b.ins().icmp(cc, a, zero);
+            set_t_cond(b, rc, cond);
+        }
+        Op::Shll | Op::Shlr | Op::Shar => {
+            let v = reg(b, rc, ni);
+            let (t, r) = match op {
+                Op::Shll => (b.ins().ushr_imm_u(v, 31), b.ins().ishl_imm_u(v, 1)),
+                Op::Shlr => (b.ins().band_imm_u(v, 1), b.ins().ushr_imm_u(v, 1)),
+                _ => (b.ins().band_imm_u(v, 1), b.ins().sshr_imm_u(v, 1)),
+            };
+            set_t(b, rc, t);
+            set_reg(b, rc, ni, r);
+        }
+        Op::Shll2 | Op::Shll8 | Op::Shlr2 | Op::Shlr8 => {
+            let v = reg(b, rc, ni);
+            let r = match op {
+                Op::Shll2 => b.ins().ishl_imm_u(v, 2),
+                Op::Shll8 => b.ins().ishl_imm_u(v, 8),
+                Op::Shlr2 => b.ins().ushr_imm_u(v, 2),
+                _ => b.ins().ushr_imm_u(v, 8),
+            };
+            set_reg(b, rc, ni, r);
+        }
+        Op::MovLPc | Op::MovLLoad | Op::MovLLoadDisp | Op::MovLLoadR0 => {
+            let v = b.ins().load(types::I32, trusted, host(), 0);
+            set_reg(b, rc, ni, v);
+        }
+        Op::MovLPop => {
+            let v = b.ins().load(types::I32, trusted, host(), 0);
+            if ni != mi {
+                let a = reg(b, rc, mi);
+                let a = b.ins().iadd_imm_u(a, 4);
+                set_reg(b, rc, mi, a);
+            }
+            set_reg(b, rc, ni, v);
+        }
+        Op::MovLStore | Op::MovLStoreDisp => {
+            let v = reg(b, rc, mi);
+            b.ins().store(trusted, v, host(), 0);
+        }
+        Op::MovLPush => {
+            let v = reg(b, rc, mi);
+            b.ins().store(trusted, v, host(), 0);
+            let base = reg(b, rc, ni);
+            let addr = b.ins().iadd_imm_u(base, -4);
+            set_reg(b, rc, ni, addr);
+        }
+        Op::LdsLPr => {
+            let base = reg(b, rc, ni);
+            let v = b.ins().load(types::I32, trusted, host(), 0);
+            let next = b.ins().iadd_imm_u(base, 4);
+            set_reg(b, rc, ni, next);
+            rc.set(b, Reg::PR, v);
+        }
+        Op::StsLPr => {
+            let v = rc.get(b, Reg::PR);
+            b.ins().store(trusted, v, host(), 0);
+            let base = reg(b, rc, ni);
+            let addr = b.ins().iadd_imm_u(base, -4);
+            set_reg(b, rc, ni, addr);
+        }
+        Op::Fadd | Op::Fsub | Op::Fmul => {
+            let a = fr_in(b, rc, bank, ni, dn);
+            let c = fr_in(b, rc, bank, mi, dn);
+            let r = match op {
+                Op::Fadd => b.ins().fadd(a, c),
+                Op::Fsub => b.ins().fsub(a, c),
+                _ => b.ins().fmul(a, c),
+            };
+            let r = result_f32(b, dn, r);
+            store_fr_f32(b, rc, bank, ni, r, dn);
+        }
+        Op::Fmac => {
+            // FRn = FR0 * FRm + FRn, the product and sum in f64 and then rounded to f32, as the
+            // interpreter computes it.
+            let a = fr_in(b, rc, bank, 0, dn);
+            let c = fr_in(b, rc, bank, mi, dn);
+            let acc = fr_in(b, rc, bank, ni, dn);
+            let a = b.ins().fpromote(types::F64, a);
+            let c = b.ins().fpromote(types::F64, c);
+            let acc = b.ins().fpromote(types::F64, acc);
+            let prod = b.ins().fmul(a, c);
+            let sum = b.ins().fadd(prod, acc);
+            let r = b.ins().fdemote(types::F32, sum);
+            let r = result_f32(b, dn, r);
+            store_fr_f32(b, rc, bank, ni, r, dn);
+        }
+        Op::FcmpEq | Op::FcmpGt => {
+            let a = fr_in(b, rc, bank, ni, dn);
+            let c = fr_in(b, rc, bank, mi, dn);
+            let cc = if op == Op::FcmpEq { FloatCC::Equal } else { FloatCC::GreaterThan };
+            let cond = b.ins().fcmp(cc, a, c);
+            set_t_cond(b, rc, cond);
+        }
+        Op::Fabs => {
+            // Clearing the sign keeps the exponent, so the value's flush fact is kept. fabs and fneg
+            // change only the sign bit, NaN payloads included.
+            let unflushed = rc.is_unflushed(Reg::fr(bank, ni));
+            let x = rc.get_f32(b, Reg::fr(bank, ni));
+            let y = b.ins().fabs(x);
+            store_fr_f32(b, rc, bank, ni, y, unflushed);
+        }
+        Op::Fneg => {
+            let unflushed = rc.is_unflushed(Reg::fr(bank, ni));
+            let x = rc.get_f32(b, Reg::fr(bank, ni));
+            let y = b.ins().fneg(x);
+            store_fr_f32(b, rc, bank, ni, y, unflushed);
+        }
+        Op::Fldi0 => {
+            let zero = b.ins().f32const(Ieee32::with_float(0.0));
+            store_fr_f32(b, rc, bank, ni, zero, true);
+        }
+        Op::Fldi1 => {
+            let one = b.ins().f32const(Ieee32::with_float(1.0));
+            store_fr_f32(b, rc, bank, ni, one, true);
+        }
+        Op::Flds => {
+            let bits = load_fr(b, rc, bank, ni);
+            rc.set(b, Reg::FPUL, bits);
+        }
+        Op::Fsts => {
+            let fpul = rc.get(b, Reg::FPUL);
+            store_fr(b, rc, bank, ni, fpul);
+        }
+        Op::Fmov => {
+            let unflushed = rc.is_unflushed(Reg::fr(bank, mi));
+            let x = rc.get_f32(b, Reg::fr(bank, mi));
+            store_fr_f32(b, rc, bank, ni, x, unflushed);
+        }
+        Op::Float => {
+            let fpul = rc.get(b, Reg::FPUL);
+            let v = b.ins().fcvt_from_sint(types::F64, fpul);
+            let r = b.ins().fdemote(types::F32, v);
+            let r = result_f32(b, dn, r);
+            store_fr_f32(b, rc, bank, ni, r, dn);
+        }
+        Op::Ftrc => {
+            // Saturating truncation; NaN gives 0x8000_0000 (the SH-4 integer indefinite).
+            let x = fr_in(b, rc, bank, ni, dn);
+            let x = b.ins().fpromote(types::F64, x);
+            let nan = b.ins().fcmp(FloatCC::Unordered, x, x);
+            let sat = b.ins().fcvt_to_sint_sat(types::I32, x);
+            let indefinite = b.ins().iconst(types::I32, i64::from(0x8000_0000u32));
+            let value = b.ins().select(nan, indefinite, sat);
+            rc.set(b, Reg::FPUL, value);
+        }
+        Op::LdsFpul => {
+            let v = reg(b, rc, ni);
+            rc.set(b, Reg::FPUL, v);
+        }
+        Op::StsFpul => {
+            let v = rc.get(b, Reg::FPUL);
+            set_reg(b, rc, ni, v);
+        }
+        Op::FmovLoad | Op::FmovLoadR0 => {
+            // The four bytes go straight into the FR register's f32 value (no bit move).
+            let v = b.ins().load(types::F32, trusted, host(), 0);
+            store_fr_f32(b, rc, bank, ni, v, false);
+        }
+        Op::FmovPop => {
+            let v = b.ins().load(types::F32, trusted, host(), 0);
+            store_fr_f32(b, rc, bank, ni, v, false);
+            let a = reg(b, rc, mi);
+            let a = b.ins().iadd_imm_u(a, 4);
+            set_reg(b, rc, mi, a);
+        }
+        Op::FmovStore | Op::FmovStoreR0 => {
+            let v = rc.get_f32(b, Reg::fr(bank, mi));
+            b.ins().store(trusted, v, host(), 0);
+        }
+        Op::FmovPush => {
+            let v = rc.get_f32(b, Reg::fr(bank, mi));
+            b.ins().store(trusted, v, host(), 0);
+            let base = reg(b, rc, ni);
+            let addr = b.ins().iadd_imm_u(base, -4);
+            set_reg(b, rc, ni, addr);
+        }
+        Op::MovBLoad | Op::MovWLoad | Op::MovBLoadR0 | Op::MovWLoadR0 | Op::MovWPc => {
+            let v = load_sx(b, host(), mem_width(op));
+            set_reg(b, rc, ni, v);
+        }
+        Op::MovBLoadDisp | Op::MovWLoadDisp | Op::MovBLoadGbr | Op::MovWLoadGbr => {
+            let v = load_sx(b, host(), mem_width(op));
+            set_reg(b, rc, 0, v);
+        }
+        Op::MovLLoadGbr => {
+            let v = b.ins().load(types::I32, trusted, host(), 0);
+            set_reg(b, rc, 0, v);
+        }
+        Op::MovBPop | Op::MovWPop => {
+            let w = mem_width(op);
+            let v = load_sx(b, host(), w);
+            if ni != mi {
+                let a = reg(b, rc, mi);
+                let a = b.ins().iadd_imm_u(a, i64::from(w));
+                set_reg(b, rc, mi, a);
+            }
+            set_reg(b, rc, ni, v);
+        }
+        Op::MovBStore | Op::MovWStore | Op::MovBStoreR0 | Op::MovWStoreR0 | Op::MovLStoreR0 => {
+            let v = reg(b, rc, mi);
+            store_w(b, host(), mem_width(op), v);
+        }
+        Op::MovBStoreDisp | Op::MovWStoreDisp | Op::MovBStoreGbr | Op::MovWStoreGbr | Op::MovLStoreGbr => {
+            let v = reg(b, rc, 0);
+            store_w(b, host(), mem_width(op), v);
+        }
+        Op::MovBPush | Op::MovWPush => {
+            let w = mem_width(op);
+            let v = reg(b, rc, mi);
+            store_w(b, host(), w, v);
+            let base = reg(b, rc, ni);
+            let addr = b.ins().iadd_imm_u(base, -i64::from(w));
+            set_reg(b, rc, ni, addr);
+        }
+        Op::Mova => {
+            let a = (pc & !3).wrapping_add(4).wrapping_add(u8imm(raw) * 4);
+            let v = b.ins().iconst(types::I32, i64::from(a));
+            set_reg(b, rc, 0, v);
+        }
+        Op::Shad | Op::Shld => {
+            // The count is the low five bits of Rm, its sign selects the direction. Left: v << k.
+            // Right by 32 - k, written as (v >> 1) >> (31 - k), which is 32 - k for k = 1..31 and
+            // the sign fill (SHAD) or zero (SHLD) for k = 0.
+            let v = reg(b, rc, ni);
+            let s = reg(b, rc, mi);
+            let k = b.ins().band_imm_u(s, 31);
+            let left = b.ins().ishl(v, k);
+            let rk = b.ins().bxor_imm_u(k, 31);
+            let half = if op == Op::Shad { b.ins().sshr_imm_u(v, 1) } else { b.ins().ushr_imm_u(v, 1) };
+            let right = if op == Op::Shad { b.ins().sshr(half, rk) } else { b.ins().ushr(half, rk) };
+            let negative = b.ins().icmp_imm_u(IntCC::SignedLessThan, s, 0);
+            let r = b.ins().select(negative, right, left);
+            set_reg(b, rc, ni, r);
+        }
+        Op::StcSr => {
+            // T is cached: the SR in memory may hold a stale T bit.
+            let sr = b.ins().load(types::I32, trusted, cpu, cpu_off::SR as i32);
+            let sr = b.ins().band_imm_u(sr, !1i64 & 0xFFFF_FFFF);
+            let t = rc.get(b, Reg::T);
+            let v = b.ins().bor(sr, t);
+            set_reg(b, rc, ni, v);
+        }
+        Op::LdcLGbr | Op::LdcLVbr | Op::LdcLSsr | Op::LdcLSpc | Op::LdcLDbr | Op::LdsLMach | Op::LdsLMacl => {
+            let v = b.ins().load(types::I32, trusted, host(), 0);
+            b.ins().store(trusted, v, cpu, sys_field(op));
+            let base = reg(b, rc, ni);
+            let next = b.ins().iadd_imm_u(base, 4);
+            set_reg(b, rc, ni, next);
+        }
+        Op::StcLGbr | Op::StcLVbr | Op::StcLSsr | Op::StcLSpc | Op::StcLDbr | Op::StcLSgr | Op::StsLMach | Op::StsLMacl => {
+            let v = b.ins().load(types::I32, trusted, cpu, sys_field(op));
+            b.ins().store(trusted, v, host(), 0);
+            let base = reg(b, rc, ni);
+            let next = b.ins().iadd_imm_u(base, -4);
+            set_reg(b, rc, ni, next);
+        }
+        Op::LdsLFpul => {
+            let v = b.ins().load(types::I32, trusted, host(), 0);
+            rc.set(b, Reg::FPUL, v);
+            let base = reg(b, rc, ni);
+            let next = b.ins().iadd_imm_u(base, 4);
+            set_reg(b, rc, ni, next);
+        }
+        Op::StsLFpul => {
+            let v = rc.get(b, Reg::FPUL);
+            b.ins().store(trusted, v, host(), 0);
+            let base = reg(b, rc, ni);
+            let next = b.ins().iadd_imm_u(base, -4);
+            set_reg(b, rc, ni, next);
+        }
+        Op::LdsFpscr => {
+            let v = reg(b, rc, ni);
+            let v = b.ins().band_imm_u(v, i64::from(sh4::cpu::fpscr::VALID));
+            b.ins().store(trusted, v, cpu, off::FPSCR);
+        }
+        Op::StsFpscr => {
+            let v = b.ins().load(types::I32, trusted, cpu, off::FPSCR);
+            set_reg(b, rc, ni, v);
+        }
+        Op::LdsLFpscr => {
+            let v = b.ins().load(types::I32, trusted, host(), 0);
+            let v = b.ins().band_imm_u(v, i64::from(sh4::cpu::fpscr::VALID));
+            b.ins().store(trusted, v, cpu, off::FPSCR);
+            let base = reg(b, rc, ni);
+            let next = b.ins().iadd_imm_u(base, 4);
+            set_reg(b, rc, ni, next);
+        }
+        Op::StsLFpscr => {
+            let v = b.ins().load(types::I32, trusted, cpu, off::FPSCR);
+            b.ins().store(trusted, v, host(), 0);
+            let base = reg(b, rc, ni);
+            let next = b.ins().iadd_imm_u(base, -4);
+            set_reg(b, rc, ni, next);
+        }
+        Op::Frchg => toggle_fpscr(b, cpu, sh4::cpu::fpscr::FR),
+        Op::Fschg => toggle_fpscr(b, cpu, sh4::cpu::fpscr::SZ),
+        _ => unreachable!("no inline effect for {op:?} at {pc:08x}"),
+    }
+}
+
+/// Finish a step whose next PC is a constant: see [`finish_dyn`].
+#[allow(clippy::too_many_arguments, reason = "the step's bookkeeping, one value per field it writes")]
+fn finish(
+    b: &mut FunctionBuilder,
+    v: Vars,
+    next_pc: u32,
+    cur_pc: u32,
+    in_slot: bool,
+    retired: u64,
+    cycles: u64,
+    last_pc: u32,
+) {
+    let next = b.ins().iconst(types::I32, i64::from(next_pc));
+    finish_dyn(b, v, next, cur_pc, in_slot, retired, cycles, last_pc);
+}
+
+/// Finish a step: the next PC, the current PC and slot flag the interpreter leaves, the retired
+/// count, and the run totals (one more step, `cycles` cycles, last PC `last_pc`). The values go to
+/// the run state variables; they reach memory at the next spill.
+#[allow(clippy::too_many_arguments, reason = "the step's bookkeeping, one value per field it writes")]
+pub(crate) fn finish_dyn(
+    b: &mut FunctionBuilder,
+    vars: Vars,
+    next_pc: Value,
+    cur_pc: u32,
+    in_slot: bool,
+    retired: u64,
+    cycles: u64,
+    last_pc: u32,
+) {
+    b.def_var(vars.pc, next_pc);
+    let cur = b.ins().iconst(types::I32, i64::from(cur_pc));
+    b.def_var(vars.cur_pc, cur);
+    let slot = b.ins().iconst(types::I8, i64::from(in_slot));
+    b.def_var(vars.in_slot, slot);
+    let ret = b.use_var(vars.retired);
+    let ret = b.ins().iadd_imm_u(ret, retired as i64);
+    b.def_var(vars.retired, ret);
+    let cyc = b.use_var(vars.cycles);
+    let cyc = b.ins().iadd_imm_u(cyc, cycles as i64);
+    b.def_var(vars.cycles, cyc);
+    let stp = b.use_var(vars.steps);
+    let stp = b.ins().iadd_imm_u(stp, 1);
+    b.def_var(vars.steps, stp);
+    let last = b.ins().iconst(types::I32, i64::from(last_pc));
+    b.def_var(vars.last_pc, last);
+}

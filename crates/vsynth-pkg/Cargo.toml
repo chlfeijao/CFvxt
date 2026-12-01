@@ -1,0 +1,16 @@
+[package]
+name = "vsynth-pkg"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+zip.workspace = true
+flate2.workspace = true
+sha2.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,367 @@
+//! Block execution: the per-step thunk, the wrapping bus that applies the exit rule, the chain
+//! trampoline, and the context record that compiled blocks read and write.
+//!
+//! A run enters one compiled block and keeps following links to compiled successors for as long
+//! as the cycle and step budget allows (see [`Chain`]). Each block returns the entry of the next
+//! block to run, or zero when the run is over; the trampoline in [`execute`] calls it.
+//!
+//! The compiled code calls [`jit_step`] for each step it does not inline. That function calls a
+//! monomorphic thunk (chosen by the dispatcher's host type) that runs [`sh4::Cpu::step_at`]
+//! through a [`Wrap`] bus. The wrap bus does two things the interpreter never has to: before any
+//! access that is not plain memory it brings devices up to the cycle of the current step, and it
+//! notes writes to code pages. Either one makes the step the last one of the run.
+
+use std::ffi::c_void;
+
+use sh4::{Bus, Cpu, RamRegion};
+
+use crate::{JitHost, RunOutcome, Start};
+
+
+/// Exit reason bit: a non-plain access synced the devices.
+pub const EXIT_MMIO: u8 = 1;
+/// Exit reason bit: a store hit a page holding compiled code.
+pub const EXIT_CODE: u8 = 2;
+/// Exit reason bit: the step raised an exception.
+pub const EXIT_EXC: u8 = 4;
+
+/// A direct-linked successor: the compiled block at `pc` under `key`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Link {
+    /// Start PC of the block.
+    pub pc: u32,
+    /// Key bits of the block (see [`crate::Key`]).
+    pub key: u32,
+    /// Entry of the block, or zero for an empty slot.
+    pub func: usize,
+    /// Steps of the block.
+    pub steps: u64,
+    /// Most cycles any run of the block can take.
+    pub max_cycles: u64,
+    /// Chain attempts that named this slot's PC (counted by compiled code and by the dispatcher).
+    pub hits: u64,
+}
+
+/// The state shared between a run's compiled blocks and the host. Field offsets are used by the
+/// code generator; keep this `repr(C)`.
+#[repr(C)]
+pub struct BlockCtx {
+    /// Opaque pointer to the [`Env`] of the running block.
+    pub env: *mut c_void,
+    /// Monomorphic step function for the host type of `env`.
+    pub thunk: StepFn,
+    /// The CPU the steps run on.
+    pub cpu: *mut Cpu,
+    /// The direct-mapped link table (`crate::DIRECT_SLOTS` entries). Compiled code counts chain
+    /// attempts in it, so it is written through this pointer.
+    pub links: *mut Link,
+    /// Cycles of the completed steps of this run.
+    pub cycles: u64,
+    /// Completed steps of this run.
+    pub steps: u64,
+    /// A block may be chained into only while `cycles + its max_cycles < cycle_limit`.
+    pub cycle_limit: u64,
+    /// A block may be chained into only while `steps + its steps <= step_limit`.
+    pub step_limit: u64,
+    /// PC of the last completed step.
+    pub last_pc: u32,
+    /// The RAM map of the run (see [`ram_map`]), owned by the cache and valid for the whole run:
+    /// host pointer of each 16 MiB chunk of the address space that is all RAM, indexed by
+    /// `addr >> 24`; null elsewhere. Inline loads and stores read it.
+    pub ram_map: *const [*mut u8; RAM_MAP_LEN],
+    /// The code-page bitmap (see `Bus::code_page_bits`), for inline stores.
+    pub code_bits: *const u64,
+    /// The loop-stop bitmap (`STOP_BYTES` bytes): bit `(pc >> 1) & (STOP_BITS - 1)` set means the
+    /// PC is a loop head the dispatcher must see, so chains and native loops into it leave the run.
+    /// Hashed: a shared bit only costs an extra return to the dispatcher.
+    pub stops: *const u8,
+}
+
+/// Entries of [`BlockCtx::ram_map`]: one per 16 MiB of the 32-bit address space (`addr >> 24`).
+pub const RAM_MAP_LEN: usize = 256;
+
+/// Bits of the loop-stop bitmap (see [`BlockCtx::stops`]); a power of two.
+pub const STOP_BITS: usize = 1 << 16;
+
+/// Bytes of the loop-stop bitmap.
+pub const STOP_BYTES: usize = STOP_BITS / 8;
+
+/// The RAM map of the RAM banks: for every 16 MiB chunk of the physical space that a bank covers
+/// entirely, the host pointer of that chunk, at each address `addr >> 24` whose P0–P3 physical
+/// address (`addr & 0x1FFF_FFFF`) lies in it. The mirrors of a chunk (P0, P1, P2, P3) share its
+/// entry. P4 (0xE0000000 and up) and every chunk that no bank covers entirely are null, so a
+/// null entry sends the access to the helper, which is exact for every address.
+#[must_use]
+pub fn ram_map(ram: &[RamRegion; 2]) -> [*mut u8; RAM_MAP_LEN] {
+    const CHUNK: u64 = 1 << 24;
+    const P4: usize = 0xE0;
+    let mut map = [std::ptr::null_mut(); RAM_MAP_LEN];
+    for region in ram.iter().filter(|r| r.len != 0) {
+        let base = u64::from(region.phys_base);
+        let end = base + u64::from(region.len);
+        // The physical space of P0–P3 is 29 bits: 32 chunks.
+        for chunk in 0..32u64 {
+            let start = chunk * CHUNK;
+            if start < base || start + CHUNK > end {
+                continue;
+            }
+            let host = region.ptr.wrapping_add((start - base) as usize);
+            for t in (chunk as usize..P4).step_by(32) {
+                map[t] = host;
+            }
+        }
+    }
+    map
+}
+
+/// Signature of a compiled block: one pointer to its [`BlockCtx`]. Returns the entry of the next
+/// block to run in this run, or zero.
+pub type BlockFn = unsafe extern "C" fn(*mut BlockCtx) -> usize;
+
+/// Step function: runs one step at `pc` and returns `(cycles << 1) | exit`.
+pub type StepFn = unsafe extern "C" fn(*mut c_void, u32) -> u32;
+
+/// Budgets of one run, relative to the run's start.
+#[derive(Clone, Copy, Debug)]
+pub struct Chain {
+    /// Relative cycle limit (see [`BlockCtx::cycle_limit`]).
+    pub cycle_limit: u64,
+    /// Relative step limit (see [`BlockCtx::step_limit`]).
+    pub step_limit: u64,
+}
+
+/// Accounting for the run being executed.
+#[derive(Clone, Copy, Debug)]
+pub struct Clock {
+    /// Absolute cycle count at run entry.
+    start_cycles: u64,
+    /// Machine step count at run entry.
+    start_steps: u64,
+    /// Absolute cycle up to which the devices have been advanced.
+    pub synced: u64,
+    /// PC of the step in progress.
+    cur_pc: u32,
+    /// Devices were brought up to date for the step in progress.
+    step_synced: bool,
+    /// The step in progress must end the run.
+    exit: bool,
+    /// Why the run left early (`EXIT_*` bits), as far as it is known.
+    pub kind: u8,
+}
+
+/// Everything a step needs, reached through the thunk. Lives on [`execute`]'s stack. The CPU and
+/// host are raw pointers so that the environment has no lifetime: `execute` derives them from its
+/// `&mut` arguments and does not touch those references until the run returns.
+pub struct Env<H: JitHost> {
+    cpu: *mut Cpu,
+    host: *mut H,
+    ctx: *mut BlockCtx,
+    clk: Clock,
+}
+
+/// The bus a block's steps run on: plain accesses go straight to the host bus, the others sync
+/// devices first and end the run after the current step.
+struct Wrap<'a, H: JitHost> {
+    host: &'a mut H,
+    clk: &'a mut Clock,
+    ctx: &'a BlockCtx,
+}
+
+impl<H: JitHost> Wrap<'_, H> {
+    /// Bring devices up to the start of the current step, once per step. Devices are advanced
+    /// with the board position of the previous step, as the interpreter has it at that point,
+    /// and the board position is then set to the current step for the access itself.
+    #[inline(never)]
+    fn sync(&mut self) {
+        let clk = &mut *self.clk;
+        clk.step_synced = true;
+        clk.exit = true;
+        clk.kind |= EXIT_MMIO;
+        let at = clk.start_cycles + self.ctx.cycles;
+        if at > clk.synced {
+            if self.ctx.steps > 0 {
+                self.host.set_position(self.ctx.last_pc, clk.start_steps + self.ctx.steps - 1);
+            }
+            self.host.advance(clk.synced, at);
+            clk.synced = at;
+        }
+        self.host.set_position(clk.cur_pc, clk.start_steps + self.ctx.steps);
+    }
+
+    #[inline]
+    fn touch(&mut self, phys: u32, write: bool) {
+        if !self.clk.step_synced && !self.host.bus().is_plain_memory(phys, write) {
+            self.sync();
+        }
+    }
+
+    #[inline]
+    fn after_write(&mut self) {
+        if self.host.bus().code_pages_dirty() {
+            self.clk.exit = true;
+            self.clk.kind |= EXIT_CODE;
+        }
+    }
+}
+
+impl<H: JitHost> Bus for Wrap<'_, H> {
+    #[inline]
+    fn read8(&mut self, addr: u32) -> u8 {
+        self.touch(addr, false);
+        self.host.bus().read8(addr)
+    }
+    #[inline]
+    fn read16(&mut self, addr: u32) -> u16 {
+        self.touch(addr, false);
+        self.host.bus().read16(addr)
+    }
+    #[inline]
+    fn read32(&mut self, addr: u32) -> u32 {
+        self.touch(addr, false);
+        self.host.bus().read32(addr)
+    }
+    #[inline]
+    fn write8(&mut self, addr: u32, value: u8) {
+        self.touch(addr, true);
+        self.host.bus().write8(addr, value);
+        self.after_write();
+    }
+    #[inline]
+    fn write16(&mut self, addr: u32, value: u16) {
+        self.touch(addr, true);
+        self.host.bus().write16(addr, value);
+        self.after_write();
+    }
+    #[inline]
+    fn write32(&mut self, addr: u32, value: u32) {
+        self.touch(addr, true);
+        self.host.bus().write32(addr, value);
+        self.after_write();
+    }
+    fn pending_interrupt(&mut self) -> Option<(u8, u32)> {
+        self.host.bus().pending_interrupt()
+    }
+    fn acknowledge_interrupt(&mut self, intevt: u32) {
+        self.host.bus().acknowledge_interrupt(intevt);
+    }
+}
+
+impl<H: JitHost> Env<H> {
+    /// Run one step at `pc` and return the packed `(cycles << 1) | exit` result.
+    fn step(&mut self, pc: u32) -> u32 {
+        // SAFETY: `cpu`, `host` and `ctx` come from the pointers `execute` made from its live
+        // arguments; `execute` is still running and does not touch them during the block calls.
+        let (cpu, host, ctx) = unsafe { (&mut *self.cpu, &mut *self.host, &mut *self.ctx) };
+        let clk = &mut self.clk;
+        clk.cur_pc = pc;
+        clk.step_synced = false;
+        clk.exit = false;
+        let result = {
+            let mut wrap = Wrap { host, clk, ctx };
+            cpu.step_at(&mut wrap, pc)
+        };
+        ctx.cycles += u64::from(result.cycles);
+        ctx.steps += 1;
+        ctx.last_pc = pc;
+        if result.ended_block {
+            clk.kind |= EXIT_EXC;
+        }
+        let exit = clk.exit || result.ended_block;
+        (result.cycles << 1) | u32::from(exit)
+    }
+}
+
+/// Monomorphic step function for host type `H`; the pointer it receives is an `Env<H>`.
+unsafe extern "C" fn step_thunk<H: JitHost>(env: *mut c_void, pc: u32) -> u32 {
+    // SAFETY: `env` is the pointer `execute` made from its live `Env<H>`; the block call is the
+    // only user of that environment while it runs.
+    let env = unsafe { &mut *env.cast::<Env<H>>() };
+    env.step(pc)
+}
+
+/// Called by compiled code for each step it does not inline: `ctx` is the run's context, `pc`
+/// the step's PC.
+///
+/// # Safety
+/// `ctx` must point at the [`BlockCtx`] that [`execute`] passed to a running block, and the
+/// block must be running inside that `execute` call.
+pub unsafe extern "C" fn jit_step(ctx: *mut BlockCtx, pc: u32) -> u32 {
+    // SAFETY: per the contract above, `ctx` is valid and not otherwise borrowed during the call.
+    let (thunk, env) = unsafe { ((*ctx).thunk, (*ctx).env) };
+    // SAFETY: `thunk` and `env` were set together by `execute` for the same host type, and the
+    // environment is live for the whole run.
+    unsafe { thunk(env, pc) }
+}
+
+/// Run compiled block `func` against `cpu` and `host`, starting at `start`, and chain into the
+/// compiled blocks reachable through `links` while `chain` allows.
+///
+/// `ram_map` is the RAM map of the bus `host` runs on (see [`ram_map`]); the caller keeps it valid
+/// for the call.
+#[allow(clippy::too_many_arguments, reason = "the run's function, state, host, budgets and the tables it reads")]
+pub fn execute<H: JitHost>(
+    func: BlockFn,
+    cpu: &mut Cpu,
+    host: &mut H,
+    start: Start,
+    chain: Chain,
+    links: &mut [Link],
+    ram_map: *const [*mut u8; RAM_MAP_LEN],
+    stops: *const u8,
+) -> RunOutcome {
+    let cpu_ptr = std::ptr::from_mut(cpu);
+    let code_bits = host.bus().code_page_bits().as_ptr();
+    let mut ctx = BlockCtx {
+        env: std::ptr::null_mut(),
+        thunk: step_thunk::<H>,
+        cpu: cpu_ptr,
+        links: links.as_mut_ptr(),
+        cycles: 0,
+        steps: 0,
+        cycle_limit: chain.cycle_limit,
+        step_limit: chain.step_limit,
+        last_pc: 0,
+        ram_map,
+        code_bits,
+        stops,
+    };
+    let mut env = Env {
+        cpu: cpu_ptr,
+        host: std::ptr::from_mut(host),
+        ctx: &raw mut ctx,
+        clk: Clock {
+            start_cycles: start.cycles,
+            start_steps: start.steps,
+            synced: start.cycles,
+            cur_pc: 0,
+            step_synced: false,
+            exit: false,
+            kind: 0,
+        },
+    };
+    ctx.env = (&raw mut env).cast::<c_void>();
+    let mut f = func;
+    let mut entries = 0u64;
+    loop {
+        entries += 1;
+        // SAFETY: `f` is the entry of a block compiled for this process by `codegen` with the
+        // signature `BlockFn`, or a non-zero return of such a block, which the code generator only
+        // makes for blocks that are live in the link table. `ctx` and the environment it points at
+        // outlive the call, and the compiled code only calls `jit_step` with this context.
+        let next = unsafe { f(&raw mut ctx) };
+        if next == 0 {
+            break;
+        }
+        // SAFETY: a non-zero return is the entry of a live compiled block (see above).
+        f = unsafe { std::mem::transmute::<usize, BlockFn>(next) };
+    }
+    RunOutcome {
+        steps: ctx.steps,
+        cycles: ctx.cycles,
+        synced: env.clk.synced,
+        last_pc: ctx.last_pc,
+        exit: env.clk.kind,
+        entries,
+    }
+}

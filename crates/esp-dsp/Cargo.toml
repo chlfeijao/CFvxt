@@ -1,0 +1,30 @@
+[package]
+name = "esp-dsp"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "GPL-3.0-only"
+publish = false
+description = "Rust port of the Roland ESP (TC170C140AF) effects-DSP interpreter from gearmulator"
+repository = "https://github.com/dsp56300/gearmulator"
+
+[dependencies]
+serde = { workspace = true, optional = true }
+serde_bytes = { workspace = true, optional = true }
+
+[features]
+# Serialisable chip state (used by the machine snapshot).
+serde = ["dep:serde", "dep:serde_bytes"]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+# The chip is 16/19/24-bit integer arithmetic: the narrowing and sign casts are the
+# semantics, not accidents. Each is checked by the differential test against the C++.
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_sign_loss = "allow"
+cast_lossless = "allow"
+module_name_repetitions = "allow"

@@ -1,0 +1,36 @@
+[package]
+name = "vxt-engine"
+version = "0.1.0"
+description = "Headless V-Synth XT emulator engine: runs the board on a worker thread and streams stereo audio"
+edition.workspace = true
+rust-version.workspace = true
+license = "GPL-3.0-only"
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+machine.workspace = true
+sha2.workspace = true
+sh4-jit.workspace = true
+ssfdc.workspace = true
+vsynth-pkg.workspace = true
+rtrb = "0.3"
+rubato = "5.1"
+audioadapter-buffers = "5.2"
+
+[dev-dependencies]
+assert_no_alloc = "1.1"
+png.workspace = true
+
+[lints.rust]
+# The workspace forbids unsafe code. The engine needs one FFI call (`qos`), so it denies instead,
+# and that one function allows it locally.
+unsafe_code = "deny"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+cast_possible_truncation = "allow"
+cast_lossless = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"

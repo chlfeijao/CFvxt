@@ -1,0 +1,25 @@
+[package]
+name = "esp-native"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "GPL-3.0-only"
+publish = false
+description = "Native (C++ JIT) ESP engine: gearmulator's esp::Dispatcher behind a safe Rust wrapper"
+repository = "https://github.com/dsp56300/gearmulator"
+
+[dependencies]
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+esp-dsp = { path = "../esp-dsp" }
+
+[lints.rust]
+# The FFI boundary is the only unsafe code; every block carries a SAFETY comment.
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

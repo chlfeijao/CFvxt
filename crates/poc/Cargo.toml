@@ -1,0 +1,21 @@
+[package]
+name = "poc"
+version = "0.1.0"
+description = "Proof-of-concept runner: boots the user's V-Synth OS package"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+frontend.workspace = true
+machine.workspace = true
+png.workspace = true
+sh4.workspace = true
+ssfdc.workspace = true
+vsynth-pkg.workspace = true
+vxt-engine = { path = "../engine" }
+
+[lints]
+workspace = true

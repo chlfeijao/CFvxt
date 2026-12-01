@@ -1,0 +1,26 @@
+[package]
+name = "machine"
+version = "0.1.0"
+description = "V-Synth board model: memory map, SH7750 on-chip peripherals, flash, NAND"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sh4.workspace = true
+sh4-jit.workspace = true
+esp-dsp = { workspace = true, features = ["serde"] }
+esp-native = { path = "../esp-native" }
+serde.workspace = true
+serde_bytes.workspace = true
+bincode.workspace = true
+flate2.workspace = true
+crc32fast = "1.5"
+
+[dev-dependencies]
+ssfdc.workspace = true
+vsynth-pkg.workspace = true
+
+[lints]
+workspace = true

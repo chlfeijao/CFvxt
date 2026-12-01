@@ -1,0 +1,19 @@
+# Build output (every workspace: the root and crates/plugin)
+target/
+/poc
+
+# Never commit Roland data: OS packages, ROM images, NAND/flash state, dumps, captures
+*.zip
+*.sit
+*.rom
+*.bin
+*.snap
+*.state
+*.wav
+*.raw
+*.dump
+/state/
+
+# Local logs and OS files
+perf.log
+.DS_Store

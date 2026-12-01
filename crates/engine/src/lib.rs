@@ -1,0 +1,28 @@
+//! Headless engine for the V-Synth XT emulator.
+//!
+//! [`Engine::start`] runs a [`machine::Machine`] on a worker thread. The worker boots the user's
+//! own OS package to the play screen (or loads the boot snapshot cached for that package), keeps a
+//! lock-free ring of stereo 44.1 kHz frames filled, and applies MIDI that the audio side queues
+//! through an [`AudioPort`]. No Roland data is shipped: the package is read from a path the user
+//! chooses, and snapshots are only written to the cache directory.
+//!
+//! Licensed GPL-3.0-only because the DSP crates it depends on are.
+
+pub mod cache;
+pub mod setup;
+mod engine;
+pub mod framebuffer;
+mod port;
+pub mod qos;
+pub mod usage;
+pub mod resample;
+mod shared;
+mod state;
+mod warm;
+mod worker;
+
+pub use engine::{Config, Engine, EngineHandle, Options, PanelInput, Stats, Status, Switch};
+pub use state::{release_snapshot_base, RestoreReport, StateRequester, StateTiming};
+pub use framebuffer::Framebuffer;
+pub use port::{AudioPort, MidiTap};
+pub use resample::{ENGINE_RATE, HostResampler};

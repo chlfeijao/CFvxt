@@ -1,0 +1,30 @@
+[package]
+name = "sh4-jit"
+version = "0.1.0"
+description = "Cranelift block JIT for the SH-4 interpreter: block cache, code generation, dispatch helpers"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+cranelift-codegen = "0.138.0"
+cranelift-frontend = "0.138.0"
+cranelift-jit = "0.138.0"
+cranelift-module = "0.138.0"
+cranelift-native = "0.138.0"
+sh4.workspace = true
+
+# This is the only crate in the workspace that may use `unsafe` (see docs/jit.md). Every unsafe
+# block carries a SAFETY comment; the workspace clippy set applies unchanged.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+cast_possible_truncation = "allow"
+cast_lossless = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+undocumented_unsafe_blocks = "deny"

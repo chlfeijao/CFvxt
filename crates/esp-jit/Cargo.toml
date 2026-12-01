@@ -1,0 +1,30 @@
+[package]
+name = "esp-jit"
+version = "0.1.0"
+description = "Cranelift native engine for the esp-dsp ESP interpreter: one compiled frame per program"
+edition.workspace = true
+rust-version.workspace = true
+license = "GPL-3.0-only"
+publish.workspace = true
+
+[dependencies]
+esp-dsp.workspace = true
+cranelift-codegen = "0.138.0"
+cranelift-frontend = "0.138.0"
+cranelift-jit = "0.138.0"
+cranelift-module = "0.138.0"
+cranelift-native = "0.138.0"
+
+# The kernel calls into the chip through raw pointers, so this crate uses `unsafe`. Every unsafe
+# block carries a SAFETY comment; the rules below are the ones crates/jit uses.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+cast_possible_truncation = "allow"
+cast_lossless = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+undocumented_unsafe_blocks = "deny"

@@ -1,0 +1,3 @@
+# Read by `cargo xtask bundle`. The bundle names carry no Roland branding.
+[vxt-plugin]
+name = "VXT Emulator"

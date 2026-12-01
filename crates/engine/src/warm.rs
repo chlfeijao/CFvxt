@@ -1,0 +1,197 @@
+//! Cold-JIT warm-up.
+//!
+//! The block JIT compiles a block at about a millisecond each. Left to the worker, the first notes
+//! and program changes stall it for a second or more, and the host hears that as silence. Two
+//! measures keep that from happening. The live JIT is tiered (`Options::jit_hot_after`): a block is
+//! interpreted until it has run a few times, so code that runs once never costs a compile. And the
+//! engine learns which blocks a short scripted session runs often, on a fork of the machine that
+//! runs unpaced, and queues the same entry points on the live machine's compile workers. The
+//! workers install them while audio already plays; a block that is not installed yet runs
+//! interpreted, which is exact. Waiting for the warm list before reporting ready would take seconds
+//! (16 s to ready from the cache with synchronous compiles, 2 s when waiting for the workers) and
+//! measured no better for dropouts.
+//!
+//! Compilation reads the live machine's own memory and state (the fork is only used to find the
+//! entry points), so every block is compiled from the bytes that the live machine executes. A
+//! block whose code later changes is dropped by the JIT's page invalidation, as usual.
+
+use std::fs;
+use std::io;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use machine::Machine;
+use machine::dsp::CPU_HZ;
+use sh4_jit::Key;
+
+use crate::engine::Options;
+
+/// File magic and format version of the entry-point cache.
+const MAGIC: &[u8; 8] = b"VXTJIT03";
+/// Executions a block needs during the session to enter the warm list. Blocks that run less are
+/// left to the live JIT, which compiles them once they are hot there.
+const WARM_HOT_AFTER: u32 = 64;
+/// Emulated length of the scripted session.
+const SESSION_SECONDS: f64 = 7.5;
+/// Longest run between two checks of the stop flag, in CPU cycles (10 ms of emulated time).
+const CHUNK_CYCLES: u64 = CPU_HZ / 100;
+
+/// Entry points (PC and key) of the blocks the session compiles, from the cache file when it
+/// exists, else found by running the session on a fork of `base`. `None` if stopped meanwhile.
+///
+/// # Errors
+/// Fails only if the fork cannot be made or the JIT cannot start on this host.
+pub(crate) fn entry_points(
+    base: &Machine,
+    hot_after: u32,
+    cache_dir: &Path,
+    hash: &str,
+    stop: &AtomicBool,
+) -> Result<Option<Vec<(u32, Key)>>, String> {
+    let path = cache_dir.join(format!("{hash}-v{}-jit-hot{hot_after}.keys", machine::SNAPSHOT_VERSION));
+    if let Ok(keys) = read_keys(&path) {
+        return Ok(Some(keys));
+    }
+    let Some(keys) = record(base, hot_after, stop)? else {
+        return Ok(None);
+    };
+    // The cache is an optimisation: a failed write only means the session runs again next time.
+    let _ = write_keys(&path, &keys);
+    Ok(Some(keys))
+}
+
+/// The session: every program in turn, with a chord and a single note on each. Each entry is
+/// `(seconds from the start, MIDI bytes)`, in time order.
+fn script() -> Vec<(f64, Vec<u8>)> {
+    let mut events = Vec::new();
+    for k in 0..16u8 {
+        let t = 0.2 + f64::from(k) * 0.45;
+        let single = 0x30 + (k * 5) % 48;
+        events.push((t, vec![0xc0, k]));
+        events.push((t + 0.05, vec![0x90, 0x3c, 100]));
+        events.push((t + 0.05, vec![0x90, 0x40, 100]));
+        events.push((t + 0.05, vec![0x90, 0x43, 100]));
+        events.push((t + 0.15, vec![0x90, single, 127]));
+        events.push((t + 0.35, vec![0x80, 0x3c, 64]));
+        events.push((t + 0.35, vec![0x80, 0x40, 64]));
+        events.push((t + 0.35, vec![0x80, 0x43, 64]));
+        events.push((t + 0.4, vec![0x80, single, 64]));
+    }
+    events
+}
+
+/// Run the session on a fork of `base` with the JIT on, and list the blocks it compiled.
+fn record(base: &Machine, hot_after: u32, stop: &AtomicBool) -> Result<Option<Vec<(u32, Key)>>, String> {
+    let mut fork = base.fork()?;
+    fork.enable_jit()?;
+    if let Some(jit) = fork.jit.as_deref_mut() {
+        jit.set_hot_after(hot_after);
+    }
+    let origin = fork.cycles;
+    let end = origin + seconds_to_cycles(SESSION_SECONDS);
+    let script = script();
+    let mut next = 0;
+    while fork.cycles < end {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        while let Some((at, bytes)) = script.get(next) {
+            if origin + seconds_to_cycles(*at) > fork.cycles {
+                break;
+            }
+            fork.board.soc.serial_rx_push(1, bytes);
+            next += 1;
+        }
+        let script_end = script.get(next).map_or(end, |(at, _)| (origin + seconds_to_cycles(*at)).min(end));
+        let target = script_end.min(fork.cycles + CHUNK_CYCLES).max(fork.cycles + 1);
+        fork.run_cycles(target);
+        fork.board.dsp.take_capture();
+    }
+    Ok(fork.jit.as_ref().map(|j| j.block_keys()))
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss, reason = "a session length in seconds")]
+fn seconds_to_cycles(seconds: f64) -> u64 {
+    (seconds * CPU_HZ as f64) as u64
+}
+
+/// Queue the compile of `keys` on the live machine's compile worker (the JIT is tiered at
+/// `hot_after` afterwards), reading the live machine's memory. Returns how many entries were queued
+/// (compiled on the calling thread when the JIT has no worker). The code is installed as the workers
+/// finish it, by the lookups the machine makes anyway; until then those blocks are interpreted. Stops
+/// queuing early when `stop` is set.
+pub(crate) fn precompile(m: &mut Machine, keys: &[(u32, Key)], hot_after: u32, stop: &AtomicBool) -> usize {
+    let Machine { board, jit, .. } = m;
+    let Some(jit) = jit.as_deref_mut() else {
+        return 0;
+    };
+    let (requests, compiled) = (jit.stats.async_requests, jit.stats.compiled);
+    jit.set_hot_after(1);
+    for &(pc, key) in keys {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let _ = jit.lookup(board, pc, key);
+    }
+    jit.set_hot_after(hot_after);
+    usize::try_from((jit.stats.async_requests - requests) + (jit.stats.compiled - compiled)).unwrap_or(usize::MAX)
+}
+
+fn read_keys(path: &Path) -> io::Result<Vec<(u32, Key)>> {
+    let bytes = fs::read(path)?;
+    let bad = || io::Error::new(io::ErrorKind::InvalidData, "bad JIT entry-point cache");
+    if bytes.len() < 12 || &bytes[..8] != MAGIC {
+        return Err(bad());
+    }
+    let count = u32::from_le_bytes(bytes[8..12].try_into().map_err(|_| bad())?) as usize;
+    if bytes.len() != 12 + 5 * count {
+        return Err(bad());
+    }
+    Ok(bytes[12..]
+        .chunks_exact(5)
+        .map(|c| (u32::from_le_bytes([c[0], c[1], c[2], c[3]]), Key::from_bits(c[4])))
+        .collect())
+}
+
+fn write_keys(path: &Path, keys: &[(u32, Key)]) -> io::Result<()> {
+    let mut bytes = Vec::with_capacity(12 + 5 * keys.len());
+    bytes.extend_from_slice(MAGIC);
+    bytes.extend_from_slice(&(keys.len() as u32).to_le_bytes());
+    for &(pc, key) in keys {
+        bytes.extend_from_slice(&pc.to_le_bytes());
+        bytes.push(key.bits());
+    }
+    let tmp = path.with_extension("keys.tmp");
+    fs::write(&tmp, bytes)?;
+    fs::rename(tmp, path)
+}
+
+/// Set up the live machine's JIT for the worker: tiered at `opts.jit_hot_after`, and, when
+/// `opts.warm_jit` is set, the blocks of the scripted session compiled before the worker starts
+/// producing audio. A failure leaves the JIT to compile on demand, as before.
+pub(crate) fn warm_up(m: &mut Machine, opts: &Options, cache_dir: &Path, hash: &str, stop: &AtomicBool) {
+    let hot = opts.jit_hot_after.max(1);
+    let Some(jit) = m.jit.as_deref_mut() else {
+        return;
+    };
+    jit.set_hot_after(hot);
+    if !opts.warm_jit {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let warm_hot = WARM_HOT_AFTER.max(hot);
+    let Ok(Some(keys)) = entry_points(m, warm_hot, cache_dir, hash, stop) else {
+        return;
+    };
+    let found = started.elapsed();
+    let queued = precompile(m, &keys, hot, stop);
+    if std::env::var_os("VXT_WARM_LOG").is_some() {
+        eprintln!(
+            "warm-up: {} entry points ({} queued or compiled) found in {:.2} s, handed over in {:.3} s",
+            keys.len(),
+            queued,
+            found.as_secs_f64(),
+            started.elapsed().saturating_sub(found).as_secs_f64()
+        );
+    }
+}
