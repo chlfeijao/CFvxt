@@ -136,6 +136,9 @@ pub(crate) fn run(
         let origin = m.cycles;
         shared.set_restore(report);
         shared.set_status(Status::Ready { from_cache, elapsed: started.elapsed() });
+        if config.card == CardMode::VSynth {
+            card.assign_controllers(&mut m, crate::controllers::setup_messages());
+        }
         let ring = Ring {
             capacity: ring_capacity,
             target: config.options.target_fill_frames,
@@ -584,6 +587,8 @@ struct CardSync {
     reply_until: u64,
     /// The machine cycle until which missing stored patch names are still waited for.
     names_until: u64,
+    /// `SysEx` a host Program Change must not drop: the controller CC assignments sent at start.
+    keep: Vec<Vec<u8>>,
 }
 
 struct Readback {
@@ -603,7 +608,17 @@ impl CardSync {
         });
         // The V-Synth has no readback to wait for, so its host SysEx is paced at twice cable speed.
         let outbox = if Model::from_card(card).is_none() { SysexOutbox::vsynth() } else { SysexOutbox::default() };
-        Self { outbox, readback, refresh_at: 0, reply_until: 0, names_until: 0 }
+        Self { outbox, readback, refresh_at: 0, reply_until: 0, names_until: 0, keep: Vec::new() }
+    }
+
+    /// Queue the controller CC assignments (see `controllers::setup_messages`) behind any `SysEx`
+    /// already waiting. They are kept through a host Program Change, so a Program Change that arrives
+    /// right after start cannot lose them.
+    fn assign_controllers(&mut self, m: &mut Machine, messages: Vec<Vec<u8>>) {
+        for msg in &messages {
+            self.midi_raw(m, msg.clone());
+        }
+        self.keep = messages;
     }
 
     /// Whether the card needs machine time at `now`: `SysEx` is still queued, the last message's
@@ -682,11 +697,12 @@ impl CardSync {
     }
 
     /// A host Program Change was taken off the MIDI queue. On the V-Synth (the only card with no
-    /// readback) the `SysEx` still waiting belongs to the patch being replaced, so it is dropped and
-    /// the new queue length is published. The VC cards keep their queue.
+    /// readback) the `SysEx` still waiting belongs to the patch being replaced, so it is dropped, except
+    /// the controller assignments in `keep`, and the new queue length is published. The VC cards keep
+    /// their queue.
     fn drop_pending_sysex(&mut self, shared: &Shared) {
         if self.readback.is_none() {
-            self.outbox.clear_sysex();
+            self.outbox.clear_sysex_except(&self.keep);
             self.publish_queued(shared);
         }
     }

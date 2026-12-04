@@ -627,11 +627,10 @@ impl SysexOutbox {
         self.queue.push_back(msg);
     }
 
-    /// Drop every `SysEx` message still waiting, keeping the non-`SysEx` entries in their order. A host
-    /// Program Change that overtakes a roll uses this: the writes still queued belong to the patch it
-    /// replaces.
-    pub fn clear_sysex(&mut self) {
-        self.queue.retain(|q| q.first() != Some(&0xF0));
+    /// Drop every `SysEx` message still waiting except the ones equal to a message in `keep`, which stay
+    /// in their place. Non-`SysEx` entries are kept in order, so a queued Program Change keeps its place.
+    pub fn clear_sysex_except(&mut self, keep: &[Vec<u8>]) {
+        self.queue.retain(|q| q.first() != Some(&0xF0) || keep.contains(q));
     }
 
     /// Index of the first entry after the last non-`SysEx` entry (0 when there is none).
@@ -710,7 +709,7 @@ mod tests {
         out.push_non_sysex(pc.clone());
         out.push(rq1(Model::Vc1, 128, 0x40));
         assert_eq!(out.len(), 5);
-        out.clear_sysex();
+        out.clear_sysex_except(&[]);
         assert_eq!(out.len(), 2);
         let mut popped = Vec::new();
         let mut now = 0;
@@ -721,6 +720,32 @@ mod tests {
             now += 1_000_000;
         }
         assert_eq!(popped, vec![pc.clone(), pc]);
+    }
+
+    #[test]
+    fn clear_sysex_except_keeps_the_listed_messages_in_order() {
+        let mut out = SysexOutbox::default();
+        let pc = vec![0xC0, 0x05];
+        let kept_a = dt1(Model::Vc1, 128, &[0x01]);
+        let kept_b = dt1(Model::Vc1, 129, &[0x02]);
+        out.push(kept_a.clone());
+        out.push(dt1(Model::Vc1, 130, &[0x03]));
+        out.push_non_sysex(pc.clone());
+        out.push(kept_b.clone());
+        out.push(rq1(Model::Vc1, 128, 0x40));
+        out.push_non_sysex(pc.clone());
+        assert_eq!(out.len(), 6);
+        out.clear_sysex_except(&[kept_a.clone(), kept_b.clone()]);
+        assert_eq!(out.len(), 4);
+        let mut popped = Vec::new();
+        let mut now = 0;
+        while !out.is_empty() {
+            if let Some(msg) = out.due(now) {
+                popped.push(msg);
+            }
+            now += 1_000_000;
+        }
+        assert_eq!(popped, vec![kept_a, pc.clone(), kept_b, pc]);
     }
 
     #[test]
