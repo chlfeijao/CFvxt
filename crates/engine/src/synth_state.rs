@@ -319,6 +319,40 @@ pub struct ZoneState {
     pub cosm2: CosmState,
 }
 
+/// Number of modulation matrix slots in a Temporary Patch.
+pub const MATRIX_SLOTS: usize = 8;
+
+/// One modulation matrix slot: a source routed to two destinations, each with its own sense.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MatrixSlot {
+    /// Modulation source, `0..=108`.
+    pub source: u8,
+    /// First destination, `0..=78`.
+    pub dest1: u8,
+    /// Sense towards `dest1`, `-63..=63`.
+    pub sens1: i8,
+    /// Second destination, `0..=78`.
+    pub dest2: u8,
+    /// Sense towards `dest2`, `-63..=63`.
+    pub sens2: i8,
+}
+
+/// One field of a matrix slot, declared in parameter id order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MatrixField {
+    Source,
+    Dest1,
+    Sens1,
+    Dest2,
+    Sens2,
+}
+
+/// Parameter id of `field` in matrix `slot` (five consecutive ids per slot).
+#[must_use]
+pub const fn matrix_pid(slot: usize, field: MatrixField) -> usize {
+    0x014D + 5 * slot + field as usize
+}
+
 /// Complete live V-Synth XT Temporary Patch state snapshot.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SynthState {
@@ -361,6 +395,8 @@ pub struct SynthState {
     // Zones
     pub zone_splits: [u8; 15],
     pub zones: [ZoneState; 16],
+    /// The patch's modulation matrix, one [`MatrixSlot`] per slot.
+    pub matrix: [MatrixSlot; MATRIX_SLOTS],
     /// The raw `DT1` bytes of the blocks the fields above are written through.
     pub sysex: Arc<SysexImage>,
 }
@@ -478,7 +514,7 @@ impl SysexImage {
             let bytes = (0..len).map(|o| sysex_byte(ram, block_va, first_pid + o)).collect();
             blocks.insert([0x10, 0x00, prefix], bytes);
         };
-        add(0x00, PATCH_BASE_VA, 0x0103, 0x30);
+        add(0x00, PATCH_BASE_VA, 0x0103, 0x72);
         add(0x02, MFX_BASE_VA, 0x0177, 0x44);
         add(0x04, CHO_BASE_VA, 0x01FC, 0x23);
         add(0x06, REV_BASE_VA, 0x0230, 0x22);
@@ -518,6 +554,19 @@ pub fn is_vsynth_os_active(m: &Machine) -> bool {
 
 fn rp(ram: &[u8], va: u32, pid: usize) -> i32 {
     read_param(ram, va, pid).unwrap_or(0)
+}
+
+fn read_matrix(ram: &[u8], patch_va: u32) -> [MatrixSlot; MATRIX_SLOTS] {
+    std::array::from_fn(|slot| {
+        let field = |f: MatrixField| rp(ram, patch_va, matrix_pid(slot, f));
+        MatrixSlot {
+            source: field(MatrixField::Source).clamp(0, 127) as u8,
+            dest1: field(MatrixField::Dest1).clamp(0, 127) as u8,
+            sens1: field(MatrixField::Sens1).clamp(-63, 63) as i8,
+            dest2: field(MatrixField::Dest2).clamp(0, 127) as u8,
+            sens2: field(MatrixField::Sens2).clamp(-63, 63) as i8,
+        }
+    })
 }
 
 fn read_env(ram: &[u8], env_va: u32, offset: usize) -> EnvState {
@@ -706,6 +755,7 @@ impl SynthState {
             rev_params,
             zone_splits,
             zones,
+            matrix: read_matrix(ram, PATCH_BASE_VA),
             sysex: Arc::new(SysexImage::read(ram)),
         })
     }
@@ -908,6 +958,12 @@ pub fn midi_select_patch(patch_0based: u16) -> Vec<u8> {
 #[must_use]
 pub const fn addr_zone(zone: u8, dd: u8) -> [u8; 4] {
     [0x10, 0x00, 0x10 + (zone & 0x0F), dd]
+}
+
+/// Address helper for patch common parameter `pid` (`10 00 00 (pid - 0x0103)`).
+#[must_use]
+pub const fn addr_patch_common(pid: usize) -> [u8; 4] {
+    [0x10, 0x00, 0x00, (pid - 0x0103) as u8]
 }
 
 /// SysEx address helper for Zone `z` (`0..=15`) Envelope block (`10 00 (20+2*z + hi) lo`).
@@ -1123,5 +1179,40 @@ mod tests {
         let end = block(&image, [0x10, 0x00, 0x10]);
         assert_eq!(end.len(), 16);
         assert_eq!(&end[14..], &[Some(7), Some(8)]);
+    }
+
+    /// Store one matrix field as a 7-bit value with the given range and offset, at its patch-common offset.
+    fn put_matrix_field(ram: &mut [u8], slot: usize, field: MatrixField, min: u16, max: u16, zoff: u16, stored: u32) {
+        let pid = matrix_pid(slot, field);
+        let boff = pid - 0x0103;
+        put_desc(ram, pid, &Spec { boff: boff as u16, width: 7, bpos: 0, zoff, defv: zoff, min, max });
+        put_bits(ram, boff, 7, 0, stored);
+    }
+
+    #[test]
+    fn matrix_slots_read_source_dests_and_signed_senses() {
+        let mut ram = test_ram();
+        put_matrix_field(&mut ram, 0, MatrixField::Source, 0, 108, 0, 104);
+        put_matrix_field(&mut ram, 0, MatrixField::Dest1, 0, 78, 0, 12);
+        put_matrix_field(&mut ram, 0, MatrixField::Sens1, 1, 127, 64, 104);
+        put_matrix_field(&mut ram, 0, MatrixField::Dest2, 0, 78, 0, 77);
+        put_matrix_field(&mut ram, 0, MatrixField::Sens2, 1, 127, 64, 1);
+        put_matrix_field(&mut ram, 7, MatrixField::Source, 0, 108, 0, 50);
+        put_matrix_field(&mut ram, 7, MatrixField::Dest1, 0, 78, 0, 33);
+        put_matrix_field(&mut ram, 7, MatrixField::Sens1, 1, 127, 64, 127);
+        put_matrix_field(&mut ram, 7, MatrixField::Dest2, 0, 78, 0, 5);
+        put_matrix_field(&mut ram, 7, MatrixField::Sens2, 1, 127, 64, 70);
+
+        let matrix = read_matrix(&ram, TEST_BLOCK_VA);
+        assert_eq!(matrix[0], MatrixSlot { source: 104, dest1: 12, sens1: 40, dest2: 77, sens2: -63 });
+        assert_eq!(matrix[7], MatrixSlot { source: 50, dest1: 33, sens1: 63, dest2: 5, sens2: 6 });
+    }
+
+    #[test]
+    fn matrix_pids_and_addresses_follow_the_firmware_layout() {
+        assert_eq!(matrix_pid(0, MatrixField::Source), 0x014D);
+        assert_eq!(matrix_pid(7, MatrixField::Sens2), 0x0174);
+        assert_eq!(addr_patch_common(0x014D), [0x10, 0x00, 0x00, 0x4A]);
+        assert_eq!(addr_patch_common(0x0174), [0x10, 0x00, 0x00, 0x71]);
     }
 }
