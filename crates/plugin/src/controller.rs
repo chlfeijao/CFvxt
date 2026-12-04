@@ -67,7 +67,6 @@ impl Sender {
 }
 
 /// One step of a controller gesture, queued by the UI and applied through the host's `ParamSetter`.
-#[allow(dead_code)] // used by the MATRIX page
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ControllerEdit {
     Begin(Controller),
@@ -77,7 +76,6 @@ pub enum ControllerEdit {
 }
 
 /// Apply the queued edits through the host, in order, and empty the queue.
-#[allow(dead_code)] // used by the MATRIX page
 pub(crate) fn apply(setter: &ParamSetter, params: &VxtParams, edits: &mut Vec<ControllerEdit>) {
     for edit in edits.drain(..) {
         match edit {

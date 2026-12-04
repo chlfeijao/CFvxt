@@ -18,6 +18,8 @@ use std::sync::Arc;
 
 use machine::Machine;
 
+use crate::controllers::PAD_HOLD_PID;
+
 /// Base P1 virtual address of `m.board.xt_ram` (Area 2).
 const XT_RAM_BASE: u32 = 0x8800_0000;
 /// Master parameter descriptor table in `xt_ram` (12 bytes per `param_id`).
@@ -376,6 +378,8 @@ pub struct SynthState {
     pub bend_down: u8,
     pub arp_sw: bool,
     pub arp_hold: bool,
+    /// The Time Trip pad's Hold switch (the arpeggio block, not patch common).
+    pub pad_hold: bool,
     // Effects
     pub mfx_sw: bool,
     pub mfx_type: u8,
@@ -554,6 +558,11 @@ pub fn is_vsynth_os_active(m: &Machine) -> bool {
 
 fn rp(ram: &[u8], va: u32, pid: usize) -> i32 {
     read_param(ram, va, pid).unwrap_or(0)
+}
+
+/// Whether the pad's Hold switch is on. It sits in the arpeggio block at `arp_va`.
+fn read_pad_hold(ram: &[u8], arp_va: u32) -> bool {
+    PAD_HOLD_PID.is_some_and(|pid| rp(ram, arp_va, pid) != 0)
 }
 
 fn read_matrix(ram: &[u8], patch_va: u32) -> [MatrixSlot; MATRIX_SLOTS] {
@@ -741,6 +750,7 @@ impl SynthState {
             rev_sw: rp(ram, PATCH_BASE_VA, 0x0122) != 0,
             arp_sw: rp(ram, ARP_BASE_VA, 0x042E) != 0,
             arp_hold: rp(ram, ARP_BASE_VA, 0x042F) != 0,
+            pad_hold: read_pad_hold(ram, ARP_BASE_VA),
             mfx_type: rp(ram, MFX_BASE_VA, 0x0177).clamp(0, (MFX_TYPES.len() - 1) as i32) as u8,
             mfx_level: rp(ram, MFX_BASE_VA, 0x0178).clamp(0, 127) as u8,
             mfx_cho_send: rp(ram, MFX_BASE_VA, 0x0179).clamp(0, 127) as u8,
@@ -1206,6 +1216,15 @@ mod tests {
         let matrix = read_matrix(&ram, TEST_BLOCK_VA);
         assert_eq!(matrix[0], MatrixSlot { source: 104, dest1: 12, sens1: 40, dest2: 77, sens2: -63 });
         assert_eq!(matrix[7], MatrixSlot { source: 50, dest1: 33, sens1: 63, dest2: 5, sens2: 6 });
+    }
+
+    #[test]
+    fn pad_hold_reads_the_arpeggio_block_switch() {
+        let mut ram = test_ram();
+        put_desc(&mut ram, 0x042D, &Spec { boff: 2, width: 1, bpos: 0, zoff: 0, defv: 0, min: 0, max: 1 });
+        assert!(!read_pad_hold(&ram, TEST_BLOCK_VA), "Hold is off by default");
+        put_bits(&mut ram, 2, 1, 0, 1);
+        assert!(read_pad_hold(&ram, TEST_BLOCK_VA));
     }
 
     #[test]

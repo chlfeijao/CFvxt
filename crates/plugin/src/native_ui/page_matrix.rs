@@ -1,31 +1,35 @@
-//! MATRIX page: the eight modulation slots of the patch. Each slot routes one source to two
-//! destinations, each with a signed sense. Rows follow the approved mockup (1000 × 750, scaled by
-//! 0.64 onto the 640 × 480 canvas). The CONTROLLERS strip below the rows is drawn by a later section,
-//! and [`STRIP_H`] keeps that space free.
+//! MATRIX page: the eight modulation slots of the patch, and below them the CONTROLLERS strip: three
+//! host-driven rings (C1, C2, BEAM) and the X-Y pad. Rows and strip follow the approved mockup
+//! (1000 × 750, scaled by 0.64 onto the 640 × 480 canvas).
 
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
     reason = "slot indices and 7-bit matrix values are small; geometry stays in screen points"
 )]
 
-use nih_plug_egui::egui::{self, Align2, Color32, Painter, Pos2, Rect, Sense, Stroke, Vec2};
+use nih_plug_egui::egui::{self, Align2, Color32, CornerRadius, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use vxt_engine::synth_state::{
     MATRIX_SLOTS, MatrixField, MatrixSlot, SynthCatalog, addr_patch_common, dt1_biased, dt1_u7, matrix_pid,
 };
+
+use crate::controller::ControllerEdit;
 
 use super::kit::{self, RingSize, RingSpec};
 use super::matrix_labels::{self, Group};
 use super::theme::{self, font_mono};
 use super::{ActivePicker, NativeAction, NativeUiState};
+use vxt_engine::controllers::Controller;
 
 /// Height kept free at the bottom of the page for the CONTROLLERS strip.
 pub(super) const STRIP_H: f32 = 80.0;
 
 /// Mockup units to screen points.
 const K: f32 = 0.64;
-/// The mockup's origin, in screen points from the top-left of the canvas to the page rect's
-/// top-left corner: the rect starts 24 pt in from the left and 40 pt down (status line and padding).
+/// Where the page rect starts on the 640 × 480 canvas, in screen points: 24 pt in from the left
+/// (the body's side margin) and 40 pt down (the status line). [`Canvas::at`] subtracts it, so a
+/// mockup point lands relative to the page rect's top-left corner rather than the canvas's.
 const ORIGIN: Vec2 = Vec2::new(24.0, 40.0);
 
 /// Highest source and destination value the firmware stores.
@@ -46,6 +50,18 @@ const DEST_LABEL_DX: f32 = 80.0;
 const SOURCE_X: f32 = 90.0;
 const SOURCE_LABEL_W: f32 = 186.0;
 const DEST_LABEL_W: f32 = 236.0;
+
+/// The strip's controllers: each host parameter, its caption and the mockup x of its ring centre.
+/// The ring sits on the strip's middle line, [`RING_Y`]; the caption and value sit to its right.
+const CONTROLLER_RINGS: [(Controller, &str, f32); 3] = [(Controller::C1, "C1", 300.0), (Controller::C2, "C2", 430.0), (Controller::Beam, "BEAM", 560.0)];
+const RING_Y: f32 = 625.0;
+/// Mockup x offset of a ring's caption from the ring's centre.
+const CAPTION_DX: f32 = 26.0;
+/// The X-Y pad's square, as mockup corners (top-left and bottom-right).
+const PAD_TL: (f32, f32) = (720.0, 574.0);
+const PAD_BR: (f32, f32) = (828.0, 682.0);
+/// The pad's centre in normalized units: where a released pad without Hold returns.
+const PAD_CENTRE: f32 = 64.0 / 127.0;
 
 /// Source groups in picker order, with their headings. `OFF` has no heading: its one entry says it.
 const SOURCE_GROUPS: [(Group, &str); 5] = [
@@ -117,6 +133,7 @@ struct Row {
 /// Draw the MATRIX page inside `rect` (the 640 × 400 content area, below the page's top padding).
 pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: Option<&SynthCatalog>, actions: &mut Vec<NativeAction>) {
     let rows_rect = Rect::from_min_max(rect.min, Pos2::new(rect.right(), rect.bottom() - STRIP_H));
+    let strip_rect = Rect::from_min_max(Pos2::new(rect.left(), rows_rect.bottom()), rect.max);
     let cv = Canvas { painter: ui.painter().with_clip_rect(rows_rect), rect };
 
     cv.text(36.0, 98.0, 40.0, 6.0, "MATRIX", theme::INK);
@@ -141,11 +158,152 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
             dest_cell(ui, &cv, state, row, d, dest);
         }
     }
+
+    let strip = Canvas { painter: ui.painter().with_clip_rect(strip_rect), rect };
+    controllers_strip(ui, &strip, state, actions);
+}
+
+/// The CONTROLLERS strip: the C1, C2 and BEAM rings and the X-Y pad, read from the engine's
+/// controller values and the Pad Hold switch.
+fn controllers_strip(ui: &mut egui::Ui, cv: &Canvas, state: &mut NativeUiState, actions: &mut Vec<NativeAction>) {
+    cv.painter.line_segment([cv.at(38.0, 562.0), cv.at(962.0, 562.0)], Stroke::new(1.0_f32, theme::HAIRLINE));
+    cv.text(38.0, 610.0, 16.0, 3.0, "CONTROLLERS", theme::INK);
+    cv.text(38.0, 632.0, 14.0, 2.0, "HOST PARAMETERS", theme::INK_MUTED);
+    let engine = state.engine.controllers;
+    for (c, name, x) in CONTROLLER_RINGS {
+        controller_ring(ui, cv, actions, c, name, x, controller_value(engine, c));
+    }
+    let pad = (controller_value(engine, Controller::PadX), controller_value(engine, Controller::PadY));
+    xy_pad(ui, cv, actions, state.local.pad_hold, pad);
+}
+
+/// The engine's value of controller `c`, from `EngineInfo.controllers` in [`Controller::ALL`] order.
+fn controller_value(engine: [u8; 5], c: Controller) -> u8 {
+    Controller::ALL.iter().position(|&k| k == c).and_then(|i| engine.get(i)).copied().unwrap_or(0)
+}
+
+/// One controller as a mini ring with its caption and value beside it. A drag, scroll or double-click
+/// queues the gesture's edits.
+fn controller_ring(ui: &mut egui::Ui, cv: &Canvas, actions: &mut Vec<NativeAction>, c: Controller, name: &str, x: f32, engine: u8) {
+    let id = ui.id().with(("mx_ctl", name));
+    let running: Option<u8> = get_temp(ui, id);
+    let pressed = ui.input(|i| i.pointer.primary_down());
+    let ring = Rect::from_center_size(cv.at(x, RING_Y), Vec2::splat(RingSize::Mini.diameter()));
+    let spec = RingSpec { label: "", value: i32::from(running.unwrap_or(engine)), min: 0, max: 127, default: 0, signed: false };
+    let changed = kit::value_ring(ui, &format!("mx_ctl_{name}"), ring, RingSize::Mini, &spec).map(|v| v.clamp(0, 127) as u8);
+    let (edits, next) = ring_gesture(c, running, changed, pressed);
+    set_temp(ui, id, next);
+    actions.extend(edits.into_iter().map(NativeAction::Controller));
+
+    let shown = changed.or(running).unwrap_or(engine);
+    cv.text(x + CAPTION_DX, RING_Y - 4.0, 15.0, 2.0, name, theme::INK_SEC);
+    cv.text(x + CAPTION_DX, 642.0, 17.0, 0.0, &shown.to_string(), if shown == 0 { theme::INK_MUTED } else { theme::INK });
+}
+
+/// The edits of one frame of a ring gesture, and the value the gesture holds afterwards. A value
+/// changed while the button is held starts the gesture (`Begin`) and continues it (`Set`). A change
+/// with the button up (a scroll step, a double-click) is a gesture of its own, closed at once.
+/// Releasing the button closes the gesture.
+fn ring_gesture(c: Controller, running: Option<u8>, changed: Option<u8>, pressed: bool) -> (Vec<ControllerEdit>, Option<u8>) {
+    let mut edits = Vec::new();
+    let mut next = running;
+    if let Some(v) = changed {
+        if running.is_none() {
+            edits.push(ControllerEdit::Begin(c));
+        }
+        edits.push(ControllerEdit::Set(c, f32::from(v) / 127.0));
+        next = Some(v);
+    }
+    if !pressed && next.is_some() {
+        edits.push(ControllerEdit::End(c));
+        next = None;
+    }
+    (edits, next)
+}
+
+/// The X-Y pad: a square whose position sets both controllers. A press or drag anywhere on it moves
+/// the dot, clamped to the square; releasing it returns the pad to the centre unless Pad Hold is on.
+fn xy_pad(ui: &mut egui::Ui, cv: &Canvas, actions: &mut Vec<NativeAction>, hold: bool, engine: (u8, u8)) {
+    let square = Rect::from_min_max(cv.at(PAD_TL.0, PAD_TL.1), cv.at(PAD_BR.0, PAD_BR.1));
+    let id = ui.id().with("mx_pad");
+    let resp = ui.interact(square, id, Sense::click_and_drag());
+    let running: Option<(u8, u8)> = get_temp(ui, id);
+    let down = resp.is_pointer_button_down_on();
+    let pointed = resp.interact_pointer_pos().map(|p| pad_value(square, p));
+    let (edits, next) = pad_gesture(running, pointed, down, hold);
+    set_temp(ui, id, next);
+    actions.extend(edits.into_iter().map(NativeAction::Controller));
+
+    let (x, y) = next.or(running).unwrap_or(engine);
+    let dot = Pos2::new(square.left() + f32::from(x) / 127.0 * square.width(), square.bottom() - f32::from(y) / 127.0 * square.height());
+    let painter = &cv.painter;
+    painter.rect_filled(square, CornerRadius::ZERO, theme::ELEVATED);
+    painter.rect_stroke(square, CornerRadius::ZERO, Stroke::new(1.0_f32, theme::HAIRLINE), StrokeKind::Inside);
+    let centre_line = Stroke::new(1.0_f32, theme::with_alpha(theme::HAIRLINE, 170));
+    painter.line_segment([Pos2::new(square.center().x, square.top()), Pos2::new(square.center().x, square.bottom())], centre_line);
+    painter.line_segment([Pos2::new(square.left(), square.center().y), Pos2::new(square.right(), square.center().y)], centre_line);
+    let cross = Stroke::new(1.0_f32, theme::with_alpha(theme::ACCENT, 90));
+    painter.line_segment([Pos2::new(dot.x, square.top()), Pos2::new(dot.x, square.bottom())], cross);
+    painter.line_segment([Pos2::new(square.left(), dot.y), Pos2::new(square.right(), dot.y)], cross);
+    painter.circle_filled(dot, 6.0 * K, theme::ACCENT);
+
+    cv.text(846.0, 592.0, 15.0, 2.0, "PAD", theme::INK_SEC);
+    cv.text(846.0, 618.0, 17.0, 0.0, &format!("X {x}"), theme::INK);
+    cv.text(846.0, 642.0, 17.0, 0.0, &format!("Y {y}"), theme::INK);
+}
+
+/// The normalized value of the pad's X and Y for a point `p` on `square`: X grows to the right, Y to
+/// the top, both `0..=127`, and a point past an edge clamps to that edge.
+pub(super) fn pad_value(square: Rect, p: Pos2) -> (u8, u8) {
+    let fx = ((p.x - square.left()) / square.width()).clamp(0.0, 1.0);
+    let fy = ((square.bottom() - p.y) / square.height()).clamp(0.0, 1.0);
+    ((fx * 127.0).round() as u8, (fy * 127.0).round() as u8)
+}
+
+/// The edits sent when the pad is released: both axes back to the centre, unless Pad Hold keeps the
+/// dot where it was left (`None`).
+pub(super) fn pad_release(hold: bool) -> Option<[ControllerEdit; 2]> {
+    (!hold).then_some([ControllerEdit::Set(Controller::PadX, PAD_CENTRE), ControllerEdit::Set(Controller::PadY, PAD_CENTRE)])
+}
+
+/// The edits of one frame of a pad gesture, and the position the gesture holds afterwards. A press
+/// or drag (`down`, with the pointer's `pointer` position on the pad) begins the gesture on both axes
+/// and follows the pointer. Releasing closes it: the release edits, then one `End` per axis.
+fn pad_gesture(running: Option<(u8, u8)>, pointer: Option<(u8, u8)>, down: bool, hold: bool) -> (Vec<ControllerEdit>, Option<(u8, u8)>) {
+    let mut edits = Vec::new();
+    let mut next = running;
+    if down {
+        if let Some((x, y)) = pointer {
+            if running.is_none() {
+                edits.extend([ControllerEdit::Begin(Controller::PadX), ControllerEdit::Begin(Controller::PadY)]);
+            }
+            edits.extend([ControllerEdit::Set(Controller::PadX, f32::from(x) / 127.0), ControllerEdit::Set(Controller::PadY, f32::from(y) / 127.0)]);
+            next = Some((x, y));
+        }
+    } else if running.is_some() {
+        edits.extend(pad_release(hold).into_iter().flatten());
+        edits.extend([ControllerEdit::End(Controller::PadX), ControllerEdit::End(Controller::PadY)]);
+        next = None;
+    }
+    (edits, next)
+}
+
+/// The value a widget keeps in egui's memory between frames, if it has one.
+fn get_temp<T: Clone + Send + Sync + 'static>(ui: &egui::Ui, id: egui::Id) -> Option<T> {
+    ui.data(|d| d.get_temp::<T>(id))
+}
+
+/// Keep `value` in egui's memory for the widget `id`, or forget it when `None`.
+fn set_temp<T: Clone + Send + Sync + 'static>(ui: &egui::Ui, id: egui::Id, value: Option<T>) {
+    ui.data_mut(|d| match value {
+        Some(v) => d.insert_temp(id, v),
+        None => d.remove::<T>(id),
+    });
 }
 
 /// The source's short label over its words. Clicking either opens the source picker.
 fn source_cell(ui: &egui::Ui, cv: &Canvas, state: &mut NativeUiState, row: Row, source: u8) {
-    let (short, words) = matrix_labels::source(source).map_or(("?", ""), |l| (l.short, l.words));
+    let (short, words) = label_text(matrix_labels::source(source));
     let hit = Rect::from_min_max(cv.at(SOURCE_X - 6.0, row.yc - 22.0), cv.at(SOURCE_X + SOURCE_LABEL_W, row.yc + 22.0));
     let resp = ui.interact(hit, ui.id().with(("mx_source", row.slot)), Sense::click());
     let short_color = if row.off {
@@ -172,19 +330,25 @@ fn sense_cell(ui: &mut egui::Ui, cv: &Canvas, state: &mut NativeUiState, actions
     let spec = RingSpec { label: "", value: i32::from(sens), min: -SENS_MAX, max: SENS_MAX, default: 0, signed: true };
     let changed = kit::value_ring(ui, &format!("mx_sense{d}_{}", row.slot), ring, RingSize::Mini, &spec);
     if let Some(v) = changed {
-        let field = if d == 0 { MatrixField::Sens1 } else { MatrixField::Sens2 };
-        let bytes = write(state, row.slot, field, v);
-        state.emit(actions, bytes);
+        sense_edit(state, actions, row.slot, d, v);
     }
     let shown = changed.unwrap_or(i32::from(sens));
     let color = if row.off || shown == 0 { theme::INK_MUTED } else { theme::INK };
     cv.painter.text(cv.at(cx + VALUE_DX, row.yc), Align2::LEFT_CENTER, sens_text(shown), font_mono(&cv.painter, 17.0 * K), color);
 }
 
+/// Write destination `d`'s sense of `slot`. It is the same whether the row's source is OFF or not: an
+/// OFF row keeps its destinations and senses editable.
+pub(super) fn sense_edit(state: &mut NativeUiState, actions: &mut Vec<NativeAction>, slot: usize, d: usize, v: i32) {
+    let field = if d == 0 { MatrixField::Sens1 } else { MatrixField::Sens2 };
+    let bytes = write(state, slot, field, v);
+    state.emit(actions, bytes);
+}
+
 /// The destination's short label over its words. Clicking either opens the destination picker.
 fn dest_cell(ui: &egui::Ui, cv: &Canvas, state: &mut NativeUiState, row: Row, d: usize, dest: u8) {
     let label = matrix_labels::dest(dest);
-    let (short, words) = label.map_or(("?", ""), |l| (l.short, l.words));
+    let (short, words) = label_text(label);
     let off = row.off || label.is_some_and(|l| l.group == Group::Off);
     let x = DEST_RING_X[d] + DEST_LABEL_DX;
     let hit = Rect::from_min_max(cv.at(x - 6.0, row.yc - 22.0), cv.at(x + DEST_LABEL_W, row.yc + 22.0));
@@ -203,6 +367,11 @@ fn dest_cell(ui: &egui::Ui, cv: &Canvas, state: &mut NativeUiState, row: Row, d:
         state.picker_search.clear();
         state.picker = Some(ActivePicker::MatrixDest { slot: row.slot as u8, second: d == 1 });
     }
+}
+
+/// The short and words text of a matrix label: `?` and nothing for a value the table does not name.
+fn label_text(label: Option<&matrix_labels::Label>) -> (&'static str, &'static str) {
+    label.map_or(("?", ""), |l| (l.short, l.words))
 }
 
 /// Signed text of a sense: `+40`, `-12`, `0`.
@@ -279,15 +448,15 @@ fn sections(labels: &[matrix_labels::Label], groups: &[(Group, &'static str)], q
         .collect()
 }
 
-/// The entries of `group` in `labels` whose caption matches `q`. Only index 0 is OFF: the hole at
-/// 32 is not offered.
+/// The entries of `group` in `labels` whose caption or short label matches `q`. Only index 0 is OFF:
+/// the hole at 32 is not offered.
 fn group_items(labels: &[matrix_labels::Label], group: Group, q: &str, caption: fn(&matrix_labels::Label) -> String) -> Vec<(u16, String)> {
     labels
         .iter()
         .enumerate()
         .filter(|(i, l)| l.group == group && !(group == Group::Off && *i != 0))
+        .filter(|(_, l)| q.is_empty() || caption(l).to_ascii_lowercase().contains(q) || l.short.to_ascii_lowercase().contains(q))
         .map(|(i, l)| (i as u16, caption(l)))
-        .filter(|(_, s)| q.is_empty() || s.to_ascii_lowercase().contains(q))
         .collect()
 }
 
@@ -364,6 +533,99 @@ mod tests {
         assert_eq!(sections[0].heading, None);
         assert_eq!(sections[0].items, vec![(0, "OFF".to_owned())]);
         assert_eq!(sections[1].heading, Some("MIDI CC"));
+    }
+
+    #[test]
+    fn an_off_row_still_writes_through_the_sense_control() {
+        let mut st = NativeUiState::default();
+        assert_eq!(st.local.matrix[0].source, 0, "row 1 is OFF");
+        let mut actions = Vec::new();
+        sense_edit(&mut st, &mut actions, 0, 0, 5);
+        assert_eq!(st.local.matrix[0].sens1, 5);
+        assert!(actions.iter().any(|a| matches!(a, NativeAction::MidiRaw(bytes) if !bytes.is_empty())));
+    }
+
+    #[test]
+    fn the_filter_matches_the_short_label_too() {
+        let dest = matrix_labels::DESTS.iter().position(|l| l.short == "OSC1-PITCH").expect("OSC1-PITCH is a destination");
+        let found: Vec<u16> = dest_sections("osc1-pitch").iter().flat_map(|s| s.items.iter().map(|(v, _)| *v)).collect();
+        assert!(found.contains(&(dest as u16)));
+        let knob = matrix_labels::SOURCES.iter().position(|l| l.short == "KNOB1").expect("KNOB1 is a source");
+        let found: Vec<u16> = source_sections("knob").iter().flat_map(|s| s.items.iter().map(|(v, _)| *v)).collect();
+        assert!(found.contains(&(knob as u16)));
+    }
+
+    #[test]
+    fn unknown_labels_fall_back_to_a_question_mark() {
+        assert!(matrix_labels::source(120).is_none());
+        assert!(matrix_labels::dest(90).is_none());
+        assert_eq!(label_text(matrix_labels::source(120)), ("?", ""));
+        assert_eq!(label_text(matrix_labels::dest(90)), ("?", ""));
+    }
+
+    #[test]
+    fn pad_corners_map_to_the_range_ends() {
+        let square = Rect::from_min_size(Pos2::new(100.0, 50.0), Vec2::splat(70.0));
+        assert_eq!(pad_value(square, square.left_bottom()), (0, 0));
+        assert_eq!(pad_value(square, square.right_top()), (127, 127));
+        let (x, y) = pad_value(square, square.center());
+        assert!((i32::from(x) - 64).abs() <= 1 && (i32::from(y) - 64).abs() <= 1, "centre is ({x}, {y})");
+    }
+
+    #[test]
+    fn a_drag_past_the_edge_clamps() {
+        let square = Rect::from_min_size(Pos2::new(100.0, 50.0), Vec2::splat(70.0));
+        let out = 50.0;
+        assert_eq!(pad_value(square, Pos2::new(square.left() - out, square.bottom() + out)), (0, 0));
+        assert_eq!(pad_value(square, Pos2::new(square.right() + out, square.top() - out)), (127, 127));
+    }
+
+    #[test]
+    fn releasing_the_pad_without_hold_returns_to_the_centre() {
+        let centre = 64.0 / 127.0;
+        assert_eq!(pad_release(false), Some([ControllerEdit::Set(Controller::PadX, centre), ControllerEdit::Set(Controller::PadY, centre)]));
+        assert_eq!(pad_release(true), None);
+    }
+
+    #[test]
+    fn a_pad_drag_begins_sets_and_ends_each_axis_once() {
+        let (edits, running) = pad_gesture(None, Some((10, 20)), true, false);
+        assert_eq!(
+            edits,
+            vec![
+                ControllerEdit::Begin(Controller::PadX),
+                ControllerEdit::Begin(Controller::PadY),
+                ControllerEdit::Set(Controller::PadX, 10.0 / 127.0),
+                ControllerEdit::Set(Controller::PadY, 20.0 / 127.0),
+            ]
+        );
+        assert_eq!(running, Some((10, 20)));
+        let (edits, running) = pad_gesture(running, Some((12, 22)), true, false);
+        assert_eq!(edits.len(), 2, "a held drag sends only its Sets");
+        assert_eq!(running, Some((12, 22)));
+        let (edits, running) = pad_gesture(running, None, false, false);
+        assert_eq!(edits.len(), 4, "release sends the centre Sets, then one End per axis");
+        assert_eq!(edits[2], ControllerEdit::End(Controller::PadX));
+        assert_eq!(edits[3], ControllerEdit::End(Controller::PadY));
+        assert_eq!(running, None);
+    }
+
+    #[test]
+    fn a_ring_drag_is_one_gesture_and_a_scroll_is_one_step() {
+        let (edits, running) = ring_gesture(Controller::C1, None, Some(3), true);
+        assert_eq!(edits, vec![ControllerEdit::Begin(Controller::C1), ControllerEdit::Set(Controller::C1, 3.0 / 127.0)]);
+        assert_eq!(running, Some(3));
+        let (edits, running) = ring_gesture(Controller::C1, running, Some(4), true);
+        assert_eq!(edits, vec![ControllerEdit::Set(Controller::C1, 4.0 / 127.0)]);
+        let (edits, running) = ring_gesture(Controller::C1, running, None, false);
+        assert_eq!(edits, vec![ControllerEdit::End(Controller::C1)]);
+        assert_eq!(running, None);
+        let (edits, running) = ring_gesture(Controller::Beam, None, Some(9), false);
+        assert_eq!(
+            edits,
+            vec![ControllerEdit::Begin(Controller::Beam), ControllerEdit::Set(Controller::Beam, 9.0 / 127.0), ControllerEdit::End(Controller::Beam)]
+        );
+        assert_eq!(running, None);
     }
 
     #[test]

@@ -1,5 +1,6 @@
-//! Colour and layout of the HD editor's floating picker: a scrim over the body with a list of PCM
-//! waveforms or MFX types to choose from.
+//! Colour and layout of the HD editor's floating picker: a scrim over the body with a list to choose
+//! from. The list is PCM waveforms, MFX types, or a MATRIX slot's source or destination. Each kind of
+//! picker keeps its own scroll position, so a list opened after another starts at its top.
 
 #![allow(
     clippy::cast_possible_truncation,
@@ -112,7 +113,7 @@ fn picker_layer(
 
     let row_h = 22.0;
     let col_w = (list_r.width() - 16.0) * 0.5;
-    egui::ScrollArea::vertical().id_salt("vxt_picker_scroll").max_height(list_r.height()).show_rows(&mut l_ui, row_h, rows.len(), |ui, range| {
+    egui::ScrollArea::vertical().id_salt(("vxt_picker_scroll", picker)).max_height(list_r.height()).show_rows(&mut l_ui, row_h, rows.len(), |ui, range| {
         for r in range {
             let (rr, _) = ui.allocate_exact_size(Vec2::new(list_r.width() - 10.0, row_h), Sense::hover());
             match &rows[r] {

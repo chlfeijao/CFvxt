@@ -34,6 +34,7 @@ use vxt_engine::synth_state::{
     SynthCatalog, SynthState, dt1_biased, dt1_nib4_u16, dt1_u7, midi_select_patch,
 };
 
+use crate::controller::ControllerEdit;
 use crate::gain::{self, Gain, GainEdit};
 use theme::font_mono;
 
@@ -85,7 +86,7 @@ pub enum CosmSel {
 }
 
 /// Overlay picker popup currently open inside the `640×480` synth viewport (if any).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ActivePicker {
     PcmWave { osc2: bool },
     MfxType,
@@ -114,6 +115,8 @@ pub enum NativeAction {
     ReleaseMute,
     /// A step of a level knob's gesture (the HD rings), applied through the host.
     Gain(GainEdit),
+    /// A step of a performance controller's gesture (the CONTROLLERS strip), applied through the host.
+    Controller(ControllerEdit),
 }
 
 /// The engine's state as the screen's SETUP key shows it: the light in the gear's hub, and the
@@ -140,6 +143,8 @@ pub struct EngineInfo {
     pub summary: String,
     /// The input and output level knobs, in that order.
     pub levels: [Level; 2],
+    /// The five performance controllers' values (C1, C2, Pad X, Pad Y, Beam), in `Controller::ALL` order.
+    pub controllers: [u8; 5],
     /// The new release's tag (e.g. `v0.1.2`) when an update is available, else None. Draws the dot
     /// on the SETUP key and names the release in its tooltip.
     pub update: Option<String>,
@@ -795,6 +800,7 @@ pub(crate) mod tests {
         z.tva_pan = 64;
         z.tva_env = vxt_engine::synth_state::EnvState { attack: 14, decay: 62, sustain: 94, release: 52 };
         st.local.matrix = sample_matrix();
+        st.engine.controllers = [64, 0, 90, 40, 0];
 
         let catalog = SynthCatalog {
             patches: (0..512u16)

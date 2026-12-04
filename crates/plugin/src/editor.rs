@@ -28,7 +28,9 @@ use nih_plug_egui::egui::{
     self, Align2, Color32, ColorImage, Pos2, Rect, RichText, Sense, TextureHandle, TextureOptions, Vec2,
 };
 use vxt_engine::{CardMode, PanelInput, Stats, Status, Switch, SynthCatalog, ENGINE_RATE};
+use vxt_engine::controllers::Controller;
 
+use crate::controller::{self, ControllerEdit};
 use crate::gain::{self, Gain, GainEdit};
 use crate::hub::{Hub, Snapshot};
 use crate::native_ui::card::CardUiState;
@@ -137,6 +139,8 @@ pub struct State {
     pub(crate) package_text: String,
     /// Level knob gestures made this frame, applied through the host in [`update`].
     pub(crate) gain_edits: Vec<GainEdit>,
+    /// Controller gestures made this frame (the MATRIX strip), applied through the host in [`update`].
+    pub(crate) controller_edits: Vec<ControllerEdit>,
 }
 
 impl State {
@@ -175,6 +179,7 @@ impl State {
             pending_pick: Mutex::new(None),
             package_text: String::new(),
             gain_edits: Vec::new(),
+            controller_edits: Vec::new(),
         }
     }
 
@@ -258,6 +263,7 @@ pub fn update(ctx: &egui::Context, setter: &ParamSetter, state: &mut State) {
     }
     draw(ctx, state);
     gain::apply(setter, &state.params, &mut state.gain_edits);
+    controller::apply(setter, &state.params, &mut state.controller_edits);
 }
 
 /// Draw one frame. Public so a test can run it without a window.
@@ -508,6 +514,7 @@ pub(crate) fn dispatch(state: &mut State, actions: Vec<NativeAction>) {
             NativeAction::RestartMuteCap => state.hub.restart_mute_cap(),
             NativeAction::ReleaseMute => state.hub.release_mute(),
             NativeAction::Gain(edit) => state.gain_edits.push(edit),
+            NativeAction::Controller(edit) => state.controller_edits.push(edit),
         }
     }
 }
@@ -526,6 +533,7 @@ pub(crate) fn engine_info(state: &State, snap: &Snapshot) -> native_ui::EngineIn
         light,
         summary: format!("{}  ·  speed {}  ·  drop-outs {}  ·  latency {}", r.state, r.speed, r.dropouts, r.latency),
         levels: [gain::level(&state.params, Gain::Input), gain::level(&state.params, Gain::Output)],
+        controllers: Controller::ALL.map(|c| u8::try_from(controller::param(&state.params, c).value().clamp(0, 127)).unwrap_or(0)),
         update: match crate::update::status() {
             crate::update::Status::Available(release) => Some(release.tag),
             _ => None,
