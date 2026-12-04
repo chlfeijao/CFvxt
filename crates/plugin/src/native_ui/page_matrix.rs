@@ -473,9 +473,14 @@ fn dest_caption(l: &matrix_labels::Label) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::controller::Sender;
     use crate::native_ui::NativeUiState;
     use crate::native_ui::tests::{Atlas, render_screen};
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+    use vxt_engine::controllers::CHANNEL;
     use vxt_engine::synth_state::{dt1_biased, dt1_u7};
+    use vxt_engine::{AudioPort, Config, Engine, EngineHandle, Status};
 
     #[test]
     fn writing_a_source_sends_its_dt1_and_updates_local() {
@@ -636,5 +641,137 @@ mod tests {
         st.local.matrix[0] = MatrixSlot { source: 120, dest1: 90, sens1: 5, dest2: 78, sens2: -3 };
         let mut atlas = Atlas::default();
         let _ = render_screen(&ctx, &mut atlas, &mut |ui, rect| draw(ui, rect, &mut st, None, &mut Vec::new()));
+    }
+
+    /// Plays audio at the real-time rate for `wall` and returns its RMS level.
+    fn paced_rms(audio: &mut AudioPort, wall: Duration) -> f64 {
+        let start = Instant::now();
+        let mut block = [[0.0f32; 2]; 512];
+        let mut pulled = 0u64;
+        let (mut sum, mut count) = (0.0f64, 0usize);
+        while start.elapsed() < wall {
+            let n = audio.pop_frames(&mut block);
+            for &s in block[..n].iter().flatten() {
+                sum += f64::from(s) * f64::from(s);
+                count += 1;
+            }
+            pulled += block.len() as u64;
+            let due = Duration::from_secs_f64(pulled as f64 / 44_100.0);
+            if let Some(wait) = due.checked_sub(start.elapsed()) {
+                std::thread::sleep(wait);
+            }
+        }
+        (sum / count.max(1) as f64).sqrt()
+    }
+
+    /// Plays until the outbox has sent its queued `SysEx`, then a moment more.
+    fn settle(engine: &EngineHandle, audio: &mut AudioPort) {
+        let start = Instant::now();
+        while engine.sysex_queued() > 0 && start.elapsed() < Duration::from_secs(30) {
+            let _ = paced_rms(audio, Duration::from_millis(20));
+        }
+        let _ = paced_rms(audio, Duration::from_millis(100));
+    }
+
+    /// Boots the firmware named by `VSYNTH_XT_ZIP` (cache folder `VSYNTH_XT_CACHE`) and waits until
+    /// the engine is ready and its controller CCs are assigned. `None` with a skip note when the
+    /// variable is unset.
+    fn boot_firmware() -> Option<(EngineHandle, AudioPort)> {
+        let Some(zip) = std::env::var_os("VSYNTH_XT_ZIP").map(PathBuf::from) else {
+            eprintln!("skipped: VSYNTH_XT_ZIP is unset");
+            return None;
+        };
+        let cache = std::env::var_os("VSYNTH_XT_CACHE").map_or_else(|| std::env::temp_dir().join("vsynth-xt-cache"), PathBuf::from);
+        let mut engine = Engine::start(Config::new(zip, cache)).expect("the engine starts");
+        // Without the framebuffer the engine keeps no synth state to read back.
+        engine.set_framebuffer_enabled(true);
+        assert!(matches!(engine.wait_ready(Duration::from_mins(15)), Status::Ready { .. }), "the engine is ready");
+        let mut audio = engine.take_audio().expect("the audio port");
+        let gate = Instant::now();
+        while !audio.is_ready() && gate.elapsed() < Duration::from_mins(2) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(audio.is_ready(), "the audio side never became ready");
+        let gate = Instant::now();
+        while !audio.controllers_assigned() && gate.elapsed() < Duration::from_mins(2) {
+            let _ = paced_rms(&mut audio, Duration::from_millis(100));
+        }
+        assert!(audio.controllers_assigned(), "the controller CC assignments never left the outbox");
+        let _ = paced_rms(&mut audio, Duration::from_secs(1));
+        Some((engine, audio))
+    }
+
+    #[test]
+    fn firmware_matrix_edit_reads_back() {
+        let Some((engine, mut audio)) = boot_firmware() else { return };
+        let want = MatrixSlot { source: 105, dest1: 65, sens1: -20, dest2: 40, sens2: 12 };
+        let mut ui = NativeUiState::default();
+        let writes = [
+            write(&mut ui, 3, MatrixField::Source, i32::from(want.source)),
+            write(&mut ui, 3, MatrixField::Dest1, i32::from(want.dest1)),
+            write(&mut ui, 3, MatrixField::Sens1, i32::from(want.sens1)),
+            write(&mut ui, 3, MatrixField::Dest2, i32::from(want.dest2)),
+            write(&mut ui, 3, MatrixField::Sens2, i32::from(want.sens2)),
+        ];
+        let before = loop {
+            if let Some(s) = engine.synth_state(0) {
+                break s;
+            }
+            let _ = paced_rms(&mut audio, Duration::from_millis(100));
+        };
+        for bytes in writes {
+            assert!(!bytes.is_empty(), "slot 3 is in range");
+            assert!(engine.send_midi_raw(bytes), "the engine takes the message");
+        }
+        let started = Instant::now();
+        let mut seen = before.generation;
+        let readback = loop {
+            if let Some(s) = engine.synth_state(seen) {
+                seen = s.generation;
+                if s.matrix[3] == want {
+                    break s;
+                }
+            }
+            assert!(started.elapsed() < Duration::from_mins(2), "the readback never shows slot 3: {:?}", engine.synth_state(seen).map(|s| s.matrix[3]));
+            let _ = paced_rms(&mut audio, Duration::from_millis(20));
+        };
+        assert_eq!(readback.matrix[3], want);
+    }
+
+    #[test]
+    fn firmware_c1_parameter_moves_a_knob1_destination() {
+        const KNOB1: i32 = 105;
+        const TVA_LEVEL: i32 = 65;
+        let Some((engine, mut audio)) = boot_firmware() else { return };
+        let mut ui = NativeUiState::default();
+        for bytes in [
+            write(&mut ui, 0, MatrixField::Source, KNOB1),
+            write(&mut ui, 0, MatrixField::Dest1, TVA_LEVEL),
+            write(&mut ui, 0, MatrixField::Sens1, -63),
+        ] {
+            assert!(engine.send_midi_raw(bytes), "the engine takes the message");
+        }
+        assert!(engine.send_midi_raw(vec![0x90 | CHANNEL, 60, 100]), "the engine takes the note");
+        settle(&engine, &mut audio);
+
+        // Controller values in `Controller::ALL` order: C1, C2, Pad X, Pad Y, Beam.
+        let mut sender = Sender::default();
+        for msg in sender.changes([0, 0, 64, 64, 0]) {
+            assert!(engine.send_midi_raw(msg.to_vec()), "the engine takes the CC");
+        }
+        settle(&engine, &mut audio);
+        let low = paced_rms(&mut audio, Duration::from_millis(400));
+
+        for msg in sender.changes([127, 0, 64, 64, 0]) {
+            assert!(engine.send_midi_raw(msg.to_vec()), "the engine takes the CC");
+        }
+        settle(&engine, &mut audio);
+        let high = paced_rms(&mut audio, Duration::from_millis(400));
+        assert!(engine.send_midi_raw(vec![0x80 | CHANNEL, 60, 0]), "the engine takes the note off");
+
+        assert!(low > 0.001, "the held note is silent (rms {low:.5})");
+        let change = 20.0 * (high.max(1e-9) / low).log10();
+        eprintln!("firmware C1 0 -> 127 with KNOB1 -> TVA level: {change:+.1} dB");
+        assert!(change <= -6.0, "C1 at 127 did not lower the level by 6 dB: {change:+.1} dB");
     }
 }

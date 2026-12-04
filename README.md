@@ -46,6 +46,7 @@ The LCD skin is the front panel, with the synth's own screen, for when you'd rat
 - The emulator has to run faster than real time, so an older machine may struggle.
 - macOS on Apple silicon is where this gets played and tested day to day. The Windows and Linux builds come straight from CI and have had much less use, so bug reports are welcome.
 - Once a day the plugin asks GitHub for the latest release, and a dot on the SETUP gear tells you when a newer one is out. That request is the only network traffic and sends nothing about you. Turn it off under SETUP → UPDATES.
+- The HD editor's MATRIX page shows and edits the patch's eight matrix controls, and RANDOM rolls them too. The XT rack has no C1/C2 knobs, Time Trip pad or D Beam, so the plugin adds five host parameters (C1, C2, Pad X, Pad Y, Beam) and sends them as CC20–CC24 on MIDI channel 1. A keyboard sending those CCs moves them too, and while the plugin runs it replaces the XT's own knob, pad and beam CC settings.
 
 ## Building
 
