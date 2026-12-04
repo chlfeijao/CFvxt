@@ -5,6 +5,8 @@
 
 use vxt_engine::controllers::Controller;
 
+use Group::{Amp, BendAft, Cc, Controllers, Cosm1, Cosm2, Fx, Off, Osc1, Osc2, VeloKey};
+
 /// Section a matrix label belongs to, in the order the page lists them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)] // used by the MATRIX page
@@ -31,953 +33,210 @@ pub(crate) struct Label {
     pub group: Group,
 }
 
+/// One table entry: firmware-style short text, plain-caps words, and its group.
+const fn l(short: &'static str, words: &'static str, group: Group) -> Label {
+    Label {
+        short,
+        words,
+        group,
+    }
+}
+
 /// Source labels, indexed by source value `0..=108`.
 #[allow(dead_code)] // used by the MATRIX page
 pub(crate) const SOURCES: [Label; 109] = [
-    Label {
-        short: "OFF",
-        words: "",
-        group: Group::Off,
-    },
-    Label {
-        short: "CC01",
-        words: "MOD WHEEL",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC02",
-        words: "BREATH",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC03",
-        words: "CONTROL 3",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC04",
-        words: "FOOT",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC05",
-        words: "CONTROL 5",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC06",
-        words: "CONTROL 6",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC07",
-        words: "VOLUME",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC08",
-        words: "CONTROL 8",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC09",
-        words: "CONTROL 9",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC10",
-        words: "PAN",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC11",
-        words: "EXPRESSION",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC12",
-        words: "CONTROL 12",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC13",
-        words: "CONTROL 13",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC14",
-        words: "CONTROL 14",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC15",
-        words: "CONTROL 15",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC16",
-        words: "CONTROL 16",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC17",
-        words: "CONTROL 17",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC18",
-        words: "CONTROL 18",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC19",
-        words: "CONTROL 19",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC20",
-        words: "CONTROL 20",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC21",
-        words: "CONTROL 21",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC22",
-        words: "CONTROL 22",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC23",
-        words: "CONTROL 23",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC24",
-        words: "CONTROL 24",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC25",
-        words: "CONTROL 25",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC26",
-        words: "CONTROL 26",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC27",
-        words: "CONTROL 27",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC28",
-        words: "CONTROL 28",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC29",
-        words: "CONTROL 29",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC30",
-        words: "CONTROL 30",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC31",
-        words: "CONTROL 31",
-        group: Group::Cc,
-    },
-    Label {
-        short: "OFF",
-        words: "",
-        group: Group::Off,
-    },
-    Label {
-        short: "CC33",
-        words: "CONTROL 33",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC34",
-        words: "CONTROL 34",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC35",
-        words: "CONTROL 35",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC36",
-        words: "CONTROL 36",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC37",
-        words: "CONTROL 37",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC38",
-        words: "CONTROL 38",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC39",
-        words: "CONTROL 39",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC40",
-        words: "CONTROL 40",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC41",
-        words: "CONTROL 41",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC42",
-        words: "CONTROL 42",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC43",
-        words: "CONTROL 43",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC44",
-        words: "CONTROL 44",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC45",
-        words: "CONTROL 45",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC46",
-        words: "CONTROL 46",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC47",
-        words: "CONTROL 47",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC48",
-        words: "CONTROL 48",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC49",
-        words: "CONTROL 49",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC50",
-        words: "CONTROL 50",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC51",
-        words: "CONTROL 51",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC52",
-        words: "CONTROL 52",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC53",
-        words: "CONTROL 53",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC54",
-        words: "CONTROL 54",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC55",
-        words: "CONTROL 55",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC56",
-        words: "CONTROL 56",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC57",
-        words: "CONTROL 57",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC58",
-        words: "CONTROL 58",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC59",
-        words: "CONTROL 59",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC60",
-        words: "CONTROL 60",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC61",
-        words: "CONTROL 61",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC62",
-        words: "CONTROL 62",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC63",
-        words: "CONTROL 63",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC64",
-        words: "HOLD PEDAL",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC65",
-        words: "CONTROL 65",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC66",
-        words: "CONTROL 66",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC67",
-        words: "CONTROL 67",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC68",
-        words: "CONTROL 68",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC69",
-        words: "CONTROL 69",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC70",
-        words: "CONTROL 70",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC71",
-        words: "CONTROL 71",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC72",
-        words: "CONTROL 72",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC73",
-        words: "CONTROL 73",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC74",
-        words: "CONTROL 74",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC75",
-        words: "CONTROL 75",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC76",
-        words: "CONTROL 76",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC77",
-        words: "CONTROL 77",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC78",
-        words: "CONTROL 78",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC79",
-        words: "CONTROL 79",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC80",
-        words: "CONTROL 80",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC81",
-        words: "CONTROL 81",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC82",
-        words: "CONTROL 82",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC83",
-        words: "CONTROL 83",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC84",
-        words: "CONTROL 84",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC85",
-        words: "CONTROL 85",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC86",
-        words: "CONTROL 86",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC87",
-        words: "CONTROL 87",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC88",
-        words: "CONTROL 88",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC89",
-        words: "CONTROL 89",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC90",
-        words: "CONTROL 90",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC91",
-        words: "CONTROL 91",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC92",
-        words: "CONTROL 92",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC93",
-        words: "CONTROL 93",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC94",
-        words: "CONTROL 94",
-        group: Group::Cc,
-    },
-    Label {
-        short: "CC95",
-        words: "CONTROL 95",
-        group: Group::Cc,
-    },
-    Label {
-        short: "BEND",
-        words: "PITCH BEND",
-        group: Group::BendAft,
-    },
-    Label {
-        short: "AFT",
-        words: "AFTERTOUCH",
-        group: Group::BendAft,
-    },
-    Label {
-        short: "+PAD-X",
-        words: "PAD X, POSITIVE",
-        group: Group::Controllers,
-    },
-    Label {
-        short: "+PAD-Y",
-        words: "PAD Y, POSITIVE",
-        group: Group::Controllers,
-    },
-    Label {
-        short: "PAD-X",
-        words: "PAD X",
-        group: Group::Controllers,
-    },
-    Label {
-        short: "PAD-Y",
-        words: "PAD Y",
-        group: Group::Controllers,
-    },
-    Label {
-        short: "TRIP-R",
-        words: "TIME TRIP RADIUS",
-        group: Group::Controllers,
-    },
-    Label {
-        short: "BEAM-L",
-        words: "BEAM, LEFT",
-        group: Group::Controllers,
-    },
-    Label {
-        short: "BEAM-R",
-        words: "BEAM, RIGHT",
-        group: Group::Controllers,
-    },
-    Label {
-        short: "KNOB1",
-        words: "C1",
-        group: Group::Controllers,
-    },
-    Label {
-        short: "KNOB2",
-        words: "C2",
-        group: Group::Controllers,
-    },
-    Label {
-        short: "VELO",
-        words: "VELOCITY",
-        group: Group::VeloKey,
-    },
-    Label {
-        short: "KEYF",
-        words: "KEY FOLLOW",
-        group: Group::VeloKey,
-    },
+    l("OFF", "", Off),
+    l("CC01", "MOD WHEEL", Cc),
+    l("CC02", "BREATH", Cc),
+    l("CC03", "CONTROL 3", Cc),
+    l("CC04", "FOOT", Cc),
+    l("CC05", "CONTROL 5", Cc),
+    l("CC06", "CONTROL 6", Cc),
+    l("CC07", "VOLUME", Cc),
+    l("CC08", "CONTROL 8", Cc),
+    l("CC09", "CONTROL 9", Cc),
+    l("CC10", "PAN", Cc),
+    l("CC11", "EXPRESSION", Cc),
+    l("CC12", "CONTROL 12", Cc),
+    l("CC13", "CONTROL 13", Cc),
+    l("CC14", "CONTROL 14", Cc),
+    l("CC15", "CONTROL 15", Cc),
+    l("CC16", "CONTROL 16", Cc),
+    l("CC17", "CONTROL 17", Cc),
+    l("CC18", "CONTROL 18", Cc),
+    l("CC19", "CONTROL 19", Cc),
+    l("CC20", "CONTROL 20", Cc),
+    l("CC21", "CONTROL 21", Cc),
+    l("CC22", "CONTROL 22", Cc),
+    l("CC23", "CONTROL 23", Cc),
+    l("CC24", "CONTROL 24", Cc),
+    l("CC25", "CONTROL 25", Cc),
+    l("CC26", "CONTROL 26", Cc),
+    l("CC27", "CONTROL 27", Cc),
+    l("CC28", "CONTROL 28", Cc),
+    l("CC29", "CONTROL 29", Cc),
+    l("CC30", "CONTROL 30", Cc),
+    l("CC31", "CONTROL 31", Cc),
+    l("OFF", "", Off),
+    l("CC33", "CONTROL 33", Cc),
+    l("CC34", "CONTROL 34", Cc),
+    l("CC35", "CONTROL 35", Cc),
+    l("CC36", "CONTROL 36", Cc),
+    l("CC37", "CONTROL 37", Cc),
+    l("CC38", "CONTROL 38", Cc),
+    l("CC39", "CONTROL 39", Cc),
+    l("CC40", "CONTROL 40", Cc),
+    l("CC41", "CONTROL 41", Cc),
+    l("CC42", "CONTROL 42", Cc),
+    l("CC43", "CONTROL 43", Cc),
+    l("CC44", "CONTROL 44", Cc),
+    l("CC45", "CONTROL 45", Cc),
+    l("CC46", "CONTROL 46", Cc),
+    l("CC47", "CONTROL 47", Cc),
+    l("CC48", "CONTROL 48", Cc),
+    l("CC49", "CONTROL 49", Cc),
+    l("CC50", "CONTROL 50", Cc),
+    l("CC51", "CONTROL 51", Cc),
+    l("CC52", "CONTROL 52", Cc),
+    l("CC53", "CONTROL 53", Cc),
+    l("CC54", "CONTROL 54", Cc),
+    l("CC55", "CONTROL 55", Cc),
+    l("CC56", "CONTROL 56", Cc),
+    l("CC57", "CONTROL 57", Cc),
+    l("CC58", "CONTROL 58", Cc),
+    l("CC59", "CONTROL 59", Cc),
+    l("CC60", "CONTROL 60", Cc),
+    l("CC61", "CONTROL 61", Cc),
+    l("CC62", "CONTROL 62", Cc),
+    l("CC63", "CONTROL 63", Cc),
+    l("CC64", "HOLD PEDAL", Cc),
+    l("CC65", "CONTROL 65", Cc),
+    l("CC66", "CONTROL 66", Cc),
+    l("CC67", "CONTROL 67", Cc),
+    l("CC68", "CONTROL 68", Cc),
+    l("CC69", "CONTROL 69", Cc),
+    l("CC70", "CONTROL 70", Cc),
+    l("CC71", "CONTROL 71", Cc),
+    l("CC72", "CONTROL 72", Cc),
+    l("CC73", "CONTROL 73", Cc),
+    l("CC74", "CONTROL 74", Cc),
+    l("CC75", "CONTROL 75", Cc),
+    l("CC76", "CONTROL 76", Cc),
+    l("CC77", "CONTROL 77", Cc),
+    l("CC78", "CONTROL 78", Cc),
+    l("CC79", "CONTROL 79", Cc),
+    l("CC80", "CONTROL 80", Cc),
+    l("CC81", "CONTROL 81", Cc),
+    l("CC82", "CONTROL 82", Cc),
+    l("CC83", "CONTROL 83", Cc),
+    l("CC84", "CONTROL 84", Cc),
+    l("CC85", "CONTROL 85", Cc),
+    l("CC86", "CONTROL 86", Cc),
+    l("CC87", "CONTROL 87", Cc),
+    l("CC88", "CONTROL 88", Cc),
+    l("CC89", "CONTROL 89", Cc),
+    l("CC90", "CONTROL 90", Cc),
+    l("CC91", "CONTROL 91", Cc),
+    l("CC92", "CONTROL 92", Cc),
+    l("CC93", "CONTROL 93", Cc),
+    l("CC94", "CONTROL 94", Cc),
+    l("CC95", "CONTROL 95", Cc),
+    l("BEND", "PITCH BEND", BendAft),
+    l("AFT", "AFTERTOUCH", BendAft),
+    l("+PAD-X", "PAD X, POSITIVE", Controllers),
+    l("+PAD-Y", "PAD Y, POSITIVE", Controllers),
+    l("PAD-X", "PAD X", Controllers),
+    l("PAD-Y", "PAD Y", Controllers),
+    l("TRIP-R", "TIME TRIP RADIUS", Controllers),
+    l("BEAM-L", "BEAM, LEFT", Controllers),
+    l("BEAM-R", "BEAM, RIGHT", Controllers),
+    l("KNOB1", "C1", Controllers),
+    l("KNOB2", "C2", Controllers),
+    l("VELO", "VELOCITY", VeloKey),
+    l("KEYF", "KEY FOLLOW", VeloKey),
 ];
 
 #[allow(dead_code)] // used by the MATRIX page
 pub(crate) const DESTS: [Label; 79] = [
-    Label {
-        short: "OFF",
-        words: "",
-        group: Group::Off,
-    },
-    Label {
-        short: "OSC1-PITCH",
-        words: "OSC 1 · PITCH",
-        group: Group::Osc1,
-    },
-    Label {
-        short: "OSC1-TIME/PW",
-        words: "OSC 1 · TIME / PW",
-        group: Group::Osc1,
-    },
-    Label {
-        short: "OSC1-FMT/FAT",
-        words: "OSC 1 · FORMANT / FAT",
-        group: Group::Osc1,
-    },
-    Label {
-        short: "OSC1-LVL",
-        words: "OSC 1 · LEVEL",
-        group: Group::Osc1,
-    },
-    Label {
-        short: "OSC1-PENV-ATK",
-        words: "OSC 1 · PITCH ENV ATTACK",
-        group: Group::Osc1,
-    },
-    Label {
-        short: "OSC1-PENV-DCY",
-        words: "OSC 1 · PITCH ENV DECAY",
-        group: Group::Osc1,
-    },
-    Label {
-        short: "OSC1-PENV-REL",
-        words: "OSC 1 · PITCH ENV RELEASE",
-        group: Group::Osc1,
-    },
-    Label {
-        short: "OSC1-TENV-ATK",
-        words: "OSC 1 · TIME ENV ATTACK",
-        group: Group::Osc1,
-    },
-    Label {
-        short: "OSC1-TENV-DCY",
-        words: "OSC 1 · TIME ENV DECAY",
-        group: Group::Osc1,
-    },
-    Label {
-        short: "OSC1-TENV-REL",
-        words: "OSC 1 · TIME ENV RELEASE",
-        group: Group::Osc1,
-    },
-    Label {
-        short: "OSC1-FENV-ATK",
-        words: "OSC 1 · FORMANT ENV ATTACK",
-        group: Group::Osc1,
-    },
-    Label {
-        short: "OSC1-FENV-DCY",
-        words: "OSC 1 · FORMANT ENV DECAY",
-        group: Group::Osc1,
-    },
-    Label {
-        short: "OSC1-FENV-REL",
-        words: "OSC 1 · FORMANT ENV RELEASE",
-        group: Group::Osc1,
-    },
-    Label {
-        short: "OSC1-AENV-ATK",
-        words: "OSC 1 · AMP ENV ATTACK",
-        group: Group::Osc1,
-    },
-    Label {
-        short: "OSC1-AENV-DCY",
-        words: "OSC 1 · AMP ENV DECAY",
-        group: Group::Osc1,
-    },
-    Label {
-        short: "OSC1-AENV-REL",
-        words: "OSC 1 · AMP ENV RELEASE",
-        group: Group::Osc1,
-    },
-    Label {
-        short: "OSC1-LFO-RATE",
-        words: "OSC 1 · LFO RATE",
-        group: Group::Osc1,
-    },
-    Label {
-        short: "OSC1-LFO-PCH",
-        words: "OSC 1 · PITCH LFO",
-        group: Group::Osc1,
-    },
-    Label {
-        short: "OSC1-LFO-TM/PW",
-        words: "OSC 1 · TIME / PW LFO",
-        group: Group::Osc1,
-    },
-    Label {
-        short: "OSC1-LFO-FR/FT",
-        words: "OSC 1 · FORMANT / FAT LFO",
-        group: Group::Osc1,
-    },
-    Label {
-        short: "OSC1-LFO-LVL",
-        words: "OSC 1 · LEVEL LFO",
-        group: Group::Osc1,
-    },
-    Label {
-        short: "OSC2-PITCH",
-        words: "OSC 2 · PITCH",
-        group: Group::Osc2,
-    },
-    Label {
-        short: "OSC2-TIME/PW",
-        words: "OSC 2 · TIME / PW",
-        group: Group::Osc2,
-    },
-    Label {
-        short: "OSC2-FMT/FAT",
-        words: "OSC 2 · FORMANT / FAT",
-        group: Group::Osc2,
-    },
-    Label {
-        short: "OSC2-LVL",
-        words: "OSC 2 · LEVEL",
-        group: Group::Osc2,
-    },
-    Label {
-        short: "OSC2-PENV-ATK",
-        words: "OSC 2 · PITCH ENV ATTACK",
-        group: Group::Osc2,
-    },
-    Label {
-        short: "OSC2-PENV-DCY",
-        words: "OSC 2 · PITCH ENV DECAY",
-        group: Group::Osc2,
-    },
-    Label {
-        short: "OSC2-PENV-REL",
-        words: "OSC 2 · PITCH ENV RELEASE",
-        group: Group::Osc2,
-    },
-    Label {
-        short: "OSC2-TENV-ATK",
-        words: "OSC 2 · TIME ENV ATTACK",
-        group: Group::Osc2,
-    },
-    Label {
-        short: "OSC2-TENV-DCY",
-        words: "OSC 2 · TIME ENV DECAY",
-        group: Group::Osc2,
-    },
-    Label {
-        short: "OSC2-TENV-REL",
-        words: "OSC 2 · TIME ENV RELEASE",
-        group: Group::Osc2,
-    },
-    Label {
-        short: "OSC2-FENV-ATK",
-        words: "OSC 2 · FORMANT ENV ATTACK",
-        group: Group::Osc2,
-    },
-    Label {
-        short: "OSC2-FENV-DCY",
-        words: "OSC 2 · FORMANT ENV DECAY",
-        group: Group::Osc2,
-    },
-    Label {
-        short: "OSC2-FENV-REL",
-        words: "OSC 2 · FORMANT ENV RELEASE",
-        group: Group::Osc2,
-    },
-    Label {
-        short: "OSC2-AENV-ATK",
-        words: "OSC 2 · AMP ENV ATTACK",
-        group: Group::Osc2,
-    },
-    Label {
-        short: "OSC2-AENV-DCY",
-        words: "OSC 2 · AMP ENV DECAY",
-        group: Group::Osc2,
-    },
-    Label {
-        short: "OSC2-AENV-REL",
-        words: "OSC 2 · AMP ENV RELEASE",
-        group: Group::Osc2,
-    },
-    Label {
-        short: "OSC2-LFO-RATE",
-        words: "OSC 2 · LFO RATE",
-        group: Group::Osc2,
-    },
-    Label {
-        short: "OSC2-LFO-PCH",
-        words: "OSC 2 · PITCH LFO",
-        group: Group::Osc2,
-    },
-    Label {
-        short: "OSC2-LFO-TM/PW",
-        words: "OSC 2 · TIME / PW LFO",
-        group: Group::Osc2,
-    },
-    Label {
-        short: "OSC2-LFO-FR/FT",
-        words: "OSC 2 · FORMANT / FAT LFO",
-        group: Group::Osc2,
-    },
-    Label {
-        short: "OSC2-LFO-LVL",
-        words: "OSC 2 · LEVEL LFO",
-        group: Group::Osc2,
-    },
-    Label {
-        short: "CSM1-PRM1",
-        words: "COSM 1 · PARAM 1",
-        group: Group::Cosm1,
-    },
-    Label {
-        short: "CSM1-PRM2",
-        words: "COSM 1 · PARAM 2",
-        group: Group::Cosm1,
-    },
-    Label {
-        short: "CSM1-ENV1-ATK",
-        words: "COSM 1 · ENV 1 ATTACK",
-        group: Group::Cosm1,
-    },
-    Label {
-        short: "CSM1-ENV1-DCY",
-        words: "COSM 1 · ENV 1 DECAY",
-        group: Group::Cosm1,
-    },
-    Label {
-        short: "CSM1-ENV1-REL",
-        words: "COSM 1 · ENV 1 RELEASE",
-        group: Group::Cosm1,
-    },
-    Label {
-        short: "CSM1-ENV2-ATK",
-        words: "COSM 1 · ENV 2 ATTACK",
-        group: Group::Cosm1,
-    },
-    Label {
-        short: "CSM1-ENV2-DCY",
-        words: "COSM 1 · ENV 2 DECAY",
-        group: Group::Cosm1,
-    },
-    Label {
-        short: "CSM1-ENV2-REL",
-        words: "COSM 1 · ENV 2 RELEASE",
-        group: Group::Cosm1,
-    },
-    Label {
-        short: "CSM1-LFO-RATE",
-        words: "COSM 1 · LFO RATE",
-        group: Group::Cosm1,
-    },
-    Label {
-        short: "CSM1-LFO-PRM1",
-        words: "COSM 1 · PARAM 1 LFO",
-        group: Group::Cosm1,
-    },
-    Label {
-        short: "CSM1-LFO-PRM2",
-        words: "COSM 1 · PARAM 2 LFO",
-        group: Group::Cosm1,
-    },
-    Label {
-        short: "CSM2-PRM1",
-        words: "COSM 2 · PARAM 1",
-        group: Group::Cosm2,
-    },
-    Label {
-        short: "CSM2-PRM2",
-        words: "COSM 2 · PARAM 2",
-        group: Group::Cosm2,
-    },
-    Label {
-        short: "CSM2-ENV1-ATK",
-        words: "COSM 2 · ENV 1 ATTACK",
-        group: Group::Cosm2,
-    },
-    Label {
-        short: "CSM2-ENV1-DCY",
-        words: "COSM 2 · ENV 1 DECAY",
-        group: Group::Cosm2,
-    },
-    Label {
-        short: "CSM2-ENV1-REL",
-        words: "COSM 2 · ENV 1 RELEASE",
-        group: Group::Cosm2,
-    },
-    Label {
-        short: "CSM2-ENV2-ATK",
-        words: "COSM 2 · ENV 2 ATTACK",
-        group: Group::Cosm2,
-    },
-    Label {
-        short: "CSM2-ENV2-DCY",
-        words: "COSM 2 · ENV 2 DECAY",
-        group: Group::Cosm2,
-    },
-    Label {
-        short: "CSM2-ENV2-REL",
-        words: "COSM 2 · ENV 2 RELEASE",
-        group: Group::Cosm2,
-    },
-    Label {
-        short: "CSM2-LFO-RATE",
-        words: "COSM 2 · LFO RATE",
-        group: Group::Cosm2,
-    },
-    Label {
-        short: "CSM2-LFO-PRM1",
-        words: "COSM 2 · PARAM 1 LFO",
-        group: Group::Cosm2,
-    },
-    Label {
-        short: "CSM2-LFO-PRM2",
-        words: "COSM 2 · PARAM 2 LFO",
-        group: Group::Cosm2,
-    },
-    Label {
-        short: "TVA-LVL",
-        words: "AMP · LEVEL",
-        group: Group::Amp,
-    },
-    Label {
-        short: "TVA-ENV-ATK",
-        words: "AMP · ENV ATTACK",
-        group: Group::Amp,
-    },
-    Label {
-        short: "TVA-ENV-DCY",
-        words: "AMP · ENV DECAY",
-        group: Group::Amp,
-    },
-    Label {
-        short: "TVA-ENV-REL",
-        words: "AMP · ENV RELEASE",
-        group: Group::Amp,
-    },
-    Label {
-        short: "TVA-LFO-RATE",
-        words: "AMP · LFO RATE",
-        group: Group::Amp,
-    },
-    Label {
-        short: "TVA-LFO-LVL",
-        words: "AMP · LEVEL LFO",
-        group: Group::Amp,
-    },
-    Label {
-        short: "TVA-LFO-PAN",
-        words: "AMP · PAN LFO",
-        group: Group::Amp,
-    },
-    Label {
-        short: "MFX-SEND",
-        words: "MFX SEND",
-        group: Group::Fx,
-    },
-    Label {
-        short: "CHO-SEND",
-        words: "CHORUS SEND",
-        group: Group::Fx,
-    },
-    Label {
-        short: "REV-SEND",
-        words: "REVERB SEND",
-        group: Group::Fx,
-    },
-    Label {
-        short: "MFX1",
-        words: "MFX · CONTROL 1",
-        group: Group::Fx,
-    },
-    Label {
-        short: "MFX2",
-        words: "MFX · CONTROL 2",
-        group: Group::Fx,
-    },
-    Label {
-        short: "MFX3",
-        words: "MFX · CONTROL 3",
-        group: Group::Fx,
-    },
-    Label {
-        short: "TVA-PAN",
-        words: "AMP · PAN",
-        group: Group::Amp,
-    },
+    l("OFF", "", Off),
+    l("OSC1-PITCH", "OSC 1 · PITCH", Osc1),
+    l("OSC1-TIME/PW", "OSC 1 · TIME / PW", Osc1),
+    l("OSC1-FMT/FAT", "OSC 1 · FORMANT / FAT", Osc1),
+    l("OSC1-LVL", "OSC 1 · LEVEL", Osc1),
+    l("OSC1-PENV-ATK", "OSC 1 · PITCH ENV ATTACK", Osc1),
+    l("OSC1-PENV-DCY", "OSC 1 · PITCH ENV DECAY", Osc1),
+    l("OSC1-PENV-REL", "OSC 1 · PITCH ENV RELEASE", Osc1),
+    l("OSC1-TENV-ATK", "OSC 1 · TIME ENV ATTACK", Osc1),
+    l("OSC1-TENV-DCY", "OSC 1 · TIME ENV DECAY", Osc1),
+    l("OSC1-TENV-REL", "OSC 1 · TIME ENV RELEASE", Osc1),
+    l("OSC1-FENV-ATK", "OSC 1 · FORMANT ENV ATTACK", Osc1),
+    l("OSC1-FENV-DCY", "OSC 1 · FORMANT ENV DECAY", Osc1),
+    l("OSC1-FENV-REL", "OSC 1 · FORMANT ENV RELEASE", Osc1),
+    l("OSC1-AENV-ATK", "OSC 1 · AMP ENV ATTACK", Osc1),
+    l("OSC1-AENV-DCY", "OSC 1 · AMP ENV DECAY", Osc1),
+    l("OSC1-AENV-REL", "OSC 1 · AMP ENV RELEASE", Osc1),
+    l("OSC1-LFO-RATE", "OSC 1 · LFO RATE", Osc1),
+    l("OSC1-LFO-PCH", "OSC 1 · PITCH LFO", Osc1),
+    l("OSC1-LFO-TM/PW", "OSC 1 · TIME / PW LFO", Osc1),
+    l("OSC1-LFO-FR/FT", "OSC 1 · FORMANT / FAT LFO", Osc1),
+    l("OSC1-LFO-LVL", "OSC 1 · LEVEL LFO", Osc1),
+    l("OSC2-PITCH", "OSC 2 · PITCH", Osc2),
+    l("OSC2-TIME/PW", "OSC 2 · TIME / PW", Osc2),
+    l("OSC2-FMT/FAT", "OSC 2 · FORMANT / FAT", Osc2),
+    l("OSC2-LVL", "OSC 2 · LEVEL", Osc2),
+    l("OSC2-PENV-ATK", "OSC 2 · PITCH ENV ATTACK", Osc2),
+    l("OSC2-PENV-DCY", "OSC 2 · PITCH ENV DECAY", Osc2),
+    l("OSC2-PENV-REL", "OSC 2 · PITCH ENV RELEASE", Osc2),
+    l("OSC2-TENV-ATK", "OSC 2 · TIME ENV ATTACK", Osc2),
+    l("OSC2-TENV-DCY", "OSC 2 · TIME ENV DECAY", Osc2),
+    l("OSC2-TENV-REL", "OSC 2 · TIME ENV RELEASE", Osc2),
+    l("OSC2-FENV-ATK", "OSC 2 · FORMANT ENV ATTACK", Osc2),
+    l("OSC2-FENV-DCY", "OSC 2 · FORMANT ENV DECAY", Osc2),
+    l("OSC2-FENV-REL", "OSC 2 · FORMANT ENV RELEASE", Osc2),
+    l("OSC2-AENV-ATK", "OSC 2 · AMP ENV ATTACK", Osc2),
+    l("OSC2-AENV-DCY", "OSC 2 · AMP ENV DECAY", Osc2),
+    l("OSC2-AENV-REL", "OSC 2 · AMP ENV RELEASE", Osc2),
+    l("OSC2-LFO-RATE", "OSC 2 · LFO RATE", Osc2),
+    l("OSC2-LFO-PCH", "OSC 2 · PITCH LFO", Osc2),
+    l("OSC2-LFO-TM/PW", "OSC 2 · TIME / PW LFO", Osc2),
+    l("OSC2-LFO-FR/FT", "OSC 2 · FORMANT / FAT LFO", Osc2),
+    l("OSC2-LFO-LVL", "OSC 2 · LEVEL LFO", Osc2),
+    l("CSM1-PRM1", "COSM 1 · PARAM 1", Cosm1),
+    l("CSM1-PRM2", "COSM 1 · PARAM 2", Cosm1),
+    l("CSM1-ENV1-ATK", "COSM 1 · ENV 1 ATTACK", Cosm1),
+    l("CSM1-ENV1-DCY", "COSM 1 · ENV 1 DECAY", Cosm1),
+    l("CSM1-ENV1-REL", "COSM 1 · ENV 1 RELEASE", Cosm1),
+    l("CSM1-ENV2-ATK", "COSM 1 · ENV 2 ATTACK", Cosm1),
+    l("CSM1-ENV2-DCY", "COSM 1 · ENV 2 DECAY", Cosm1),
+    l("CSM1-ENV2-REL", "COSM 1 · ENV 2 RELEASE", Cosm1),
+    l("CSM1-LFO-RATE", "COSM 1 · LFO RATE", Cosm1),
+    l("CSM1-LFO-PRM1", "COSM 1 · PARAM 1 LFO", Cosm1),
+    l("CSM1-LFO-PRM2", "COSM 1 · PARAM 2 LFO", Cosm1),
+    l("CSM2-PRM1", "COSM 2 · PARAM 1", Cosm2),
+    l("CSM2-PRM2", "COSM 2 · PARAM 2", Cosm2),
+    l("CSM2-ENV1-ATK", "COSM 2 · ENV 1 ATTACK", Cosm2),
+    l("CSM2-ENV1-DCY", "COSM 2 · ENV 1 DECAY", Cosm2),
+    l("CSM2-ENV1-REL", "COSM 2 · ENV 1 RELEASE", Cosm2),
+    l("CSM2-ENV2-ATK", "COSM 2 · ENV 2 ATTACK", Cosm2),
+    l("CSM2-ENV2-DCY", "COSM 2 · ENV 2 DECAY", Cosm2),
+    l("CSM2-ENV2-REL", "COSM 2 · ENV 2 RELEASE", Cosm2),
+    l("CSM2-LFO-RATE", "COSM 2 · LFO RATE", Cosm2),
+    l("CSM2-LFO-PRM1", "COSM 2 · PARAM 1 LFO", Cosm2),
+    l("CSM2-LFO-PRM2", "COSM 2 · PARAM 2 LFO", Cosm2),
+    l("TVA-LVL", "AMP · LEVEL", Amp),
+    l("TVA-ENV-ATK", "AMP · ENV ATTACK", Amp),
+    l("TVA-ENV-DCY", "AMP · ENV DECAY", Amp),
+    l("TVA-ENV-REL", "AMP · ENV RELEASE", Amp),
+    l("TVA-LFO-RATE", "AMP · LFO RATE", Amp),
+    l("TVA-LFO-LVL", "AMP · LEVEL LFO", Amp),
+    l("TVA-LFO-PAN", "AMP · PAN LFO", Amp),
+    l("MFX-SEND", "MFX SEND", Fx),
+    l("CHO-SEND", "CHORUS SEND", Fx),
+    l("REV-SEND", "REVERB SEND", Fx),
+    l("MFX1", "MFX · CONTROL 1", Fx),
+    l("MFX2", "MFX · CONTROL 2", Fx),
+    l("MFX3", "MFX · CONTROL 3", Fx),
+    l("TVA-PAN", "AMP · PAN", Amp),
 ];
 
 /// The label for a source value, or `None` past the end of the table.
@@ -1027,12 +286,41 @@ mod tests {
 
     #[test]
     fn source_values_are_cc_numbers() {
-        assert_eq!(SOURCES[31].short, "CC31");
+        for v in (1..=95usize).filter(|&v| v != 32) {
+            assert_eq!(SOURCES[v].short, format!("CC{v:02}").as_str(), "source {v}");
+        }
         assert_eq!(SOURCES[32].group, Group::Off);
-        assert_eq!(SOURCES[33].short, "CC33");
-        assert_eq!(SOURCES[95].short, "CC95");
         assert_eq!(SOURCES[105].short, "KNOB1");
         assert_eq!(SOURCES[108].short, "KEYF");
+    }
+
+    #[test]
+    fn empty_words_are_exactly_empty() {
+        assert_eq!(SOURCES[0].words, "");
+        assert_eq!(SOURCES[32].words, "");
+        assert_eq!(DESTS[0].words, "");
+    }
+
+    #[test]
+    fn destination_groups_start_where_the_firmware_blocks_start() {
+        let expected = [
+            (1, Group::Osc1),
+            (21, Group::Osc1),
+            (22, Group::Osc2),
+            (42, Group::Osc2),
+            (43, Group::Cosm1),
+            (53, Group::Cosm1),
+            (54, Group::Cosm2),
+            (64, Group::Cosm2),
+            (65, Group::Amp),
+            (71, Group::Amp),
+            (72, Group::Fx),
+            (77, Group::Fx),
+            (78, Group::Amp),
+        ];
+        for (v, group) in expected {
+            assert_eq!(DESTS[v].group, group, "dest {v}");
+        }
     }
 
     #[test]
