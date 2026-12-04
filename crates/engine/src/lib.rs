@@ -9,6 +9,7 @@
 //! Licensed GPL-3.0-only because the DSP crates it depends on are.
 
 pub mod card_sysex;
+pub mod controllers;
 pub mod cache;
 pub mod hd_render;
 pub mod setup;
