@@ -96,6 +96,8 @@ where
     pointer_pos_logical: Option<Pos2>,
     /// The zoom the pointer position last given to egui was expressed in.
     pointer_zoom: f32,
+    /// Held buttons, so a drag keeps its pointer outside the window.
+    pointer_hold: PointerHold,
     current_cursor_icon: baseview::MouseCursor,
 
     renderer: Renderer,
@@ -207,6 +209,7 @@ where
             start_time,
             egui_input,
             pointer_pos_logical: None,
+            pointer_hold: PointerHold::default(),
             pointer_zoom: 1.0,
             current_cursor_icon: baseview::MouseCursor::Default,
 
@@ -487,6 +490,7 @@ where
                 }
                 baseview::MouseEvent::ButtonPressed { button, modifiers } => {
                     self.update_modifiers(modifiers);
+                    self.pointer_hold.pressed();
 
                     if let Some(pos) = self.pointer_in_points() {
                         if let Some(button) = crate::translate::translate_mouse_button(*button) {
@@ -511,6 +515,10 @@ where
                                 modifiers: self.egui_input.modifiers,
                             });
                         }
+                    }
+                    if self.pointer_hold.released() {
+                        self.pointer_pos_logical = None;
+                        self.egui_input.events.push(egui::Event::PointerGone);
                     }
                 }
                 baseview::MouseEvent::WheelScrolled {
@@ -545,9 +553,12 @@ where
                         modifiers: self.egui_input.modifiers,
                     });
                 }
+                baseview::MouseEvent::CursorEntered => self.pointer_hold.entered(),
                 baseview::MouseEvent::CursorLeft => {
-                    self.pointer_pos_logical = None;
-                    self.egui_input.events.push(egui::Event::PointerGone);
+                    if self.pointer_hold.cursor_left() {
+                        self.pointer_pos_logical = None;
+                        self.egui_input.events.push(egui::Event::PointerGone);
+                    }
                 }
                 _ => {}
             },
@@ -711,6 +722,46 @@ fn points_for(native: Pos2, zoom: f32) -> Pos2 {
     native / zoom
 }
 
+/// Patched in by vxt-plugin: keeps the pointer while a drag leaves the window. macOS reports the
+/// cursor leaving even while a button is held (the tracking area is enabled during drags), and egui
+/// takes `PointerGone` as the end of the pointer, so a resize grip pulled outward stopped at once
+/// and a button released outside the window stayed down in egui. While buttons are held the pointer
+/// is kept (the drag still gets moves from outside); it goes when the last button is released
+/// outside the window.
+#[derive(Debug, Default)]
+struct PointerHold {
+    /// Mouse buttons down now.
+    buttons: u8,
+    /// The cursor left the window during the current hold and has not come back.
+    left: bool,
+}
+
+impl PointerHold {
+    fn pressed(&mut self) {
+        self.buttons = self.buttons.saturating_add(1);
+    }
+
+    /// A button was released; `true` when the pointer is gone now (the last button came up outside).
+    fn released(&mut self) -> bool {
+        self.buttons = self.buttons.saturating_sub(1);
+        let gone = self.buttons == 0 && self.left;
+        if self.buttons == 0 {
+            self.left = false;
+        }
+        gone
+    }
+
+    /// The cursor left the window; `true` when the pointer is gone now (no button held).
+    fn cursor_left(&mut self) -> bool {
+        self.left = self.buttons > 0;
+        !self.left
+    }
+
+    fn entered(&mut self) {
+        self.left = false;
+    }
+}
+
 /// Whether a pointer position last given to egui at `reported_zoom` must be given again at `zoom`.
 fn pointer_needs_restating(reported_zoom: f32, zoom: f32) -> bool {
     (reported_zoom - zoom).abs() > 1e-6
@@ -726,6 +777,29 @@ mod tests {
         assert_eq!(points_for(native, 1.0), native);
         let at_125 = points_for(native, 1.25);
         assert!((at_125.x - 640.0).abs() < 1e-4 && (at_125.y - 480.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_pointer_that_leaves_during_a_drag_is_kept_until_the_buttons_are_released() {
+        let mut hold = PointerHold::default();
+        // No button held: leaving the window means the pointer is gone.
+        assert!(hold.cursor_left());
+
+        // A drag that leaves the window (a resize grip pulled outward) keeps the pointer, and the
+        // pointer goes only when the last button is released outside.
+        hold.pressed();
+        hold.pressed();
+        assert!(!hold.cursor_left(), "the drag keeps its pointer outside the window");
+        assert!(!hold.released(), "a button is still held");
+        assert!(hold.released(), "released outside: the pointer is gone now");
+        assert!(!hold.released(), "a stray release changes nothing");
+
+        // A drag that leaves and comes back in ends with the pointer still in the window.
+        hold.pressed();
+        assert!(!hold.cursor_left());
+        hold.entered();
+        assert!(!hold.released(), "released inside: the pointer stays");
+        assert!(hold.cursor_left(), "after the drag, leaving is leaving again");
     }
 
     #[test]
