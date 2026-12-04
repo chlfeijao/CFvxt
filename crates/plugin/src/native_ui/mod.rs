@@ -132,6 +132,9 @@ pub struct EngineInfo {
     pub summary: String,
     /// The input and output level knobs, in that order.
     pub levels: [Level; 2],
+    /// The new release's tag (e.g. `v0.1.2`) when an update is available, else None. Draws the dot
+    /// on the SETUP key and names the release in its tooltip.
+    pub update: Option<String>,
 }
 
 /// One level knob as the screens show it.
@@ -566,6 +569,10 @@ pub(crate) fn system_keys(ui: &mut egui::Ui, rect: Rect, engine: &EngineInfo, ac
         EngineLight::Warn => egui::Color32::from_rgb(0xE0, 0x36, 0x2A),
     };
     painter.circle_filled(c, 1.5, light);
+    if engine.update.is_some() {
+        // A dot at the key's top-right corner: a newer release is out (see `update`).
+        painter.circle_filled(Pos2::new(setup.right() - 3.0, setup.top() + 3.0), 2.2, theme::ACCENT);
+    }
 
     // PANIC: a stop square in a ring.
     let c = panic.center();
@@ -582,10 +589,14 @@ pub(crate) fn system_keys(ui: &mut egui::Ui, rect: Rect, engine: &EngineInfo, ac
         actions.push(NativeAction::Panic);
     }
     lcd_resp.on_hover_text("LCD: the firmware's own screen, for System, Sampling, Patch Write and Disk.");
-    let tip = if engine.summary.is_empty() {
+    let base = if engine.summary.is_empty() {
         "SETUP: package, backlight colour and the engine's numbers.".to_owned()
     } else {
         format!("SETUP: package, backlight colour and the engine's numbers.\n{}", engine.summary)
+    };
+    let tip = match &engine.update {
+        Some(tag) => format!("{base}\nUpdate {tag} is available: open SETUP."),
+        None => base,
     };
     setup_resp.on_hover_text(tip);
     panic_resp.on_hover_text("PANIC: all notes off, releases every held note.");
@@ -1007,6 +1018,13 @@ pub(crate) mod tests {
         write_png(&out_dir.join("native_ui_home_undoing.png"), 1280, 960, &rgba);
         finish_run(&mut ui_state);
         ui_state.audio_muted = false;
+
+        // The SETUP key with a newer release out: the dot on the gear and the tooltip's line.
+        ui_state.local.patch_name = "Test Patch".into();
+        set_view(&mut ui_state, Page::Home, OscSel::One, CosmSel::One);
+        ui_state.engine.update = Some("v0.1.2".into());
+        let rgba = render_rgba(&ctx, &mut ui_state, &catalog, &mut atlas);
+        write_png(&out_dir.join("native_ui_update_dot.png"), 1280, 960, &rgba);
     }
 
     /// Starts a run (`start`) with the output muted, lets its first tick queue the writes, and sets

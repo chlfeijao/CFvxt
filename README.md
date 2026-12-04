@@ -45,6 +45,7 @@ The LCD skin is the front panel, with the synth's own screen, for when you'd rat
 - Latency is about 93 ms plus the resampler. Fine for pads and textures; you'll feel it on fast parts.
 - The emulator has to run faster than real time, so an older machine may struggle.
 - macOS on Apple silicon is where this gets played and tested day to day. The Windows and Linux builds come straight from CI and have had much less use, so bug reports are welcome.
+- Once a day the plugin asks GitHub for the latest release, and a dot on the SETUP gear tells you when a newer one is out. That request is the only network traffic and sends nothing about you. Turn it off under SETUP → UPDATES.
 
 ## Building
 

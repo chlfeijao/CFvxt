@@ -3,7 +3,7 @@
 //!
 //! No Roland firmware, data or artwork is part of this crate. The package is read from a path the
 //! user supplies (see [`config`]), and boot snapshots are cached only in the user's application
-//! support folder.
+//! support folder. The one network request is the daily check for a newer release (see [`update`]).
 //!
 //! The audio callback never blocks or allocates: it queues MIDI for the engine, pulls frames from
 //! the engine's ring and converts them to the host rate. Boot, snapshot load and resampler
@@ -21,6 +21,7 @@ mod perf;
 mod skin;
 mod state;
 mod threads;
+mod update;
 pub mod window_scale;
 
 use std::num::NonZeroU32;

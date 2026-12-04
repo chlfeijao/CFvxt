@@ -251,6 +251,11 @@ pub fn build(ctx: &egui::Context, state: &mut State) {
 
 /// Per-frame update: the host's repaint loop calls this with the window's context.
 pub fn update(ctx: &egui::Context, setter: &ParamSetter, state: &mut State) {
+    crate::update::start();
+    if crate::update::status() == crate::update::Status::Checking {
+        // Show the answer as soon as the check thread has it, without waiting for input.
+        ctx.request_repaint_after(Duration::from_secs(1));
+    }
     draw(ctx, state);
     gain::apply(setter, &state.params, &mut state.gain_edits);
 }
@@ -521,6 +526,10 @@ pub(crate) fn engine_info(state: &State, snap: &Snapshot) -> native_ui::EngineIn
         light,
         summary: format!("{}  ·  speed {}  ·  drop-outs {}  ·  latency {}", r.state, r.speed, r.dropouts, r.latency),
         levels: [gain::level(&state.params, Gain::Input), gain::level(&state.params, Gain::Output)],
+        update: match crate::update::status() {
+            crate::update::Status::Available(release) => Some(release.tag),
+            _ => None,
+        },
     }
 }
 
@@ -936,6 +945,44 @@ fn engine_section(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
     });
 }
 
+/// The UPDATES row: the daily check's setting, and what the last check found. A newer release
+/// shows its tag and a DOWNLOAD button that opens the release page in the browser.
+fn update_section(ui: &mut egui::Ui) {
+    let status = crate::update::status();
+    let current = env!("CARGO_PKG_VERSION");
+    row(ui, "UPDATES", |ui| {
+        let selected = usize::from(status == crate::update::Status::Off);
+        if let Some(i) = segment_row(ui, "updates", &["DAILY".into(), "OFF".into()], selected) {
+            crate::update::set_enabled(i == 0);
+        }
+        ui.add_space(4.0);
+        match &status {
+            crate::update::Status::Available(release) => {
+                ui.horizontal(|ui| {
+                    let text = format!("{} is out (you have v{current})", release.tag);
+                    ui.label(RichText::new(text).font(theme::font_ui(ui.painter(), 12.0)).color(theme::ACCENT));
+                    ui.add_space(8.0);
+                    if outline_button(ui, "DOWNLOAD", true) {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(release.url.clone()));
+                    }
+                });
+            }
+            other => {
+                let (text, colour) = match other {
+                    crate::update::Status::Idle => ("Not checked yet".to_owned(), theme::INK_SEC),
+                    crate::update::Status::Off => ("Off".to_owned(), theme::INK_SEC),
+                    crate::update::Status::Checking => ("Checking\u{2026}".to_owned(), theme::INK_SEC),
+                    crate::update::Status::UpToDate => (format!("Up to date (v{current})"), theme::INK_SEC),
+                    crate::update::Status::Failed | crate::update::Status::Available(_) => {
+                        ("Couldn't reach GitHub".to_owned(), theme::INK)
+                    }
+                };
+                ui.label(RichText::new(text).font(theme::font_ui(ui.painter(), 12.0)).color(colour));
+            }
+        }
+    });
+}
+
 fn setup_contents(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
     if popover_header(ui, "SETUP") {
         state.setup_open = false;
@@ -1000,6 +1047,9 @@ fn setup_contents(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
                 state.backlight.name().clone_into(&mut saved);
             }
         });
+        ui.add_space(10.0);
+
+        update_section(ui);
         rule(ui);
 
         engine_section(ui, state, snap);
@@ -1455,12 +1505,22 @@ mod tests {
         state.speed = Some(1.0);
         state.cpu_load = Some(0.42);
 
+        // A release one patch above this build, for the UPDATES row's DOWNLOAD line.
+        let [major, minor, patch] = crate::update::current();
+        let newer = crate::update::Status::Available(crate::update::Release {
+            version: [major, minor, patch + 1],
+            tag: format!("v{major}.{minor}.{}", patch + 1),
+            url: "https://github.com/zerosize-audio/vxt/releases/latest".into(),
+        });
+
         // The analog channels open on a taller canvas, so the section shows whole (in the plugin's
         // 480 pt window it scrolls).
-        for (name, adc_open, canvas) in [
-            ("setup.png", false, size),
-            ("setup_adc.png", true, Vec2::new(size.x, 760.0)),
+        for (name, adc_open, canvas, status) in [
+            ("setup.png", false, size, crate::update::Status::Idle),
+            ("setup_adc.png", true, Vec2::new(size.x, 760.0), crate::update::Status::Idle),
+            ("setup_update.png", false, size, newer),
         ] {
+            crate::update::set_status_for_preview(status);
             let ctx = egui::Context::default();
             ctx.set_fonts(crate::skin::fonts());
             ctx.data_mut(|d| d.insert_temp(egui::Id::new(ADC_OPEN_ID), adc_open));
