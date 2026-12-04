@@ -12,6 +12,7 @@ use anyhow::{Context, Result};
 use machine::Machine;
 use machine::dsp::{CPU_HZ, SAMPLE_RATE};
 
+use crate::controllers::CONTROLLER_SETTLE_CYCLES;
 use crate::card_sysex::{self, CardImage, Model, PatchNames, SysexOutbox, SysexParser};
 use crate::cache;
 use crate::engine::{CardMode, Config, Options, PanelInput, Status};
@@ -136,9 +137,6 @@ pub(crate) fn run(
         let origin = m.cycles;
         shared.set_restore(report);
         shared.set_status(Status::Ready { from_cache, elapsed: started.elapsed() });
-        if config.card == CardMode::VSynth {
-            card.assign_controllers(&mut m, crate::controllers::setup_messages());
-        }
         let ring = Ring {
             capacity: ring_capacity,
             target: config.options.target_fill_frames,
@@ -450,7 +448,13 @@ fn play(
     // no engine frame), so it is dropped to keep the input latency from growing.
     let ext_keep = (opts.chunk_cycles * SAMPLE_RATE / CPU_HZ) as usize + EXT_INPUT_MARGIN_FRAMES;
     card.start(m);
+    let mut os_watch = OsWatch::starting(crate::synth_state::is_vsynth_os_active(m), m.cycles);
     while !stop.load(Ordering::Relaxed) {
+        match os_watch.step(crate::synth_state::is_vsynth_os_active(m), m.cycles) {
+            OsEdge::None => {}
+            OsEdge::Assign => card.assign_controllers(m, crate::controllers::setup_messages()),
+            OsEdge::Clear => card.clear_controllers(shared),
+        }
         let hd_on = shared.hd_enabled.load(Ordering::Relaxed);
         if hd_on != synth_sync.was_hd {
             synth_sync.was_hd = hd_on;
@@ -587,7 +591,7 @@ struct CardSync {
     reply_until: u64,
     /// The machine cycle until which missing stored patch names are still waited for.
     names_until: u64,
-    /// `SysEx` a host Program Change must not drop: the controller CC assignments sent at start.
+    /// `SysEx` a host Program Change must not drop: the controller CC assignments queued while the V-Synth OS is active.
     keep: Vec<Vec<u8>>,
 }
 
@@ -619,6 +623,13 @@ impl CardSync {
             self.midi_raw(m, msg.clone());
         }
         self.keep = messages;
+    }
+
+    /// The V-Synth OS went away: its System RAM is lost, so the assignments are no longer
+    /// protected from a Program Change and the plugin must stop sending controller CCs.
+    fn clear_controllers(&mut self, shared: &Shared) {
+        self.keep.clear();
+        shared.controllers_assigned.store(false, Ordering::Release);
     }
 
     /// Whether the card needs machine time at `now`: `SysEx` is still queued, the last message's
@@ -688,7 +699,7 @@ impl CardSync {
                 self.after_non_sysex(m, &msg);
             }
         }
-        if assignments_sent(&self.outbox, &self.keep) {
+        if !shared.controllers_assigned.load(Ordering::Relaxed) && assignments_sent(&self.outbox, &self.keep) {
             shared.controllers_assigned.store(true, Ordering::Release);
         }
         self.publish_queued(shared);
@@ -744,6 +755,47 @@ impl CardSync {
 /// `outbox`. Once they have, a CC the host sends reaches the firmware after them.
 fn assignments_sent(outbox: &SysexOutbox, keep: &[Vec<u8>]) -> bool {
     !keep.is_empty() && keep.iter().all(|k| !outbox.contains(k))
+}
+
+/// What the worker does about the controller setup after one look at the V-Synth OS.
+#[derive(Debug, PartialEq, Eq)]
+enum OsEdge {
+    None,
+    /// The OS has stayed active for the settle time: queue the controller setup.
+    Assign,
+    /// The OS went away after the setup was queued: forget the assignments.
+    Clear,
+}
+
+/// Follows whether the V-Synth OS is running and decides when the controller setup is due.
+#[derive(Default)]
+struct OsWatch {
+    /// The machine cycle from which the setup is due, while the OS stays active: the cycle it was
+    /// first seen active plus the settle time.
+    due_at: Option<u64>,
+    /// The setup was queued for the current activity.
+    assigned: bool,
+}
+
+impl OsWatch {
+    /// A watch for a machine that starts at cycle `now`. An OS already running then (a snapshot or a
+    /// finished boot) has long finished starting up, so it counts as settled.
+    fn starting(active: bool, now: u64) -> Self {
+        Self { due_at: active.then_some(now), assigned: false }
+    }
+
+    fn step(&mut self, active: bool, now: u64) -> OsEdge {
+        if !active {
+            self.due_at = None;
+            return if std::mem::take(&mut self.assigned) { OsEdge::Clear } else { OsEdge::None };
+        }
+        let due = *self.due_at.get_or_insert(now + CONTROLLER_SETTLE_CYCLES);
+        if !self.assigned && now >= due {
+            self.assigned = true;
+            return OsEdge::Assign;
+        }
+        OsEdge::None
+    }
 }
 
 /// Queue a message at its cycle, keeping the queue ordered.
@@ -857,6 +909,67 @@ mod tests {
             now += 1_000_000;
         }
         assert!(assignments_sent(&outbox, &keep));
+    }
+
+    #[test]
+    fn the_setup_waits_for_the_settle_time_and_is_assigned_once() {
+        let mut w = OsWatch::default();
+        assert_eq!(w.step(false, 0), OsEdge::None);
+        assert_eq!(w.step(true, 100), OsEdge::None);
+        assert_eq!(w.step(true, 100 + CONTROLLER_SETTLE_CYCLES - 1), OsEdge::None);
+        assert_eq!(w.step(true, 100 + CONTROLLER_SETTLE_CYCLES), OsEdge::Assign);
+        assert_eq!(w.step(true, 100 + 3 * CONTROLLER_SETTLE_CYCLES), OsEdge::None);
+    }
+
+    #[test]
+    fn an_os_running_at_start_is_assigned_at_once() {
+        let mut w = OsWatch::starting(true, 5_000);
+        assert_eq!(w.step(true, 5_000), OsEdge::Assign);
+        let mut w = OsWatch::starting(false, 5_000);
+        assert_eq!(w.step(true, 5_000), OsEdge::None);
+    }
+
+    #[test]
+    fn a_flicker_shorter_than_the_settle_time_assigns_nothing() {
+        let mut w = OsWatch::default();
+        assert_eq!(w.step(true, 0), OsEdge::None);
+        assert_eq!(w.step(true, CONTROLLER_SETTLE_CYCLES - 1), OsEdge::None);
+        assert_eq!(w.step(false, CONTROLLER_SETTLE_CYCLES), OsEdge::None);
+        // The wait starts over when the OS comes back.
+        assert_eq!(w.step(true, CONTROLLER_SETTLE_CYCLES + 10), OsEdge::None);
+        assert_eq!(w.step(true, 2 * CONTROLLER_SETTLE_CYCLES + 9), OsEdge::None);
+        assert_eq!(w.step(true, 2 * CONTROLLER_SETTLE_CYCLES + 10), OsEdge::Assign);
+    }
+
+    #[test]
+    fn losing_the_os_clears_and_its_return_assigns_again() {
+        let mut w = OsWatch::default();
+        assert_eq!(w.step(true, 0), OsEdge::None);
+        assert_eq!(w.step(true, CONTROLLER_SETTLE_CYCLES), OsEdge::Assign);
+        assert_eq!(w.step(false, CONTROLLER_SETTLE_CYCLES + 1), OsEdge::Clear);
+        assert_eq!(w.step(false, CONTROLLER_SETTLE_CYCLES + 2), OsEdge::None);
+        let back = 10 * CONTROLLER_SETTLE_CYCLES;
+        assert_eq!(w.step(true, back), OsEdge::None);
+        assert_eq!(w.step(true, back + CONTROLLER_SETTLE_CYCLES), OsEdge::Assign);
+    }
+
+    #[test]
+    fn a_program_change_keeps_the_queued_controller_setup() {
+        let shared = Shared::new(0);
+        let mut card = CardSync::new(CardMode::VSynth);
+        let setup = setup_messages();
+        for msg in &setup {
+            card.outbox.push(msg.clone());
+        }
+        card.outbox.push(vec![0xF0, 0x41, 0xF7]);
+        card.keep = setup.clone();
+        card.drop_pending_sysex(&shared);
+        for msg in &setup {
+            assert!(card.outbox.contains(msg), "a queued assignment was dropped");
+        }
+        assert!(!card.outbox.contains(&[0xF0, 0x41, 0xF7]));
+        card.clear_controllers(&shared);
+        assert!(card.keep.is_empty());
     }
 
     #[test]

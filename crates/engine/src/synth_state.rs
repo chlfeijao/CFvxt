@@ -327,13 +327,13 @@ pub const MATRIX_SLOTS: usize = 8;
 /// One modulation matrix slot: a source routed to two destinations, each with its own sense.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MatrixSlot {
-    /// Modulation source, `0..=108`.
+    /// Modulation source, `0..=108` in a valid patch; the readback passes up to 127 unchanged.
     pub source: u8,
-    /// First destination, `0..=78`.
+    /// First destination, `0..=78` in a valid patch; the readback passes up to 127 unchanged.
     pub dest1: u8,
     /// Sense towards `dest1`, `-63..=63`.
     pub sens1: i8,
-    /// Second destination, `0..=78`.
+    /// Second destination, `0..=78` in a valid patch; the readback passes up to 127 unchanged.
     pub dest2: u8,
     /// Sense towards `dest2`, `-63..=63`.
     pub sens2: i8,
@@ -562,7 +562,7 @@ fn rp(ram: &[u8], va: u32, pid: usize) -> i32 {
 
 /// Whether the pad's Hold switch is on. It sits in the arpeggio block at `arp_va`.
 fn read_pad_hold(ram: &[u8], arp_va: u32) -> bool {
-    PAD_HOLD_PID.is_some_and(|pid| rp(ram, arp_va, pid) != 0)
+    rp(ram, arp_va, PAD_HOLD_PID) != 0
 }
 
 fn read_matrix(ram: &[u8], patch_va: u32) -> [MatrixSlot; MATRIX_SLOTS] {

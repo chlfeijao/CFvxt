@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use machine::Machine;
 use machine::dsp::DspEngine;
-use vxt_engine::controllers::{CHANNEL, Controller, cc, setup_messages};
+use vxt_engine::controllers::{CHANNEL, CONTROLLER_SETTLE_CYCLES, Controller, cc, setup_messages};
 use vxt_engine::synth_state::{MatrixField, addr_patch_common, dt1_biased, dt1_u7, matrix_pid};
 use vxt_engine::{AudioPort, Config, Engine, EngineHandle, Status};
 
@@ -276,4 +276,67 @@ fn firmware_engine_keeps_the_controller_ccs_through_a_program_change() {
     let change = engine_level_change(&engine, &mut audio, Controller::C1);
     eprintln!("engine C1 after a start-up Program Change: {change:+.1} dB");
     assert!(change <= -6.0, "a Program Change right after start lost the CC setup: {change:+.1} dB");
+}
+
+/// Byte range of the System RAM block that holds the controller slots, measured on the firmware (the
+/// values are bit-packed, so the bytes are compared with a reference run, never decoded).
+const SLOT_BYTES: std::ops::Range<usize> = 0x0197_9D7B..0x0197_9D83;
+
+/// A machine cold-booted from the package, prepared like `machine()`.
+fn cold_machine(zip: &Path) -> Machine {
+    let pkg = vsynth_pkg::load(zip).expect("load package");
+    let nand = vxt_engine::setup::nand_image(&pkg).expect("nand image");
+    let mut m = Machine::new(pkg.flash, vxt_engine::setup::machine_model(pkg.model), Some(nand.raw));
+    m.board.log_new_io = false;
+    m.idle_skip = true;
+    m.idle_profile = false;
+    m.enable_jit().expect("JIT");
+    m.set_jit_async(false).expect("JIT sync");
+    m.board.dsp_enabled = true;
+    m.board.dsp.set_engine(DspEngine::Native);
+    m.board.irl_sources.clear();
+    vxt_engine::setup::enable_audio(&mut m, vxt_engine::setup::AUDIO_PERIOD_CYCLES);
+    m.board.audio_capture.clear();
+    m
+}
+
+/// In a cold boot the OS tables read as valid long before the OS takes MIDI: a setup sent 20 s after
+/// they first do is lost, one sent `CONTROLLER_SETTLE_CYCLES` after them lands in System RAM. This is
+/// the case of the V-Synth OS starting again inside a running engine. A cold boot plus the waits take
+/// a few minutes.
+#[test]
+fn firmware_setup_after_the_settle_time_lands_after_an_os_start() {
+    let Some(zip) = std::env::var_os("VSYNTH_XT_ZIP").map(PathBuf::from) else {
+        eprintln!("skipped: set VSYNTH_XT_ZIP to the V-Synth XT OS package to run this test");
+        return;
+    };
+    let mut m = cold_machine(&zip);
+    while !vxt_engine::synth_state::is_vsynth_os_active(&m) {
+        assert!(m.cycles < 15_000_000_000, "the V-Synth OS never became active");
+        m.run_cycles(m.cycles + CPU_HZ / 50);
+        let _ = m.board.dsp.take_capture();
+    }
+    let rise = m.cycles;
+    let run_to = |m: &mut Machine, cycles: u64| {
+        while m.cycles < cycles {
+            m.run_cycles((m.cycles + CPU_HZ / 50).min(cycles));
+            let _ = m.board.dsp.take_capture();
+        }
+    };
+    let send_setup = |m: &mut Machine| {
+        for msg in setup_messages() {
+            send(m, &msg);
+        }
+    };
+    // The System slots hold the OS defaults once start-up has filled them.
+    run_to(&mut m, rise + 10 * CPU_HZ);
+    let defaults = m.board.xt_ram[SLOT_BYTES].to_vec();
+    run_to(&mut m, rise + 20 * CPU_HZ);
+    send_setup(&mut m);
+    run_to(&mut m, rise + CONTROLLER_SETTLE_CYCLES - CPU_HZ);
+    assert_eq!(m.board.xt_ram[SLOT_BYTES], defaults[..], "a setup 20 s after the rise was taken after all");
+    run_to(&mut m, rise + CONTROLLER_SETTLE_CYCLES);
+    send_setup(&mut m);
+    run_to(&mut m, rise + CONTROLLER_SETTLE_CYCLES + 3 * CPU_HZ);
+    assert_ne!(m.board.xt_ram[SLOT_BYTES], defaults[..], "the setup sent at the settle time did not land");
 }

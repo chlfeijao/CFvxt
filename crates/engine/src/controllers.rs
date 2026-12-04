@@ -60,11 +60,13 @@ pub const fn cc(c: Controller) -> u8 {
 pub const CHANNEL: u8 = 0;
 
 /// Parameter id of the Time Trip pad Hold switch. It sits in the patch's arpeggio/controller block
-/// (read at the arpeggio block's base, `DT1` address [`PAD_HOLD_ADDR`]), not in patch common.
-pub const PAD_HOLD_PID: Option<usize> = Some(0x042D);
+/// (read at the arpeggio block's base), not in patch common.
+pub const PAD_HOLD_PID: usize = 0x042D;
 
-/// `DT1` address of [`PAD_HOLD_PID`]: block `10 00 08`, whose offsets count from pid `0x042B`.
-pub const PAD_HOLD_ADDR: [u8; 4] = [0x10, 0x00, 0x08, 0x02];
+/// How long the V-Synth OS must stay active, in machine cycles, before the worker queues the
+/// controller setup. In a cold boot the OS tables read as valid about 10 s in, but the OS takes
+/// MIDI only about 31 s after that, and a setup sent earlier is lost. 40 s leaves a margin.
+pub const CONTROLLER_SETTLE_CYCLES: u64 = machine::dsp::CPU_HZ * 40;
 
 /// First parameter id of the System controller block (offset 0 of its `DT1` address).
 const SYSTEM_CONTROLLER_FIRST_PID: usize = 0x7F;
