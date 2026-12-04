@@ -1,4 +1,4 @@
-//! The VC-2 (Vocal Designer) card's native HD editor. See `docs/superpowers/specs/2026-12-03-skins-design.md`.
+//! The VC-2 (Vocal Designer) card's native HD editor.
 //!
 //! The status line holds ALGO, MONO / POLY and BPM; the six navigation words open the pages. Every
 //! page reads and writes through the parameter table in [`params`], so a page is layout only.

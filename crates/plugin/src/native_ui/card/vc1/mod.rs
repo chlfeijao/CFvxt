@@ -1,4 +1,4 @@
-//! The VC-1 (D-50) card's native HD editor. See `docs/superpowers/specs/2026-12-03-skins-design.md`.
+//! The VC-1 (D-50) card's native HD editor.
 //!
 //! Pages: HOME, PATCHES (the card's 64 stored names; a click loads one), TONE (the common block of
 //! the selected tone), WG (the selected partial's wave), TVF, TVA and COMMON (the patch-level
