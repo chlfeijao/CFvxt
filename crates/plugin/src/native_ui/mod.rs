@@ -22,12 +22,14 @@ mod page_home;
 mod page_osc;
 mod page_patches;
 mod picker;
+mod random;
+mod random_run;
 
 use std::time::{Duration, Instant};
 
 use nih_plug_egui::egui::{self, Align2, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use vxt_engine::synth_state::{
-    SynthCatalog, SynthState, addr_zone, dt1_biased, dt1_nib4_u16, dt1_u7, midi_select_patch,
+    SynthCatalog, SynthState, dt1_biased, dt1_nib4_u16, dt1_u7, midi_select_patch,
 };
 
 use theme::font_mono;
@@ -95,6 +97,12 @@ pub enum NativeAction {
     ToggleSetup,
     /// All notes off.
     Panic,
+    /// Keep the output muted for the next 500 ms (a random patch is being written).
+    HoldMute,
+    /// A random patch run has started: the mute's 30 s cap counts from now.
+    RestartMuteCap,
+    /// End the mute at once (a random patch run has finished or was abandoned).
+    ReleaseMute,
 }
 
 /// The engine's state as the screen's SETUP key shows it: the light in the gear's hub, and the
@@ -149,6 +157,18 @@ pub struct NativeUiState {
     last_sent_midi: Vec<u8>,
     /// The engine's state, set by the editor before each frame.
     pub engine: EngineInfo,
+    /// Amount of the random patch roll, `0.0..=1.0` (not saved with the plugin state).
+    pub random_amount: f32,
+    /// Whether the audio thread reports the output fully muted, set by the editor before each frame.
+    pub audio_muted: bool,
+    /// Messages handed to the engine that have not started on the wire, set by the editor before each frame.
+    pub sysex_queued: u64,
+    /// The patch a selection has asked for while the engine has not reported it yet, and when it was
+    /// selected. A roll or undo in that window would mix the old patch's values with the new patch
+    /// number. The wait ends after [`PATCH_LOAD_TIMEOUT`].
+    loading_patch: Option<(u16, Instant)>,
+    /// The random patch run in progress, and the undo snapshot.
+    random: random_run::RandomRun,
 }
 
 impl Default for NativeUiState {
@@ -167,11 +187,28 @@ impl Default for NativeUiState {
             picker: None,
             last_sent_midi: Vec::new(),
             engine: EngineInfo::default(),
+            random_amount: random::AMOUNT_DEFAULT,
+            audio_muted: false,
+            sysex_queued: 0,
+            loading_patch: None,
+            random: random_run::RandomRun::default(),
         }
     }
 }
 
+/// How long a selected patch the engine has not reported holds back its states, RANDOM and UNDO. The
+/// engine publishes no state when a selection leaves it unchanged (e.g. 1 → 2 → 1 before it loads), so
+/// the wait must end on its own.
+const PATCH_LOAD_TIMEOUT: Duration = Duration::from_secs(2);
+
 impl NativeUiState {
+    /// The patch still awaited at `now`: a selection stops being awaited after [`PATCH_LOAD_TIMEOUT`].
+    fn awaited_patch_at(&self, now: Instant) -> Option<u16> {
+        self.loading_patch
+            .filter(|&(_, since)| now.saturating_duration_since(since) < PATCH_LOAD_TIMEOUT)
+            .map(|(patch, _)| patch)
+    }
+
     /// Clear cached state when a new engine starts (e.g. package or card switch).
     pub fn reset(&mut self) {
         self.has_state = false;
@@ -179,16 +216,43 @@ impl NativeUiState {
         self.last_local_edit = None;
         self.picker = None;
         self.last_sent_midi.clear();
+        self.loading_patch = None;
+        // A run or undo snapshot belongs to the engine that is going away: drop both (and release
+        // the mute a run was holding).
+        self.random.forget();
     }
 
     /// Pull a fresh `SynthState` from the engine unless the user is holding a pointer button or
     /// just dragged a control (< 350 ms ago).
     pub fn sync_from_engine(&mut self, incoming: Option<SynthState>, pointer_down: bool) {
+        self.sync_from_engine_at(incoming, pointer_down, Instant::now());
+    }
+
+    /// [`NativeUiState::sync_from_engine`] at the clock time `now`.
+    pub(crate) fn sync_from_engine_at(&mut self, incoming: Option<SynthState>, pointer_down: bool, now: Instant) {
         let Some(st) = incoming else {
             return;
         };
+        if st.patch_num != self.local.patch_num {
+            // Another patch was loaded (by the front panel or another host): a roll or undo for the
+            // old one is void.
+            self.random.forget();
+        }
+        if self.awaited_patch_at(now).is_some_and(|loading| st.patch_num != loading) {
+            // The selected patch is still loading: the engine's old state is not adopted.
+            self.engine_generation = st.generation;
+            return;
+        }
+        // The selected patch has loaded, or its wait has expired.
+        self.loading_patch = None;
+        if self.is_random_running() {
+            // While a run writes, the engine's readbacks are kept for its settling check only.
+            self.engine_generation = st.generation;
+            self.note_incoming(st);
+            return;
+        }
         let patch_changed = !self.has_state || st.patch_num != self.local.patch_num;
-        let settled = !pointer_down && self.last_local_edit.is_none_or(|t| t.elapsed() > Duration::from_millis(350));
+        let settled = !pointer_down && self.last_local_edit.is_none_or(|t| now.saturating_duration_since(t) > Duration::from_millis(350));
         if patch_changed || settled {
             self.engine_generation = st.generation;
             self.local = st;
@@ -210,7 +274,22 @@ impl NativeUiState {
 
     /// Emit a patch change via MIDI Bank Select + PC (always sent even if repeated).
     pub(crate) fn select_patch(&mut self, actions: &mut Vec<NativeAction>, patch_0based: u16, catalog: Option<&SynthCatalog>) {
+        self.select_patch_at(actions, patch_0based, catalog, Instant::now());
+    }
+
+    /// [`NativeUiState::select_patch`] at the clock time `now`, which starts the load wait.
+    pub(crate) fn select_patch_at(&mut self, actions: &mut Vec<NativeAction>, patch_0based: u16, catalog: Option<&SynthCatalog>, now: Instant) {
+        if self.is_random_running() {
+            return;
+        }
         let p = patch_0based.min(511);
+        // A different patch is loading until the engine reports it, or until the wait expires. Selecting
+        // the loaded patch again does not wait: the engine may not publish a state that is unchanged.
+        if p != self.local.patch_num {
+            self.loading_patch = Some((p, now));
+        }
+        // The undo snapshot and any run belong to the patch that is leaving.
+        self.random.forget();
         self.local.patch_num = p;
         if let Some(entry) = catalog.and_then(|c| c.patches.get(usize::from(p))) {
             entry.name.clone_into(&mut self.local.patch_name);
@@ -245,6 +324,7 @@ pub fn draw(
     catalog: Option<&SynthCatalog>,
 ) -> Vec<NativeAction> {
     let mut actions = Vec::new();
+    state.tick(&mut actions, Instant::now());
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(screen_rect));
     child.set_clip_rect(screen_rect);
 
@@ -260,6 +340,10 @@ pub fn draw(
     );
 
     draw_status_line(&mut child, status_r, state, &mut actions);
+    if let Some(progress) = state.progress() {
+        zone_dots(&child, status_r, &progress);
+        child.ctx().request_repaint();
+    }
 
     match state.page {
         Page::Home => page_home::draw(&mut child, content, state, catalog, &mut actions),
@@ -278,6 +362,18 @@ pub fn draw(
     draw_nav(&mut child, nav_r, state);
 
     actions
+}
+
+/// Under the status line's zone indicator: 16 dots, one per zone, filled ACCENT once the writes of
+/// that zone have been sent during a roll or an undo.
+fn zone_dots(ui: &egui::Ui, status: Rect, progress: &random_run::Progress) {
+    let painter = ui.painter();
+    let y = status.bottom() + 5.0;
+    for (i, &done) in progress.zones_done.iter().enumerate() {
+        let x = status.left() + BODY_MARGIN + 6.0 * i as f32;
+        let color = if done { theme::ACCENT } else { theme::TRACK };
+        painter.rect_filled(Rect::from_min_size(Pos2::new(x, y), Vec2::new(4.0, 2.0)), CornerRadius::ZERO, color);
+    }
 }
 
 /// Split a page's content into the selector row on top and the body below it.
@@ -302,7 +398,7 @@ fn draw_status_line(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, ac
     let zone_val = format!("Z{:02}", z_idx + 1);
     let (step, nx) = stepper_item(ui, rect, x, "status_zone", "ZONE", &zone_val, true);
     if step != 0 {
-        state.active_zone = (i32::from(z_idx) + step).rem_euclid(16) as u8;
+        state.step_zone(step);
     }
     x = nx + STATUS_GAP;
 
@@ -311,16 +407,16 @@ fn draw_status_line(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, ac
     let seg_x = x + cap + 6.0;
     let structure = usize::from(state.local.zones[zi].structure);
     if let Some(ns) = kit::segment(ui, "status_struct", Pos2::new(seg_x, cy), &["1", "2", "3"], structure, 9.0) {
-        state.local.zones[zi].structure = ns as u8;
-        state.emit(actions, dt1_u7(addr_zone(z_idx, 0x00), ns as u8));
+        let bytes = page_osc::structure_write(state, ns as u8);
+        state.emit(actions, bytes);
     }
     x = seg_x + kit::segment_width(&painter, &["1", "2", "3"], 9.0) + STATUS_GAP;
 
     // Mono / poly
     let mp_opts = ["MONO", "POLY"];
     if let Some(mp) = kit::segment(ui, "status_mp", Pos2::new(x, cy), &mp_opts, usize::from(state.local.mono_poly), 9.0) {
-        state.local.mono_poly = mp as u8;
-        state.emit(actions, dt1_u7([0x10, 0x00, 0x00, 0x10], mp as u8));
+        let bytes = page_osc::mono_poly_write(state, mp as u8);
+        state.emit(actions, bytes);
     }
     x += kit::segment_width(&painter, &mp_opts, 9.0) + STATUS_GAP;
 
@@ -592,17 +688,17 @@ pub(crate) mod tests {
                     index: i,
                     name: match i {
                         0 => "Test Patch".into(),
-                        1 => "Glass Keys".into(),
-                        2 => "Low Drone".into(),
-                        3 => "Bright Lead".into(),
-                        131 => "Pad Sweep".into(),
+                        1 => "TEST-PATCH-A".into(),
+                        2 => "TEST-PATCH-B".into(),
+                        3 => "TEST-PATCH-C".into(),
+                        131 => "TEST-PATCH-D".into(),
                         _ => format!("Studio Patch {:03}", i + 1),
                     },
                 })
                 .collect(),
             waves: vec![
-                WaveEntry { index: 1, name: "DLP-Crenshaw".into() },
-                WaveEntry { index: 117, name: "VOC-LatinPhr".into() },
+                WaveEntry { index: 1, name: "TEST-WAVE-A".into() },
+                WaveEntry { index: 117, name: "TEST-WAVE-B".into() },
             ],
         };
         (st, catalog)
@@ -797,6 +893,51 @@ pub(crate) mod tests {
         set_view(&mut ui_state, Page::Home, OscSel::One, CosmSel::One);
         let rgba = render_rgba(&ctx, &mut ui_state, &catalog, &mut atlas);
         write_png(&out_dir.join("native_ui_home_long_name.png"), 1280, 960, &rgba);
+
+        // HOME during a roll, with the output muted and 41 % of the writes sent; then with the long name.
+        ui_state.local.patch_name = "Test Patch".into();
+        ui_state.audio_muted = true;
+        let total = queue_writes(&mut ui_state, |s| s.start_roll(Some(&catalog), 7), 0.59);
+        assert!(total > 0, "the roll changes the sample patch");
+        let rgba = render_rgba(&ctx, &mut ui_state, &catalog, &mut atlas);
+        write_png(&out_dir.join("native_ui_home_rolling.png"), 1280, 960, &rgba);
+        ui_state.local.patch_name = "Extremely Long Patch Name That Keeps On Going For A While".into();
+        let rgba = render_rgba(&ctx, &mut ui_state, &catalog, &mut atlas);
+        write_png(&out_dir.join("native_ui_home_rolling_long_name.png"), 1280, 960, &rgba);
+
+        // HOME during an undo of that roll.
+        ui_state.local.patch_name = "Test Patch".into();
+        finish_run(&mut ui_state);
+        let total = queue_writes(&mut ui_state, |s| s.start_undo(), 0.59);
+        assert!(total > 0, "the undo changes the rolled patch back");
+        let rgba = render_rgba(&ctx, &mut ui_state, &catalog, &mut atlas);
+        write_png(&out_dir.join("native_ui_home_undoing.png"), 1280, 960, &rgba);
+        finish_run(&mut ui_state);
+        ui_state.audio_muted = false;
+    }
+
+    /// Starts a run (`start`) with the output muted, lets its first tick queue the writes, and sets
+    /// the queue so that `left` of them (a fraction) are still waiting to be sent. Returns how many
+    /// messages the run queued.
+    fn queue_writes(ui_state: &mut NativeUiState, start: impl FnOnce(&mut NativeUiState), left: f32) -> usize {
+        start(ui_state);
+        let mut actions = Vec::new();
+        ui_state.tick(&mut actions, Instant::now());
+        let total = actions.iter().filter(|a| matches!(a, NativeAction::MidiRaw(_))).count();
+        ui_state.sysex_queued = (total as f32 * left).round() as u64;
+        total
+    }
+
+    /// Ends the run in progress as if the engine had sent everything and read the target back: the
+    /// clock is moved on past each phase's timeout.
+    fn finish_run(ui_state: &mut NativeUiState) {
+        ui_state.sysex_queued = 0;
+        let mut now = Instant::now();
+        let mut actions = Vec::new();
+        for _ in 0..3 {
+            now += Duration::from_secs(3);
+            ui_state.tick(&mut actions, now);
+        }
     }
 
     /// Renders the LCD skin's whole XT panel at 2x, with the knobs at a spread of values, to

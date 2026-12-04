@@ -13,6 +13,7 @@ mod config;
 pub mod editor;
 mod hub;
 mod midi;
+mod mute;
 pub mod panels;
 pub mod native_ui;
 mod perf;
@@ -29,6 +30,7 @@ use nih_plug_egui::{create_egui_editor, EguiState};
 use vxt_engine::{AudioPort, CardMode, HostResampler, InputResampler, Options, ENGINE_RATE};
 
 use crate::hub::Hub;
+use crate::mute::OutputMute;
 use crate::skin::layout::SkinMode;
 
 /// The HD skin's design size in logical points: the screen, which is the whole window, at 100 %
@@ -96,6 +98,8 @@ pub struct VxtEmulator {
     scratch: Vec<[f32; 2]>,
     in_scratch: Vec<[f32; 2]>,
     sample_rate: f64,
+    /// Mutes the output with click-free ramps while the editor writes a random patch (see `mute`).
+    mute: OutputMute,
     /// Audio-callback timing, logged to `perf.log` (see `perf`).
     perf: Arc<perf::Perf>,
 }
@@ -137,6 +141,7 @@ fn quiet_logging() {
 }
 
 impl Default for VxtEmulator {
+    #[allow(clippy::cast_possible_truncation, reason = "the engine rate, 44.1 kHz, is exact in f32")]
     fn default() -> Self {
         quiet_logging();
         let hub = Arc::new(Hub::new());
@@ -161,6 +166,7 @@ impl Default for VxtEmulator {
             scratch: Vec::new(),
             in_scratch: Vec::new(),
             sample_rate: ENGINE_RATE,
+            mute: OutputMute::new(ENGINE_RATE as f32),
         }
     }
 }
@@ -252,6 +258,7 @@ impl Plugin for VxtEmulator {
         context: &mut impl InitContext<Self>,
     ) -> bool {
         self.sample_rate = f64::from(buffer_config.sample_rate);
+        self.mute.set_sample_rate(buffer_config.sample_rate);
         let max_block = buffer_config.max_buffer_size as usize;
         self.scratch = vec![[0.0; 2]; max_block];
         self.in_scratch = vec![[0.0; 2]; max_block];
@@ -368,6 +375,10 @@ impl Plugin for VxtEmulator {
             }
             _ => self.scratch[..n].fill([0.0; 2]),
         }
+        // The mute ramps the output (never skipping the pop above, so the engine keeps draining).
+        // The editor waits for the acknowledgement before it rewrites the patch.
+        let fully_muted = self.mute.apply(&mut self.scratch[..n], self.hub.mute_wanted());
+        self.hub.set_mute_acknowledged(fully_muted);
 
         let channels = buffer.as_slice();
         if let [left, right] = channels {

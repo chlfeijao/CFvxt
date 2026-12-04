@@ -135,7 +135,7 @@ fn osc_of(state: &NativeUiState, osc2: bool) -> OscState {
     if osc2 { z.osc2 } else { z.osc1 }
 }
 
-fn value(o: &OscState, p: Param) -> i32 {
+pub(super) fn value(o: &OscState, p: Param) -> i32 {
     use Param::*;
     match p {
         Coarse => i32::from(o.coarse),
@@ -283,7 +283,7 @@ pub(crate) fn lfo_sync_write(state: &mut NativeUiState, osc2: bool, on: bool) ->
 }
 
 /// Oscillator type (`0` analog, `1` PCM, `2` external): local copy and `DT1` bytes.
-fn type_write(state: &mut NativeUiState, osc2: bool, ty: u8) -> Vec<u8> {
+pub(super) fn type_write(state: &mut NativeUiState, osc2: bool, ty: u8) -> Vec<u8> {
     let z = state.active_zone;
     let dd: u8 = if osc2 { 0x34 } else { 0x00 };
     let zs = &mut state.local.zones[usize::from(z)];
@@ -291,8 +291,26 @@ fn type_write(state: &mut NativeUiState, osc2: bool, ty: u8) -> Vec<u8> {
     dt1_u7(addr_zone(z, 0x12 + dd), ty)
 }
 
+/// Analog wave of an oscillator (`0..ANALOG_WAVES.len()`): local copy and `DT1` bytes.
+pub(super) fn ana_wave_write(state: &mut NativeUiState, osc2: bool, wave: u8) -> Vec<u8> {
+    let z = state.active_zone;
+    let dd: u8 = if osc2 { 0x34 } else { 0x00 };
+    let zs = &mut state.local.zones[usize::from(z)];
+    if osc2 { zs.osc2.ana_wave = wave } else { zs.osc1.ana_wave = wave }
+    dt1_u7(addr_zone(z, 0x1E + dd), wave)
+}
+
+/// PCM wave of an oscillator (a catalog wave number): local copy and `DT1` bytes.
+pub(super) fn pcm_wave_write(state: &mut NativeUiState, osc2: bool, wave: u16) -> Vec<u8> {
+    let z = state.active_zone;
+    let dd: u8 = if osc2 { 0x34 } else { 0x00 };
+    let zs = &mut state.local.zones[usize::from(z)];
+    if osc2 { zs.osc2.wave_num = wave } else { zs.osc1.wave_num = wave }
+    dt1_nib4_u16(addr_zone(z, 0x28 + dd), wave)
+}
+
 /// Oscillator on/off: local copy and `DT1` bytes.
-fn switch_write(state: &mut NativeUiState, osc2: bool, on: bool) -> Vec<u8> {
+pub(super) fn switch_write(state: &mut NativeUiState, osc2: bool, on: bool) -> Vec<u8> {
     let z = state.active_zone;
     let dd: u8 = if osc2 { 0x34 } else { 0x00 };
     let zs = &mut state.local.zones[usize::from(z)];
@@ -303,30 +321,51 @@ fn switch_write(state: &mut NativeUiState, osc2: bool, on: bool) -> Vec<u8> {
 /// Step the wave of an oscillator by `delta`: analog waves wrap, PCM waves clamp to `0..=511`.
 /// Returns the bytes to send, or `None` when the wave did not change.
 fn wave_step(state: &mut NativeUiState, osc2: bool, delta: i32) -> Option<Vec<u8>> {
-    let z = state.active_zone;
-    let dd: u8 = if osc2 { 0x34 } else { 0x00 };
     let o = osc_of(state, osc2);
-    let zs = &mut state.local.zones[usize::from(z)];
-    let o_mut = if osc2 { &mut zs.osc2 } else { &mut zs.osc1 };
     match o.osc_type {
         0 => {
             let next = (i32::from(o.ana_wave) + delta).rem_euclid(ANALOG_WAVES.len() as i32) as u8;
             if next == o.ana_wave {
                 return None;
             }
-            o_mut.ana_wave = next;
-            Some(dt1_u7(addr_zone(z, 0x1E + dd), next))
+            Some(ana_wave_write(state, osc2, next))
         }
         1 => {
             let next = (i32::from(o.wave_num) + delta).clamp(0, 511) as u16;
             if next == o.wave_num {
                 return None;
             }
-            o_mut.wave_num = next;
-            Some(dt1_nib4_u16(addr_zone(z, 0x28 + dd), next))
+            Some(pcm_wave_write(state, osc2, next))
         }
         _ => None,
     }
+}
+
+/// Mode switch of the active zone's modulator (`MOD ON`): local copy and `DT1` bytes.
+pub(super) fn mod_switch_write(state: &mut NativeUiState, on: bool) -> Vec<u8> {
+    let z = state.active_zone;
+    state.local.zones[usize::from(z)].mod_sw = on;
+    dt1_u7(addr_zone(z, 0x01), u8::from(on))
+}
+
+/// Modulator mode of the active zone (`0..MOD_TYPES.len()`): local copy and `DT1` bytes.
+pub(super) fn mod_type_write(state: &mut NativeUiState, mode: u8) -> Vec<u8> {
+    let z = state.active_zone;
+    state.local.zones[usize::from(z)].mod_type = mode;
+    dt1_u7(addr_zone(z, 0x02), mode)
+}
+
+/// Structure of the active zone (`0..STRUCTURES.len()`): local copy and `DT1` bytes.
+pub(super) fn structure_write(state: &mut NativeUiState, structure: u8) -> Vec<u8> {
+    let z = state.active_zone;
+    state.local.zones[usize::from(z)].structure = structure;
+    dt1_u7(addr_zone(z, 0x00), structure)
+}
+
+/// Mono (`0`) or poly (`1`), patch-wide: local copy and `DT1` bytes.
+pub(super) fn mono_poly_write(state: &mut NativeUiState, mono_poly: u8) -> Vec<u8> {
+    state.local.mono_poly = mono_poly;
+    dt1_u7([0x10, 0x00, 0x00, 0x10], mono_poly)
 }
 
 // ============================================================================
@@ -645,13 +684,13 @@ fn draw_osc(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, catalog: O
 
 /// Flags of a PCM oscillator shown as toggles.
 #[derive(Clone, Copy, Debug)]
-enum Flag {
+pub(super) enum Flag {
     Vari,
     Tempo,
     Robot,
 }
 
-fn flag_write(state: &mut NativeUiState, osc2: bool, flag: Flag, on: bool) -> Vec<u8> {
+pub(super) fn flag_write(state: &mut NativeUiState, osc2: bool, flag: Flag, on: bool) -> Vec<u8> {
     let z = state.active_zone;
     let dd: u8 = if osc2 { 0x34 } else { 0x00 };
     let zs = &mut state.local.zones[usize::from(z)];
@@ -714,10 +753,7 @@ fn draw_mod(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, actions: &
     // Mode name, big, and the MOD ON toggle at the right
     let on_r = Rect::from_min_size(Pos2::new(right - 84.0, top + 36.0), Vec2::new(84.0, 22.0));
     if kit::toggle(ui, "mod_sw", on_r, "MOD ON", zs.mod_sw) {
-        let bytes = {
-            state.local.zones[usize::from(z)].mod_sw = !zs.mod_sw;
-            dt1_u7(addr_zone(z, 0x01), u8::from(!zs.mod_sw))
-        };
+        let bytes = mod_switch_write(state, !zs.mod_sw);
         state.emit(actions, bytes);
     }
     let mode_idx = usize::from(zs.mod_type).min(MOD_TYPES.len() - 1);
@@ -732,18 +768,12 @@ fn draw_mod(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, actions: &
     let labels: Vec<String> = MOD_TYPES.iter().map(|m| m.to_uppercase()).collect();
     let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
     if let Some(i) = kit::segment(ui, "mod_mode", Pos2::new(left, top + 104.0), &label_refs, mode_idx, 8.5) {
-        let bytes = {
-            state.local.zones[usize::from(z)].mod_type = i as u8;
-            dt1_u7(addr_zone(z, 0x02), i as u8)
-        };
+        let bytes = mod_type_write(state, i as u8);
         state.emit(actions, bytes);
     }
     let _ = kit::spaced_label(ui.painter(), Pos2::new(left, top + 128.0), Align2::LEFT_CENTER, "STRUCTURE", 7.5, 1.2, theme::INK_SEC);
     if let Some(i) = kit::segment(ui, "mod_struct", Pos2::new(left + 92.0, top + 128.0), &["1 SERIES", "2 DUAL", "3 PARALLEL"], usize::from(zs.structure).min(2), 8.5) {
-        let bytes = {
-            state.local.zones[usize::from(z)].structure = i as u8;
-            dt1_u7(addr_zone(z, 0x00), i as u8)
-        };
+        let bytes = structure_write(state, i as u8);
         state.emit(actions, bytes);
     }
 
@@ -759,10 +789,7 @@ fn draw_mod(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, actions: &
     ui.painter().line_segment([Pos2::new(left, divider_y), Pos2::new(right, divider_y)], Stroke::new(1.0_f32, theme::HAIRLINE));
     let _ = kit::spaced_label(ui.painter(), Pos2::new(left, top + 258.0), Align2::LEFT_CENTER, "PATCH COMMON", 7.5, 1.2, theme::INK_SEC);
     if let Some(i) = kit::segment(ui, "mod_poly", Pos2::new(left, top + 284.0), &["MONO", "POLY"], usize::from(state.local.mono_poly).min(1), 9.0) {
-        let bytes = {
-            state.local.mono_poly = i as u8;
-            dt1_u7([0x10, 0x00, 0x00, 0x10], i as u8)
-        };
+        let bytes = mono_poly_write(state, i as u8);
         state.emit(actions, bytes);
     }
     let flags = [

@@ -392,9 +392,27 @@ impl EngineHandle {
         self.panel.send(input).is_ok()
     }
 
+    /// MIDI messages not yet sent to the firmware: those still in the channel from `send_midi_raw`,
+    /// plus the outbox entries (host writes, dump requests). Counted from the moment of the send, so
+    /// a burst shows up at once. Reaches 0 when the last message starts on the wire.
+    #[must_use]
+    pub fn sysex_queued(&self) -> u64 {
+        // Read `pending_in` first: the worker publishes the outbox count before it decrements
+        // `pending_in`, so a decrement seen here makes the matching outbox count visible too.
+        let pending = self.shared.pending_in.load(Ordering::Acquire);
+        pending + self.shared.sysex_queued.load(Ordering::Acquire)
+    }
+
     /// Queue raw MIDI bytes (Roland SysEx `DT1`, Bank Select + PC) to the engine's MIDI RX port.
     pub fn send_midi_raw(&self, bytes: Vec<u8>) -> bool {
-        self.panel.send(PanelInput::MidiRaw(bytes)).is_ok()
+        // Counted before the send so the worker's decrement can never run first.
+        self.shared.pending_in.fetch_add(1, Ordering::Release);
+        if self.panel.send(PanelInput::MidiRaw(bytes)).is_ok() {
+            true
+        } else {
+            self.shared.pending_in.fetch_sub(1, Ordering::Release);
+            false
+        }
     }
 
     /// Ask the VC-1 or VC-2 card for its whole temporary area: one RQ1 per block, paced by the

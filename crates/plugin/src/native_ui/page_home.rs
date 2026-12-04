@@ -20,6 +20,8 @@ use vxt_engine::synth_state::{
 
 use super::kit::{self, RingSize, RingSpec};
 use super::page_filter::TB_RESONANCE_DEFAULT;
+use super::random::AMOUNT_DEFAULT;
+use super::random_run::{Progress, RunKind};
 use super::theme::{self, font_mono, font_ui_bold};
 use super::{CosmSel, NativeAction, NativeUiState, OscSel, Page};
 
@@ -225,6 +227,7 @@ pub fn draw(
     );
     let category = CATEGORIES.get(usize::from(state.local.category)).copied().unwrap_or("Patch").to_uppercase();
     let _ = kit::spaced_label(painter, Pos2::new(name_x, top + 72.0), Align2::LEFT_CENTER, &category, 8.0, 1.6, theme::INK_SEC);
+    random_row(ui, name_x, right, top + 92.0, state, catalog);
 
     if name_resp.clicked() {
         state.page = Page::Patches;
@@ -254,6 +257,9 @@ pub fn draw(
     let col_x = |i: usize| left + col_w * (i as f32 + 0.5);
     let z = state.local.zones[usize::from(state.active_zone)];
     let fx_on = state.local.mfx_sw || state.local.cho_sw || state.local.rev_sw;
+    let now_writing = writing(state.progress().as_ref());
+    let zone_pulse = (now_writing == Some(Writing::Zone)).then(|| pulse(ui));
+    let fx_pulse = (now_writing == Some(Writing::Fx)).then(|| pulse(ui));
     ui.painter().line_segment([Pos2::new(col_x(0), y_c), Pos2::new(col_x(5), y_c)], Stroke::new(1.0_f32, theme::HAIRLINE));
 
     let mut hop: Option<Hop> = None;
@@ -263,7 +269,7 @@ pub fn draw(
     let osc_hit = |cy: f32| Rect::from_min_max(Pos2::new(col_x(0) - 14.0, cy - 14.0), Pos2::new(col_x(0) + 90.0, cy + 16.0));
     for (i, (id, label, osc, sel)) in [("osc1", "OSC 1", z.osc1, OscSel::One), ("osc2", "OSC 2", z.osc2, OscSel::Two)].into_iter().enumerate() {
         let cy = osc_cy[i];
-        if path_node(ui, id, Pos2::new(col_x(0), cy), label, Pos2::new(osc_text_x, cy - 6.0), Align2::LEFT_CENTER, osc.sw, osc_hit(cy)) {
+        if path_node(ui, id, Pos2::new(col_x(0), cy), label, Pos2::new(osc_text_x, cy - 6.0), Align2::LEFT_CENTER, osc.sw, osc_hit(cy), zone_pulse) {
             hop = Some(Hop::Osc(sel));
         }
         let text = osc_type_name(&osc, catalog);
@@ -277,32 +283,32 @@ pub fn draw(
     };
     let caption_w = col_w - 8.0;
     let (c, hit, lp, cp) = single(1);
-    if path_node(ui, "mod", c, "MOD", lp, Align2::CENTER_CENTER, z.mod_sw, hit) {
+    if path_node(ui, "mod", c, "MOD", lp, Align2::CENTER_CENTER, z.mod_sw, hit, zone_pulse) {
         hop = Some(Hop::Osc(OscSel::Mod));
     }
     let mod_name = MOD_TYPES.get(usize::from(z.mod_type)).copied().unwrap_or("MOD");
     module_caption(ui.painter(), cp, Align2::CENTER_CENTER, mod_name, caption_w, z.mod_sw);
 
     let (c, hit, lp, cp) = single(2);
-    if path_node(ui, "cosm1", c, "COSM 1", lp, Align2::CENTER_CENTER, z.cosm1.sw, hit) {
+    if path_node(ui, "cosm1", c, "COSM 1", lp, Align2::CENTER_CENTER, z.cosm1.sw, hit, zone_pulse) {
         hop = Some(Hop::Filter(CosmSel::One));
     }
     module_caption(ui.painter(), cp, Align2::CENTER_CENTER, cosm_name(z.cosm1.cosm_type), caption_w, z.cosm1.sw);
 
     let (c, hit, lp, cp) = single(3);
-    if path_node(ui, "cosm2", c, "COSM 2", lp, Align2::CENTER_CENTER, z.cosm2.sw, hit) {
+    if path_node(ui, "cosm2", c, "COSM 2", lp, Align2::CENTER_CENTER, z.cosm2.sw, hit, zone_pulse) {
         hop = Some(Hop::Filter(CosmSel::Two));
     }
     module_caption(ui.painter(), cp, Align2::CENTER_CENTER, cosm_name(z.cosm2.cosm_type), caption_w, z.cosm2.sw);
 
     let (c, hit, lp, cp) = single(4);
-    if path_node(ui, "amp", c, "AMP", lp, Align2::CENTER_CENTER, z.tva_sw, hit) {
+    if path_node(ui, "amp", c, "AMP", lp, Align2::CENTER_CENTER, z.tva_sw, hit, zone_pulse) {
         hop = Some(Hop::Amp);
     }
     module_caption(ui.painter(), cp, Align2::CENTER_CENTER, "TVA", caption_w, z.tva_sw);
 
     let (c, hit, lp, cp) = single(5);
-    if path_node(ui, "fx", c, "FX", lp, Align2::CENTER_CENTER, fx_on, hit) {
+    if path_node(ui, "fx", c, "FX", lp, Align2::CENTER_CENTER, fx_on, hit, fx_pulse) {
         hop = Some(Hop::Fx);
     }
     module_caption(ui.painter(), cp, Align2::CENTER_CENTER, &fx_names(&state.local), caption_w, fx_on);
@@ -406,7 +412,34 @@ fn step_patch(state: &mut NativeUiState, actions: &mut Vec<NativeAction>, catalo
     state.select_patch(actions, next, catalog);
 }
 
-/// Hairline circle with a label. On: white ring with a dot and white caption. Off: muted.
+/// The signal-path blocks a run is writing: a zone's blocks (OSC, MOD, COSM, AMP) while its writes
+/// are sent, or the FX chain for the patch-wide writes after them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Writing {
+    Zone,
+    Fx,
+}
+
+/// What the run writes now, from its progress. A zone write comes with its zone; a write with no zone
+/// is FX while the run is part way (fraction `0..1`), and nothing once everything has been sent.
+fn writing(progress: Option<&Progress>) -> Option<Writing> {
+    let p = progress?;
+    match p.zone {
+        Some(_) => Some(Writing::Zone),
+        None if p.fraction > 0.0 && p.fraction < 1.0 => Some(Writing::Fx),
+        None => None,
+    }
+}
+
+/// ACCENT breathing between a third and full strength, about 1.5 times a second.
+fn pulse(ui: &egui::Ui) -> Color32 {
+    let t = ui.input(|i| i.time) as f32;
+    let k = 0.5 + 0.5 * (t * std::f32::consts::TAU * 1.5).sin();
+    theme::with_alpha(theme::ACCENT, (255.0 * (0.35 + 0.65 * k)) as u8)
+}
+
+/// Hairline circle with a label. On: white ring with a dot and white caption. Off: muted. While
+/// `busy` (its block is being written), the ring, dot and caption take that colour instead.
 /// Returns `true` when clicked.
 #[allow(clippy::too_many_arguments, reason = "explicit node geometry and state")]
 fn path_node(
@@ -418,12 +451,15 @@ fn path_node(
     label_align: Align2,
     on: bool,
     hit: Rect,
+    busy: Option<Color32>,
 ) -> bool {
     let resp = ui.interact(hit, ui.id().with(("home_path", id)), Sense::click());
     let hot = resp.hovered();
     let painter = ui.painter();
     painter.circle_filled(center, 13.0, theme::VOID);
-    let ring: Color32 = if on {
+    let ring: Color32 = if let Some(c) = busy {
+        c
+    } else if on {
         theme::INK
     } else if hot {
         theme::INK_SEC
@@ -431,18 +467,79 @@ fn path_node(
         theme::HAIRLINE_HI
     };
     painter.circle_stroke(center, 13.0, Stroke::new(1.0_f32, ring));
-    if on {
-        painter.circle_filled(center, 3.0, theme::INK);
+    if let Some(c) = busy.or(on.then_some(theme::INK)) {
+        painter.circle_filled(center, 3.0, c);
     }
-    let caption = if on {
+    let caption = busy.unwrap_or(if on {
         theme::INK
     } else if hot {
         theme::INK_SEC
     } else {
         theme::INK_MUTED
-    };
+    });
     let _ = kit::spaced_label(painter, label_pos, label_align, label, 8.0, 1.4, caption);
     resp.clicked()
+}
+
+/// Width of the RANDOM button, wide enough for its progress caption; and of UNDO.
+const RANDOM_W: f32 = 112.0;
+const UNDO_W: f32 = 48.0;
+
+/// The amount row under the name, centred on `cy`: `AMOUNT` and its slider, then RANDOM and UNDO,
+/// ending at `right`. While a run is in progress RANDOM carries it: its caption (`ROLLING Z03 · 41%`
+/// or `UNDOING…`), a 2 px ACCENT bar along its bottom edge growing with the fraction, and a `MUTED` tag
+/// above it on the category line while the output is muted.
+fn random_row(ui: &mut egui::Ui, x: f32, right: f32, cy: f32, state: &mut NativeUiState, catalog: Option<&SynthCatalog>) {
+    let progress = state.progress();
+    let undo_r = Rect::from_min_max(Pos2::new(right - UNDO_W, cy - 9.0), Pos2::new(right, cy + 9.0));
+    let random_r = Rect::from_min_max(Pos2::new(undo_r.left() - 6.0 - RANDOM_W, cy - 9.0), Pos2::new(undo_r.left() - 6.0, cy + 9.0));
+    let muted = progress.as_ref().is_some_and(|p| p.muted);
+
+    let aw = kit::spaced_label(ui.painter(), Pos2::new(x, cy), Align2::LEFT_CENTER, "AMOUNT", 7.5, 1.0, theme::INK_SEC);
+    let slider_r = Rect::from_min_max(Pos2::new(x + aw + 8.0, cy - 8.0), Pos2::new(random_r.left() - 12.0, cy + 8.0));
+    let _ = kit::amount_slider(ui, ui.id().with("home_amount"), slider_r, &mut state.random_amount, AMOUNT_DEFAULT);
+
+    if muted {
+        // On the category line, above RANDOM: the slider keeps its width while the output is muted.
+        let _ = kit::spaced_label(ui.painter(), Pos2::new(random_r.left(), cy - 20.0), Align2::LEFT_CENTER, "MUTED", 7.5, 1.0, theme::ACCENT);
+    }
+    // A roll pressed during an undo is ignored by the state, so RANDOM stays live. Before the engine's
+    // state has been read, or while a selected patch is still loading, there is nothing to roll from,
+    // so RANDOM is off.
+    let caption = progress.as_ref().map_or_else(|| "RANDOM".to_owned(), progress_label);
+    if kit::outline_button(ui, "home_random", random_r, &caption, state.can_roll()) {
+        state.start_roll(catalog, roll_seed());
+    }
+    if let Some(p) = &progress {
+        let fill = Rect::from_min_size(
+            Pos2::new(random_r.left(), random_r.bottom() - 2.0),
+            Vec2::new(random_r.width() * p.fraction.clamp(0.0, 1.0), 2.0),
+        );
+        ui.painter().rect_filled(fill, 0.0, theme::ACCENT);
+    }
+    if kit::outline_button(ui, "home_undo", undo_r, "UNDO", state.can_undo()) {
+        state.start_undo();
+    }
+}
+
+/// RANDOM's caption while a run is in progress: `ROLLING Z03 · 41%` (the zone of the next write, or
+/// `ROLLING · 41%` for a patch-wide write), or `UNDOING…`.
+fn progress_label(p: &Progress) -> String {
+    match p.kind {
+        RunKind::Undo => "UNDOING…".to_owned(),
+        RunKind::Roll => {
+            let pct = (p.fraction.clamp(0.0, 1.0) * 100.0).round() as u32;
+            match p.zone {
+                Some(z) => format!("ROLLING Z{:02} · {pct}%", u32::from(z) + 1),
+                None => format!("ROLLING · {pct}%"),
+            }
+        }
+    }
+}
+
+/// A seed for a roll from the clock's nanoseconds, so each press rolls a different patch.
+fn roll_seed() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)
 }
 
 /// Thin two-stroke chevron (`dir`: `-1` left, `1` right) centred at `c`.
@@ -481,6 +578,29 @@ mod tests {
         assert_eq!(st.local.zones[0].osc1.formant, -5);
         assert_eq!(st.local.zones[0].osc2.pw, 7);
         assert_eq!(st.local.zones[0].osc2.fat, 90);
+    }
+
+    #[test]
+    fn progress_caption_names_the_zone_and_the_percent() {
+        let mut p = Progress { kind: RunKind::Roll, fraction: 0.41, zone: Some(2), zones_done: [false; 16], muted: true };
+        assert_eq!(progress_label(&p), "ROLLING Z03 · 41%");
+        p.zone = None;
+        assert_eq!(progress_label(&p), "ROLLING · 41%");
+        p.kind = RunKind::Undo;
+        assert_eq!(progress_label(&p), "UNDOING…");
+    }
+
+    /// A zone write lights the zone blocks; FX lights only once the zone writes are done, and only
+    /// while the run is part way.
+    #[test]
+    fn the_node_being_written_follows_the_progress() {
+        let p = |fraction: f32, zone: Option<u8>| Progress { kind: RunKind::Roll, fraction, zone, zones_done: [false; 16], muted: true };
+        assert_eq!(writing(None), None);
+        assert_eq!(writing(Some(&p(0.0, Some(0)))), Some(Writing::Zone));
+        assert_eq!(writing(Some(&p(0.5, Some(15)))), Some(Writing::Zone));
+        assert_eq!(writing(Some(&p(0.9, None))), Some(Writing::Fx));
+        assert_eq!(writing(Some(&p(1.0, None))), None, "nothing is written once every message is sent");
+        assert_eq!(writing(Some(&p(0.0, None))), None, "nothing is written before the first message");
     }
 
     #[test]

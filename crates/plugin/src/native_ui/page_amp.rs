@@ -378,13 +378,13 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
 
     let level = RingSpec { label: "LEVEL", value: i32::from(zs.tva_level), min: 0, max: 127, default: 127, signed: false };
     if let Some(v) = kit::value_ring(ui, "amp_level", slot(0, RingSize::Large), RingSize::Large, &level) {
-        state.local.zones[zi].tva_level = v as u8;
-        state.emit(actions, dt1_u7(addr_zone(z, 0x07), v as u8));
+        let bytes = level_write(state, v);
+        state.emit(actions, bytes);
     }
     let pan = RingSpec { label: "PAN", value: i32::from(zs.tva_pan), min: 0, max: 127, default: 64, signed: false };
     if let Some(v) = kit::value_ring(ui, "amp_pan", slot(1, RingSize::Large), RingSize::Large, &pan) {
-        state.local.zones[zi].tva_pan = v as u8;
-        state.emit(actions, dt1_u7(addr_zone(z, 0x0A), v as u8));
+        let bytes = pan_write(state, v);
+        state.emit(actions, bytes);
     }
     let sends = [
         ("amp_mfx", "MFX SEND", i32::from(zs.mfx_send), 127, 0x0D_u8),
@@ -394,8 +394,8 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
     for (i, (id, label, value, default, dd)) in sends.into_iter().enumerate() {
         let spec = RingSpec { label, value, min: 0, max: 127, default, signed: false };
         if let Some(v) = kit::value_ring(ui, id, slot(i + 2, RingSize::Small), RingSize::Small, &spec) {
-            set_zone_send(state, dd, v);
-            state.emit(actions, dt1_u7(addr_zone(z, dd), v as u8));
+            let bytes = zone_send_write(state, dd, v);
+            state.emit(actions, bytes);
         }
     }
 
@@ -418,8 +418,8 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
     }
     let depth_at = Pos2::new(left + 444.0, top + 360.0);
     if let Some(v) = readout(ui, "amp_lfo_depth", depth_at, "LVL DEPTH", i32::from(zs.tva_lvl_lfo), (-63, 63), 0, true) {
-        state.local.zones[zi].tva_lvl_lfo = v as i8;
-        state.emit(actions, dt1_biased(addr_zone(z, 0x09), v, 64));
+        let bytes = lvl_lfo_write(state, v);
+        state.emit(actions, bytes);
     }
     let sync = Rect::from_min_size(Pos2::new(right - 72.0, top + 368.0), Vec2::new(72.0, 20.0));
     if kit::toggle(ui, "amp_lfo_sync", sync, "KEY SYNC", lfo.key_sync) {
@@ -428,14 +428,36 @@ pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: 
     }
 }
 
-/// Store a zone send (`0x0D` MFX, `0x0E` chorus, `0x0F` reverb) in the active zone.
-fn set_zone_send(state: &mut NativeUiState, dd: u8, v: i32) {
+/// Store a zone send (`0x0D` MFX, `0x0E` chorus, `0x0F` reverb) in the active zone; returns its `DT1` bytes.
+pub(super) fn zone_send_write(state: &mut NativeUiState, dd: u8, v: i32) -> Vec<u8> {
     let zs = &mut state.local.zones[usize::from(state.active_zone)];
     match dd {
         0x0D => zs.mfx_send = v as u8,
         0x0E => zs.cho_send = v as u8,
         _ => zs.rev_send = v as u8,
     }
+    dt1_u7(addr_zone(state.active_zone, dd), v as u8)
+}
+
+/// TVA level of the active zone: local copy and `DT1` bytes.
+pub(super) fn level_write(state: &mut NativeUiState, v: i32) -> Vec<u8> {
+    let z = state.active_zone;
+    state.local.zones[usize::from(z)].tva_level = v as u8;
+    dt1_u7(addr_zone(z, 0x07), v as u8)
+}
+
+/// TVA pan of the active zone: local copy and `DT1` bytes.
+pub(super) fn pan_write(state: &mut NativeUiState, v: i32) -> Vec<u8> {
+    let z = state.active_zone;
+    state.local.zones[usize::from(z)].tva_pan = v as u8;
+    dt1_u7(addr_zone(z, 0x0A), v as u8)
+}
+
+/// TVA level LFO depth (signed, biased by 64) of the active zone: local copy and `DT1` bytes.
+pub(super) fn lvl_lfo_write(state: &mut NativeUiState, v: i32) -> Vec<u8> {
+    let z = state.active_zone;
+    state.local.zones[usize::from(z)].tva_lvl_lfo = v as i8;
+    dt1_biased(addr_zone(z, 0x09), v, 64)
 }
 
 #[cfg(test)]

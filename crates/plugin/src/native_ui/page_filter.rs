@@ -51,7 +51,7 @@ const FAVOURITES: [(&str, u8); 7] = [("TVF", 10), ("DUAL", 9), ("TB", 16), ("OD/
 
 /// `(parameter index, label, min, max, default)` of each COSM parameter, per type (as the old
 /// COSM page laid them out).
-fn cosm_param_specs(cosm_type: u8) -> [(usize, &'static str, i32, i32, i32); 8] {
+pub(super) fn cosm_param_specs(cosm_type: u8) -> [(usize, &'static str, i32, i32, i32); 8] {
     match cosm_type {
         // TVF (10) / Dynamic TVF (11)
         10 | 11 => [
@@ -133,21 +133,21 @@ fn cosm_mut(state: &mut NativeUiState, cosm2: bool) -> &mut CosmState {
 }
 
 /// Write one COSM parameter (`0x02 + 4 × index`) and return its `SysEx` bytes.
-fn write_cosm_param(state: &mut NativeUiState, cosm2: bool, pidx: usize, v: i32) -> Vec<u8> {
+pub(super) fn write_cosm_param(state: &mut NativeUiState, cosm2: bool, pidx: usize, v: i32) -> Vec<u8> {
     let z = state.active_zone;
     cosm_mut(state, cosm2).params[pidx] = v as i16;
     dt1_nib4_biased(addr_cosm(z, cosm2, 0x02 + (pidx as u8) * 4), v)
 }
 
 /// Write a COSM type (`0x01`) and return its `SysEx` bytes.
-fn write_cosm_type(state: &mut NativeUiState, cosm2: bool, t: u8) -> Vec<u8> {
+pub(super) fn write_cosm_type(state: &mut NativeUiState, cosm2: bool, t: u8) -> Vec<u8> {
     let z = state.active_zone;
     cosm_mut(state, cosm2).cosm_type = t;
     dt1_u7(addr_cosm(z, cosm2, 0x01), t)
 }
 
 /// Write the COSM switch (`0x00`) and return its `SysEx` bytes.
-fn write_cosm_sw(state: &mut NativeUiState, cosm2: bool, on: bool) -> Vec<u8> {
+pub(super) fn write_cosm_sw(state: &mut NativeUiState, cosm2: bool, on: bool) -> Vec<u8> {
     let z = state.active_zone;
     cosm_mut(state, cosm2).sw = on;
     dt1_u7(addr_cosm(z, cosm2, 0x00), u8::from(on))

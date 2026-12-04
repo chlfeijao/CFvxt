@@ -80,6 +80,11 @@ pub(crate) struct Shared {
     pub card_image: Mutex<Option<CardImage>>,
     /// Latest card stored-patch names (VC-1 / VC-2 only), updated when a DT1 changes one.
     pub card_names: Mutex<Option<PatchNames>>,
+    /// Messages waiting in the worker's `SysEx` outbox, as of the worker's last update (Release).
+    pub sysex_queued: AtomicU64,
+    /// Messages handed to `send_midi_raw` that the worker has not yet taken off its channel. Counted
+    /// before the send, so it covers messages the worker has not reached yet.
+    pub pending_in: AtomicU64,
 }
 
 impl Shared {
@@ -112,6 +117,8 @@ impl Shared {
             restore: Mutex::new(RestoreReport::NotRequested),
             card_image: Mutex::new(None),
             card_names: Mutex::new(None),
+            sysex_queued: AtomicU64::new(0),
+            pending_in: AtomicU64::new(0),
         }
     }
 

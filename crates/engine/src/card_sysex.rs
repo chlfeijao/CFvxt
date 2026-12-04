@@ -25,6 +25,9 @@ const CPU_HZ: u64 = 240_000_000;
 const MIDI_BYTE_CYCLES: u64 = CPU_HZ * 10 / 31_250;
 /// Pause after one complete `SysEx` message before the next is sent: 30 ms.
 pub const SYSEX_GAP_CYCLES: u64 = CPU_HZ / 1000 * 30;
+/// Pause after one complete `SysEx` message before the next is sent to the V-Synth: 5 ms. The V-Synth
+/// has no readback to wait for, so a burst of parameter writes can be paced faster than the cards.
+pub const VSYNTH_SYSEX_GAP_CYCLES: u64 = CPU_HZ / 1000 * 5;
 /// Byte count of the VC-1 linear image (the temporary area, `00 00 00` to `00 03 3F`).
 const VC1_IMAGE_LEN: usize = 448;
 /// Byte count of the VC-2 linear image: the end of the Vocoder block (offset 640 + 14).
@@ -548,14 +551,40 @@ impl PatchNames {
 }
 
 /// Outgoing `SysEx` waiting for the worker. A message is sent only once the previous one has been on
-/// the wire and 30 ms have passed, so the firmware is never handed two at once. Order is kept.
-#[derive(Debug, Default)]
+/// the wire and the gap has passed (30 ms by default, see [`SYSEX_GAP_CYCLES`]), so the firmware is
+/// never handed two at once. Order is kept.
+#[derive(Debug)]
 pub struct SysexOutbox {
     queue: VecDeque<Vec<u8>>,
     next_at: u64,
+    gap_cycles: u64,
+}
+
+impl Default for SysexOutbox {
+    fn default() -> Self {
+        Self::with_gap(SYSEX_GAP_CYCLES)
+    }
 }
 
 impl SysexOutbox {
+    /// An empty outbox that waits `gap_cycles` after each message before the next one.
+    #[must_use]
+    pub fn with_gap(gap_cycles: u64) -> Self {
+        Self { queue: VecDeque::new(), next_at: 0, gap_cycles }
+    }
+
+    /// The pause after each message, in machine cycles.
+    #[must_use]
+    pub fn gap_cycles(&self) -> u64 {
+        self.gap_cycles
+    }
+
+    /// Number of messages still waiting (not yet handed to the firmware).
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.queue.len()
+    }
+
     /// Queue `msg`. A Roland `DT1` replaces a write to the same address and of the same length that
     /// is still waiting, in its place: a knob dragged faster than the queue drains sends its latest
     /// value, not a backlog of old ones.
@@ -583,6 +612,13 @@ impl SysexOutbox {
         self.queue.push_back(msg);
     }
 
+    /// Drop every `SysEx` message still waiting, keeping the non-`SysEx` entries in their order. A host
+    /// Program Change that overtakes a roll uses this: the writes still queued belong to the patch it
+    /// replaces.
+    pub fn clear_sysex(&mut self) {
+        self.queue.retain(|q| q.first() != Some(&0xF0));
+    }
+
     /// Index of the first entry after the last non-`SysEx` entry (0 when there is none).
     fn sysex_tail_start(&self) -> usize {
         self.queue.iter().rposition(|q| q.first() != Some(&0xF0)).map_or(0, |i| i + 1)
@@ -604,7 +640,7 @@ impl SysexOutbox {
             return None;
         }
         let msg = self.queue.pop_front()?;
-        self.next_at = now + send_cycles(msg.len());
+        self.next_at = now + send_cycles_with(msg.len(), self.gap_cycles);
         Some(msg)
     }
 }
@@ -629,7 +665,14 @@ fn dt1_target(msg: &[u8]) -> Option<&[u8]> {
 /// Cycles from the start of a message of `len` bytes until the next one may start.
 #[must_use]
 pub const fn send_cycles(len: usize) -> u64 {
-    len as u64 * MIDI_BYTE_CYCLES + SYSEX_GAP_CYCLES
+    send_cycles_with(len, SYSEX_GAP_CYCLES)
+}
+
+/// Cycles from the start of a message of `len` bytes until the next one may start, with a pause of
+/// `gap_cycles` after it. [`send_cycles`] is this with the default 30 ms gap.
+#[must_use]
+pub const fn send_cycles_with(len: usize, gap_cycles: u64) -> u64 {
+    len as u64 * MIDI_BYTE_CYCLES + gap_cycles
 }
 
 #[cfg(test)]
@@ -654,6 +697,29 @@ mod tests {
         0xF0, 0x41, 0x10, 0x00, 0x00, 0x0D, 0x12, 0x10, 0x00, 0x05, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06,
         0x07, 0x08, 0x09, 0x0A, 0x0B, 0x01, 0x21, 0x07, 0xF7,
     ];
+
+    #[test]
+    fn clear_sysex_drops_waiting_sysex_and_keeps_non_sysex_in_order() {
+        let mut out = SysexOutbox::default();
+        let pc = vec![0xC0, 0x05];
+        out.push(dt1(Model::Vc1, 128, &[0x01]));
+        out.push_non_sysex(pc.clone());
+        out.push(dt1(Model::Vc1, 128, &[0x02]));
+        out.push_non_sysex(pc.clone());
+        out.push(rq1(Model::Vc1, 128, 0x40));
+        assert_eq!(out.len(), 5);
+        out.clear_sysex();
+        assert_eq!(out.len(), 2);
+        let mut popped = Vec::new();
+        let mut now = 0;
+        while !out.is_empty() {
+            if let Some(msg) = out.due(now) {
+                popped.push(msg);
+            }
+            now += 1_000_000;
+        }
+        assert_eq!(popped, vec![pc.clone(), pc]);
+    }
 
     #[test]
     fn non_sysex_keeps_its_place_behind_waiting_sysex() {
@@ -914,6 +980,43 @@ mod tests {
         outbox.hold_until(hold);
         assert_eq!(outbox.due(hold - 1), None);
         assert!(outbox.due(hold).is_some());
+    }
+
+    #[test]
+    fn a_short_gap_outbox_sends_the_next_message_after_its_own_gap() {
+        let mut outbox = SysexOutbox::with_gap(VSYNTH_SYSEX_GAP_CYCLES);
+        let first = vec![0xF0; 13];
+        let second = vec![0xF7; 13];
+        outbox.push(first.clone());
+        outbox.push(second.clone());
+        let now = 1_000;
+        assert_eq!(outbox.due(now), Some(first));
+        let gap = send_cycles_with(13, VSYNTH_SYSEX_GAP_CYCLES);
+        assert_eq!(outbox.due(now + gap - 1), None);
+        assert_eq!(outbox.due(now + gap), Some(second));
+        assert!(outbox.is_empty());
+    }
+
+    #[test]
+    fn the_default_outbox_keeps_the_30_ms_gap() {
+        let mut outbox = SysexOutbox::default();
+        outbox.push(vec![0xF0; 13]);
+        outbox.push(vec![0xF7; 13]);
+        assert!(outbox.due(0).is_some());
+        assert_eq!(outbox.due(send_cycles(13) - 1), None);
+        assert!(outbox.due(send_cycles(13)).is_some());
+        assert_eq!(send_cycles(13), send_cycles_with(13, SYSEX_GAP_CYCLES));
+    }
+
+    #[test]
+    fn outbox_len_counts_waiting_messages() {
+        let mut outbox = SysexOutbox::with_gap(VSYNTH_SYSEX_GAP_CYCLES);
+        assert_eq!(outbox.len(), 0);
+        outbox.push(vec![0xF0, 1, 0xF7]);
+        outbox.push(vec![0xF0, 2, 0xF7]);
+        assert_eq!(outbox.len(), 2);
+        let _ = outbox.due(0);
+        assert_eq!(outbox.len(), 1);
     }
 
     /// The verified VC-1 name requests (patches 0, 1 and 63), byte for byte.

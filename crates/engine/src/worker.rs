@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 use machine::Machine;
 use machine::dsp::{CPU_HZ, SAMPLE_RATE};
 
-use crate::card_sysex::{self, CardImage, Model, PatchNames, SysexOutbox, SysexParser};
+use crate::card_sysex::{self, CardImage, Model, PatchNames, SysexOutbox, SysexParser, VSYNTH_SYSEX_GAP_CYCLES};
 use crate::cache;
 use crate::engine::{CardMode, Config, Options, PanelInput, Status};
 use crate::framebuffer::Framebuffer;
@@ -455,10 +455,18 @@ fn play(
         }
         feed_ext_audio(m, in_frames, ext_keep);
         while let Ok(msg) = midi.pop() {
+            if matches!(msg.bytes[0], 0xC0..=0xCF) {
+                card.drop_pending_sysex(shared);
+            }
             schedule(&mut pending, origin, msg);
         }
         while let Ok(input) = panel.try_recv() {
+            let is_midi = matches!(input, PanelInput::MidiRaw(_));
             apply_panel(m, input, card);
+            if is_midi {
+                card.publish_queued(shared);
+                shared.pending_in.fetch_sub(1, Ordering::Release);
+            }
         }
         card.pump(m, shared);
         state::serve(m, &state);
@@ -593,7 +601,13 @@ impl CardSync {
             image: CardImage::new(model),
             names: PatchNames::new(model),
         });
-        Self { outbox: SysexOutbox::default(), readback, refresh_at: 0, reply_until: 0, names_until: 0 }
+        // The V-Synth has no readback to wait for, so its host SysEx is paced at the shorter gap.
+        let outbox = if Model::from_card(card).is_none() {
+            SysexOutbox::with_gap(VSYNTH_SYSEX_GAP_CYCLES)
+        } else {
+            SysexOutbox::default()
+        };
+        Self { outbox, readback, refresh_at: 0, reply_until: 0, names_until: 0 }
     }
 
     /// Whether the card needs machine time at `now`: `SysEx` is still queued, the last message's
@@ -657,11 +671,28 @@ impl CardSync {
             }
         }
         if let Some(msg) = self.outbox.due(m.cycles) {
-            self.reply_until = m.cycles + card_sysex::send_cycles(msg.len()) + REPLY_CYCLES;
+            self.reply_until =
+                m.cycles + card_sysex::send_cycles_with(msg.len(), self.outbox.gap_cycles()) + REPLY_CYCLES;
             m.board.soc.serial_rx_push(1, &msg);
             if msg[0] != 0xF0 {
                 self.after_non_sysex(m, &msg);
             }
+        }
+        self.publish_queued(shared);
+    }
+
+    /// Publish the outbox length for [`EngineHandle::sysex_queued`].
+    fn publish_queued(&self, shared: &Shared) {
+        shared.sysex_queued.store(self.outbox.len() as u64, Ordering::Release);
+    }
+
+    /// A host Program Change was taken off the MIDI queue. On the V-Synth (the only card with no
+    /// readback) the `SysEx` still waiting belongs to the patch being replaced, so it is dropped and
+    /// the new queue length is published. The VC cards keep their queue.
+    fn drop_pending_sysex(&mut self, shared: &Shared) {
+        if self.readback.is_none() {
+            self.outbox.clear_sysex();
+            self.publish_queued(shared);
         }
     }
 

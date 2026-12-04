@@ -33,6 +33,15 @@ use crate::state::SavedState;
 /// activates the instance again within this time gets the running engine back, without a boot.
 pub const PARK_GRACE: Duration = Duration::from_secs(5);
 
+/// The longest one mute may last, counted from when it began. The editor asks for more while a
+/// random patch is written, and the output must not stay muted for good if it keeps asking.
+const MUTE_CAP: Duration = Duration::from_secs(30);
+
+/// A duration in nanoseconds, saturating.
+fn nanos(d: Duration) -> u64 {
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+}
+
 /// Engine handle and what the editor needs to describe it.
 #[derive(Default)]
 struct Slot {
@@ -89,6 +98,14 @@ pub struct Hub {
     parked: AtomicBool,
     /// Bumped by every park and unpark, so a pending release knows whether it was superseded.
     park_generation: AtomicU64,
+    /// Origin of the mute clock: the mute times below are nanoseconds since this instant.
+    mute_epoch: Instant,
+    /// When the current mute lapses, in mute-clock nanoseconds. Zero when none was ever requested.
+    mute_deadline_ns: AtomicU64,
+    /// When the current mute began, in mute-clock nanoseconds. The 30 s cap counts from here.
+    mute_begin_ns: AtomicU64,
+    /// Set by the audio thread while the output is fully muted.
+    mute_acknowledged: AtomicBool,
 }
 
 impl Default for Hub {
@@ -115,6 +132,10 @@ impl Hub {
             },
             parked: AtomicBool::new(false),
             park_generation: AtomicU64::new(0),
+            mute_epoch: Instant::now(),
+            mute_deadline_ns: AtomicU64::new(0),
+            mute_begin_ns: AtomicU64::new(0),
+            mute_acknowledged: AtomicBool::new(false),
         }
     }
 
@@ -342,6 +363,86 @@ impl Hub {
         drop(superseded);
     }
 
+    /// Keep the output muted for at least `by` from now. The editor calls this every frame while a
+    /// random patch is written; once the calls stop, the mute lapses after `by`. See `mute`.
+    pub fn extend_mute(&self, by: Duration) {
+        self.extend_mute_at(Instant::now(), by);
+    }
+
+    /// [`Hub::extend_mute`] at the clock time `now`. The deadline becomes the later of the old one
+    /// and `now + by`, capped at [`MUTE_CAP`] after the mute began. A mute begins when the deadline
+    /// had already passed, so a request after a lapse starts a new one; that clears the
+    /// acknowledgement, which only the audio thread may set again.
+    fn extend_mute_at(&self, now: Instant, by: Duration) {
+        // Only the editor thread extends the mute, so a load and a store cannot race another writer.
+        let now_ns = self.mute_ns(now);
+        let deadline = self.mute_deadline_ns.load(Ordering::Acquire);
+        let begin = if deadline <= now_ns {
+            self.mute_begin_ns.store(now_ns, Ordering::Relaxed);
+            // The output is not muted yet for this mute: the audio thread has to report it again.
+            self.mute_acknowledged.store(false, Ordering::Release);
+            now_ns
+        } else {
+            self.mute_begin_ns.load(Ordering::Relaxed)
+        };
+        let cap = begin.saturating_add(nanos(MUTE_CAP));
+        let wanted = now_ns.saturating_add(nanos(by));
+        self.mute_deadline_ns.store(deadline.max(wanted).min(cap), Ordering::Release);
+    }
+
+    /// Start the 30 s cap again from now, while a mute is in progress. A chained random run asks for
+    /// the mute for longer than one cap, so the cap counts from the latest run start instead.
+    pub fn restart_mute_cap(&self) {
+        self.restart_mute_cap_at(Instant::now());
+    }
+
+    /// [`Hub::restart_mute_cap`] at the clock time `now`. Does nothing when no mute is in progress.
+    fn restart_mute_cap_at(&self, now: Instant) {
+        let now_ns = self.mute_ns(now);
+        if self.mute_deadline_ns.load(Ordering::Acquire) > now_ns {
+            self.mute_begin_ns.store(now_ns, Ordering::Relaxed);
+        }
+    }
+
+    /// End the mute at once: `mute_wanted` turns false now, whatever the hold still had to run. It
+    /// does not start a mute, and the acknowledgement is left to the audio thread.
+    pub fn release_mute(&self) {
+        self.release_mute_at(Instant::now());
+    }
+
+    /// [`Hub::release_mute`] at the clock time `now`.
+    fn release_mute_at(&self, now: Instant) {
+        self.mute_deadline_ns.store(self.mute_ns(now), Ordering::Release);
+    }
+
+    /// Whether the output should be muted now: a request is still within its hold.
+    #[must_use]
+    pub fn mute_wanted(&self) -> bool {
+        self.mute_wanted_at(Instant::now())
+    }
+
+    /// [`Hub::mute_wanted`] at the clock time `now`.
+    fn mute_wanted_at(&self, now: Instant) -> bool {
+        self.mute_ns(now) < self.mute_deadline_ns.load(Ordering::Acquire)
+    }
+
+    /// Set by the audio thread: `true` once the output is fully muted, `false` while it is not.
+    pub fn set_mute_acknowledged(&self, on: bool) {
+        self.mute_acknowledged.store(on, Ordering::Release);
+    }
+
+    /// Whether the audio thread reports the output fully muted. Never `true` while the gain is
+    /// ramping, including the block in which an unmute begins.
+    #[must_use]
+    pub fn mute_acknowledged(&self) -> bool {
+        self.mute_acknowledged.load(Ordering::Acquire)
+    }
+
+    /// `now` on the mute clock, in nanoseconds since `mute_epoch`.
+    fn mute_ns(&self, now: Instant) -> u64 {
+        nanos(now.saturating_duration_since(self.mute_epoch))
+    }
+
     /// Ask the audio thread to release every note (the PANIC key).
     pub fn request_all_notes_off(&self) {
         self.all_notes_off.store(true, Ordering::Release);
@@ -388,6 +489,11 @@ impl Hub {
     /// Latest live V-Synth XT Temporary Patch state when newer than `seen_generation`.
     pub fn synth_state(&self, seen_generation: u64) -> Option<SynthState> {
         self.lock_slot().engine.as_ref()?.synth_state(seen_generation)
+    }
+
+    /// Messages handed to the engine that have not started on the wire yet (0 with no engine).
+    pub fn sysex_queued(&self) -> u64 {
+        self.lock_slot().engine.as_ref().map_or(0, vxt_engine::EngineHandle::sysex_queued)
     }
 
     /// The VC card's temporary-area image when newer than `seen_generation` (VC-1 / VC-2 only).
@@ -719,6 +825,109 @@ mod tests {
 
         assert!(took < std::time::Duration::from_millis(1), "map took {took:?} while the engine was busy");
         assert_eq!(decode_base64(&text).expect("decode"), vec![9u8; 64]);
+    }
+
+    /// The deadline is the time the editor last asked for, plus the hold; the output unmutes once it
+    /// has passed.
+    #[test]
+    fn an_expired_deadline_unmutes() {
+        let hub = Hub::new();
+        let t0 = Instant::now();
+        assert!(!hub.mute_wanted_at(t0), "no mute before any request");
+        hub.extend_mute_at(t0, Duration::from_millis(500));
+        assert!(hub.mute_wanted_at(t0 + Duration::from_millis(499)), "muted while the hold lasts");
+        assert!(!hub.mute_wanted_at(t0 + Duration::from_millis(500)), "unmuted once it lapses");
+        assert!(!hub.mute_wanted_at(t0 + Duration::from_millis(600)));
+    }
+
+    /// An editor that keeps asking for a mute is still unmuted at 30 s: one mute never lasts longer.
+    /// A request after the lapse starts a new mute, which again lasts at most 30 s.
+    #[test]
+    fn a_mute_never_lasts_more_than_30_s() {
+        let hub = Hub::new();
+        let t0 = Instant::now();
+        // The editor asks every 100 ms, as a roll does, for the first 30 s.
+        let mut t = t0;
+        while t < t0 + Duration::from_secs(30) {
+            hub.extend_mute_at(t, Duration::from_millis(500));
+            t += Duration::from_millis(100);
+        }
+        assert!(hub.mute_wanted_at(t0 + Duration::from_millis(29_900)), "still muted before 30 s");
+        assert!(!hub.mute_wanted_at(t0 + Duration::from_secs(30)), "unmuted at 30 s although asked");
+
+        // The roll goes on: the next request starts a new mute, which ends 30 s after it began.
+        while t < t0 + Duration::from_mins(1) {
+            hub.extend_mute_at(t, Duration::from_millis(500));
+            t += Duration::from_millis(100);
+        }
+        assert!(hub.mute_wanted_at(t0 + Duration::from_millis(59_900)), "the new mute is still on");
+        assert!(!hub.mute_wanted_at(t0 + Duration::from_mins(1)), "and that one also ends at 30 s");
+    }
+
+    /// The acknowledgement from an earlier mute is not read as "muted" for a new one: a mute that
+    /// begins clears it, and one that is still running keeps it.
+    #[test]
+    fn a_new_mute_clears_a_stale_acknowledgement() {
+        let hub = Hub::new();
+        let t0 = Instant::now();
+        hub.extend_mute_at(t0, Duration::from_millis(500));
+        hub.set_mute_acknowledged(true);
+        hub.extend_mute_at(t0 + Duration::from_millis(100), Duration::from_millis(500));
+        assert!(hub.mute_acknowledged(), "a mute that is still running keeps its acknowledgement");
+        let later = t0 + Duration::from_secs(2);
+        assert!(!hub.mute_wanted_at(later), "the first mute has lapsed");
+        hub.extend_mute_at(later, Duration::from_millis(500));
+        assert!(!hub.mute_acknowledged(), "the new mute starts unacknowledged");
+    }
+
+    /// A chained run restarts the cap at each run start: the mute lasts 30 s from the latest start,
+    /// and a restart with no mute in progress starts nothing.
+    #[test]
+    fn a_restarted_cap_counts_from_the_latest_run_start() {
+        let hub = Hub::new();
+        let t0 = Instant::now();
+        hub.restart_mute_cap_at(t0);
+        assert!(!hub.mute_wanted_at(t0), "a restart with no mute starts none");
+        // The editor asks every 100 ms until 110 s. Chained runs start at 20, 40, 60 and 80 s, so the
+        // last restart (80 s) sets the cap at 110 s. A request at the lapse would begin a new mute.
+        let mut restarts = [20_u64, 40, 60, 80].map(|s| t0 + Duration::from_secs(s)).into_iter().peekable();
+        let mut t = t0;
+        while t < t0 + Duration::from_secs(110) {
+            while restarts.peek().is_some_and(|r| *r <= t) {
+                hub.restart_mute_cap_at(t);
+                restarts.next();
+            }
+            hub.extend_mute_at(t, Duration::from_millis(500));
+            t += Duration::from_millis(100);
+        }
+        assert!(hub.mute_wanted_at(t0 + Duration::from_secs(31)), "still muted past the first 30 s");
+        assert!(hub.mute_wanted_at(t0 + Duration::from_millis(109_900)), "muted until 30 s after the last restart");
+        assert!(!hub.mute_wanted_at(t0 + Duration::from_secs(110)), "and no later than that");
+    }
+
+    /// Releasing ends a mute at once, even with a hold still running, and does not start one.
+    #[test]
+    fn release_mute_unmutes_at_once() {
+        let hub = Hub::new();
+        let t0 = Instant::now();
+        hub.release_mute_at(t0);
+        assert!(!hub.mute_wanted_at(t0), "releasing with no mute changes nothing");
+        hub.extend_mute_at(t0, Duration::from_millis(500));
+        hub.release_mute_at(t0 + Duration::from_millis(100));
+        assert!(!hub.mute_wanted_at(t0 + Duration::from_millis(100)), "unmuted at the release, not at the 500 ms lapse");
+        assert!(!hub.mute_wanted_at(t0 + Duration::from_millis(101)));
+        hub.extend_mute_at(t0 + Duration::from_millis(200), Duration::from_millis(500));
+        assert!(hub.mute_wanted_at(t0 + Duration::from_millis(201)), "a later request starts a new mute");
+    }
+
+    #[test]
+    fn mute_acknowledgement_is_what_the_audio_side_reports() {
+        let hub = Hub::new();
+        assert!(!hub.mute_acknowledged());
+        hub.set_mute_acknowledged(true);
+        assert!(hub.mute_acknowledged());
+        hub.set_mute_acknowledged(false);
+        assert!(!hub.mute_acknowledged());
     }
 
     fn drain(tap: &mut vxt_engine::MidiTap, received: &mut Vec<[u8; 3]>) {

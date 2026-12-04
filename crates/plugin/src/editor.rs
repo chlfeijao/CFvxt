@@ -309,6 +309,8 @@ fn refresh_lcd(ctx: &egui::Context, state: &mut State) {
     let incoming = state.hub.synth_state(state.native_ui.engine_generation);
     let pointer_down = ctx.input(|i| i.pointer.any_down());
     state.native_ui.sync_from_engine(incoming, pointer_down);
+    state.native_ui.audio_muted = state.hub.mute_acknowledged();
+    state.native_ui.sysex_queued = state.hub.sysex_queued();
     if state.card != CardMode::VSynth {
         let image = state.hub.card_image(state.card_ui.engine_generation).filter(|image| image.card() == state.card);
         state.card_ui.sync_from_engine(image, pointer_down);
@@ -490,6 +492,9 @@ pub(crate) fn dispatch(state: &mut State, actions: Vec<NativeAction>) {
             NativeAction::SwitchToLcd => set_skin_mode(state, SkinMode::Lcd),
             NativeAction::ToggleSetup => state.setup_open = !state.setup_open,
             NativeAction::Panic => state.hub.request_all_notes_off(),
+            NativeAction::HoldMute => state.hub.extend_mute(Duration::from_millis(500)),
+            NativeAction::RestartMuteCap => state.hub.restart_mute_cap(),
+            NativeAction::ReleaseMute => state.hub.release_mute(),
         }
     }
 }

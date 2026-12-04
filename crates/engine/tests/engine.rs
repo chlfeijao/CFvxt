@@ -445,6 +445,166 @@ fn xt_native_synth_state_sysex_and_patch_browser() {
     assert!(vram.iter().any(|&px| px != 0), "LCD framebuffer should be non-blank");
 }
 
+/// A burst of host `SysEx` writes (sixteen zones, three parameters each) is paced at the V-Synth's
+/// 5 ms gap: none is lost, and every written field reads back with its value.
+#[test]
+fn xt_vsynth_applies_a_burst_of_writes_at_the_short_gap() {
+    use vxt_engine::synth_state::{addr_zone, dt1_u7};
+
+    let Some(zip) = std::env::var_os("VSYNTH_XT_ZIP").map(PathBuf::from) else {
+        eprintln!("skipped: set VSYNTH_XT_ZIP to the V-Synth XT OS package to run this test");
+        return;
+    };
+    let cache = std::env::var_os("VSYNTH_XT_CACHE").map_or_else(|| scratch_dir("burst"), PathBuf::from);
+    let mut engine = Engine::start(Config::new(zip, cache)).expect("spawn");
+    engine.set_framebuffer_enabled(true);
+    let status = engine.wait_ready(Duration::from_secs(120));
+    assert!(matches!(status, Status::Ready { .. }), "expected Ready, got {status:?}");
+    let mut audio = engine.take_audio().expect("audio port");
+    let gate = Instant::now();
+    while !audio.is_ready() && gate.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(audio.is_ready(), "audio port never became ready");
+    play_paced(&mut audio, Duration::from_millis(1100));
+
+    // Wait for the first synth state, then write: OSC1 level, OSC2 level and TVA pan of each zone.
+    let wait = Instant::now();
+    let boot = loop {
+        if let Some(state) = engine.synth_state(0) {
+            break state;
+        }
+        assert!(wait.elapsed() < Duration::from_secs(60), "no synth state after boot");
+        play_paced(&mut audio, Duration::from_millis(100));
+    };
+
+    // Synthetic values only: derived from the zone number, distinct per field.
+    let mut writes = Vec::new();
+    for z in 0u8..16 {
+        let v = 40 + z * 5;
+        writes.push(dt1_u7(addr_zone(z, 0x1B), v));
+        writes.push(dt1_u7(addr_zone(z, 0x1B + 0x34), v + 1));
+        writes.push(dt1_u7(addr_zone(z, 0x0A), 20 + z * 5));
+    }
+    assert!(writes.len() >= 48, "expected at least 48 messages, got {}", writes.len());
+
+    let started = Instant::now();
+    for msg in &writes {
+        assert!(engine.send_midi_raw(msg.clone()), "worker stopped");
+    }
+    // Counted from the send, so the burst shows at once, before the worker has taken any of it.
+    assert!(engine.sysex_queued() > 0, "the burst is not counted right after sending");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let drained = loop {
+        if engine.sysex_queued() == 0 {
+            break started.elapsed();
+        }
+        assert!(Instant::now() < deadline, "the outbox never drained (queued {})", engine.sysex_queued());
+        play_paced(&mut audio, Duration::from_millis(20));
+    };
+    play_paced(&mut audio, Duration::from_millis(500));
+    eprintln!("burst of {} writes drained in {:.2?}; values checked 500 ms later", writes.len(), drained);
+
+    let state = engine.synth_state(boot.generation).expect("updated synth state after the burst");
+    for z in 0u8..16 {
+        let zone = &state.zones[usize::from(z)];
+        let v = 40 + z * 5;
+        assert_eq!(zone.osc1.level, v, "zone {z} OSC1 level");
+        assert_eq!(zone.osc2.level, v + 1, "zone {z} OSC2 level");
+        assert_eq!(zone.tva_pan, 20 + z * 5, "zone {z} TVA pan");
+    }
+}
+
+/// A burst that changes types as well as values, at the V-Synth's 5 ms gap, as a roll or an UNDO sends
+/// it: the OSC, COSM, MOD and structure types of six zones and the MFX, chorus and reverb types first,
+/// then the values of every zone. Every written field reads back with its value. Synthetic indices only.
+#[test]
+fn xt_vsynth_applies_type_changes_and_values_at_the_short_gap() {
+    use vxt_engine::synth_state::{CHORUS_TYPES, COSM_TYPES, MFX_TYPES, MOD_TYPES, REVERB_TYPES, STRUCTURES, addr_cosm, addr_zone, dt1_u7};
+
+    let Some(zip) = std::env::var_os("VSYNTH_XT_ZIP").map(PathBuf::from) else {
+        eprintln!("skipped: set VSYNTH_XT_ZIP to the V-Synth XT OS package to run this test");
+        return;
+    };
+    let cache = std::env::var_os("VSYNTH_XT_CACHE").map_or_else(|| scratch_dir("types-burst"), PathBuf::from);
+    let mut engine = Engine::start(Config::new(zip, cache)).expect("spawn");
+    engine.set_framebuffer_enabled(true);
+    let status = engine.wait_ready(Duration::from_secs(120));
+    assert!(matches!(status, Status::Ready { .. }), "expected Ready, got {status:?}");
+    let mut audio = engine.take_audio().expect("audio port");
+    let gate = Instant::now();
+    while !audio.is_ready() && gate.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(audio.is_ready(), "audio port never became ready");
+    play_paced(&mut audio, Duration::from_millis(1100));
+    let wait = Instant::now();
+    let boot = loop {
+        if let Some(state) = engine.synth_state(0) {
+            break state;
+        }
+        assert!(wait.elapsed() < Duration::from_secs(60), "no synth state after boot");
+        play_paced(&mut audio, Duration::from_millis(100));
+    };
+
+    // The type index for a list of `len` entries: a small value that the list has.
+    let pick = |len: usize, i: usize| u8::try_from(i % len).expect("a type index fits in a byte");
+    const TYPED_ZONES: u8 = 6;
+    let mut writes = Vec::new();
+    for z in 0..TYPED_ZONES {
+        writes.push(dt1_u7(addr_zone(z, 0x12), z % 2));
+        writes.push(dt1_u7(addr_zone(z, 0x12 + 0x34), 1 - z % 2));
+        writes.push(dt1_u7(addr_cosm(z, false, 0x01), pick(COSM_TYPES.len(), usize::from(z) + 1)));
+        writes.push(dt1_u7(addr_zone(z, 0x02), pick(MOD_TYPES.len(), usize::from(z))));
+        writes.push(dt1_u7(addr_zone(z, 0x00), pick(STRUCTURES.len(), usize::from(z))));
+    }
+    writes.push(dt1_u7([0x10, 0x00, 0x02, 0x00], pick(MFX_TYPES.len(), 3)));
+    writes.push(dt1_u7([0x10, 0x00, 0x04, 0x00], pick(CHORUS_TYPES.len(), 2)));
+    writes.push(dt1_u7([0x10, 0x00, 0x06, 0x00], pick(REVERB_TYPES.len(), 1)));
+    for z in 0u8..16 {
+        let v = 40 + z * 5;
+        writes.push(dt1_u7(addr_zone(z, 0x1B), v));
+        writes.push(dt1_u7(addr_zone(z, 0x1B + 0x34), v + 1));
+        writes.push(dt1_u7(addr_zone(z, 0x0A), 20 + z * 5));
+    }
+
+    let started = Instant::now();
+    for msg in &writes {
+        assert!(engine.send_midi_raw(msg.clone()), "worker stopped");
+    }
+    assert!(engine.sysex_queued() > 0, "the burst is not counted right after sending");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let drained = loop {
+        if engine.sysex_queued() == 0 {
+            break started.elapsed();
+        }
+        assert!(Instant::now() < deadline, "the outbox never drained (queued {})", engine.sysex_queued());
+        play_paced(&mut audio, Duration::from_millis(20));
+    };
+    play_paced(&mut audio, Duration::from_millis(500));
+    eprintln!("burst of {} writes with type changes drained in {:.2?}", writes.len(), drained);
+
+    let state = engine.synth_state(boot.generation).expect("updated synth state after the burst");
+    for z in 0..TYPED_ZONES {
+        let zone = &state.zones[usize::from(z)];
+        assert_eq!(zone.osc1.osc_type, z % 2, "zone {z} OSC1 type");
+        assert_eq!(zone.osc2.osc_type, 1 - z % 2, "zone {z} OSC2 type");
+        assert_eq!(zone.cosm1.cosm_type, pick(COSM_TYPES.len(), usize::from(z) + 1), "zone {z} COSM1 type");
+        assert_eq!(zone.mod_type, pick(MOD_TYPES.len(), usize::from(z)), "zone {z} MOD type");
+        assert_eq!(zone.structure, pick(STRUCTURES.len(), usize::from(z)), "zone {z} structure");
+    }
+    assert_eq!(state.mfx_type, pick(MFX_TYPES.len(), 3), "MFX type");
+    assert_eq!(state.cho_type, pick(CHORUS_TYPES.len(), 2), "chorus type");
+    assert_eq!(state.rev_type, pick(REVERB_TYPES.len(), 1), "reverb type");
+    for z in 0u8..16 {
+        let zone = &state.zones[usize::from(z)];
+        let v = 40 + z * 5;
+        assert_eq!(zone.osc1.level, v, "zone {z} OSC1 level");
+        assert_eq!(zone.osc2.level, v + 1, "zone {z} OSC2 level");
+        assert_eq!(zone.tva_pan, 20 + z * 5, "zone {z} TVA pan");
+    }
+}
+
 /// A fresh cache boots the V-Synth base, switches to VC-1 and caches the card snapshot only after
 /// the card OS has replaced V-Synth. Ready means the switch succeeded; a missed tap would fail here.
 #[test]

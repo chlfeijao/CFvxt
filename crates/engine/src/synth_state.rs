@@ -873,7 +873,7 @@ mod tests {
     #[test]
     fn patch_filename_parsing_handles_standard_and_short_names() {
         assert_eq!(parse_patch_filename("001 Test Patch.p00"), Some((0, "Test Patch".into())));
-        assert_eq!(parse_patch_filename("512  Pad Sweep 5.P00"), Some((511, "Pad Sweep 5".into())));
+        assert_eq!(parse_patch_filename("512  TEST-PATCH-E 5.P00"), Some((511, "TEST-PATCH-E 5".into())));
         assert_eq!(parse_patch_filename("000 Invalid.p00"), None);
     }
 

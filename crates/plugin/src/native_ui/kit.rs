@@ -298,6 +298,99 @@ pub fn toggle(ui: &mut egui::Ui, id_salt: &str, rect: Rect, label: &str, on: boo
     resp.clicked()
 }
 
+/// Outlined push button with a spaced caption, centred in `rect`. A disabled button keeps its outline
+/// and caption muted and does not react. Returns `true` when clicked.
+pub fn outline_button(ui: &mut egui::Ui, id_salt: &str, rect: Rect, label: &str, enabled: bool) -> bool {
+    let resp = ui.interact(rect, ui.id().with(("kit_button", id_salt)), if enabled { Sense::click() } else { Sense::hover() });
+    let hot = enabled && resp.hovered();
+    let painter = ui.painter();
+    let stroke = if hot { theme::INK_SEC } else { theme::HAIRLINE_HI };
+    painter.rect_stroke(rect, CornerRadius::same(2), Stroke::new(1.0_f32, stroke), StrokeKind::Inside);
+    let color = if !enabled {
+        theme::INK_MUTED
+    } else if hot {
+        theme::INK_SEC
+    } else {
+        theme::INK
+    };
+    let _ = spaced_label(painter, rect.center(), Align2::CENTER_CENTER, label, 7.5, 1.0, color);
+    enabled && resp.clicked()
+}
+
+/// `value` (`0.0..=1.0`) as the slider shows it: `25%`.
+#[must_use]
+fn amount_text(value: f32) -> String {
+    format!("{}%", (clamp_unit(value) * 100.0).round() as u32)
+}
+
+fn clamp_unit(v: f32) -> f32 {
+    v.clamp(0.0, 1.0)
+}
+
+/// The percent accumulator after a drag of `dx` points over a track `track_w` points wide: the whole
+/// track is 0–100 %, and the result stays in that range.
+#[must_use]
+fn drag_percent(acc: f32, dx: f32, track_w: f32) -> f32 {
+    if track_w > 0.0 { (acc + dx * 100.0 / track_w).clamp(0.0, 100.0) } else { acc }
+}
+
+/// `value` moved by `steps` whole percent, rounded to a whole percent first and kept in `0.0..=1.0`.
+#[must_use]
+fn step_percent(value: f32, steps: f32) -> f32 {
+    ((clamp_unit(value) * 100.0).round() + steps).clamp(0.0, 100.0) / 100.0
+}
+
+/// Amount slider for a `0.0..=1.0` fraction, drawn like the FX level bar: a 2 px TRACK line with an
+/// ACCENT fill, and the value as `25%` in mono 9.5 pt at the right end of `rect`. A drag maps the
+/// track onto 0–100 % and keeps the sub-percent remainder in egui memory, as the BPM readout does; a
+/// scroll step moves by one percent; a double-click resets to `default`. Returns `true` when `value`
+/// changed.
+pub(crate) fn amount_slider(ui: &mut egui::Ui, id: egui::Id, rect: Rect, value: &mut f32, default: f32) -> bool {
+    let painter = ui.painter().clone();
+    let font = font_mono(&painter, 9.5);
+    // The track stops short of a `100%` reserve, so it does not move as the text changes width.
+    let reserve = text_width(&painter, &font, "100%");
+    let mid = rect.center().y;
+    let track = Rect::from_min_max(Pos2::new(rect.left(), mid - 1.0), Pos2::new(rect.right() - reserve - 8.0, mid + 1.0));
+    let resp = ui.interact(rect, id, Sense::click_and_drag());
+    let acc_id = id.with("acc");
+    let before = *value;
+    if resp.double_clicked() {
+        *value = clamp_unit(default);
+    } else {
+        if resp.drag_started() {
+            ui.ctx().data_mut(|m| m.insert_temp(acc_id, clamp_unit(*value) * 100.0));
+        }
+        if resp.dragged() {
+            let acc: f32 = ui.ctx().data_mut(|m| m.get_temp(acc_id)).unwrap_or(clamp_unit(*value) * 100.0);
+            let acc = drag_percent(acc, resp.drag_delta().x, track.width());
+            ui.ctx().data_mut(|m| m.insert_temp(acc_id, acc));
+            *value = acc / 100.0;
+        }
+        if resp.hovered() {
+            let scroll = ui.input_mut(|i| {
+                let s = i.smooth_scroll_delta.y;
+                if s.abs() > 0.01 {
+                    i.smooth_scroll_delta.y = 0.0;
+                }
+                s
+            });
+            if scroll.abs() > 0.5 {
+                *value = step_percent(*value, if scroll > 0.0 { 1.0 } else { -1.0 });
+            }
+        }
+    }
+
+    let hot = resp.hovered() || resp.dragged();
+    let painter = ui.painter();
+    painter.rect_filled(track, CornerRadius::ZERO, theme::TRACK);
+    let fill = Rect::from_min_size(track.min, Vec2::new(track.width() * clamp_unit(*value), track.height()));
+    painter.rect_filled(fill, CornerRadius::ZERO, theme::ACCENT);
+    let color = if hot { theme::ACCENT } else { theme::INK };
+    painter.text(Pos2::new(rect.right(), mid), Align2::RIGHT_CENTER, amount_text(*value), font, color);
+    value.to_bits() != before.to_bits()
+}
+
 /// Line-graph well: dotted grid, a white 1.5 px polyline and optional draggable nodes.
 ///
 /// Points are normalized to the well: `x` 0 (left) to 1 (right), `y` 0 (bottom) to 1 (top).
@@ -627,6 +720,34 @@ mod tests {
         let gap_a = xs[1] - (xs[0] + 30.0);
         let gap_b = xs[2] - (xs[1] + 50.0);
         assert!((gap_a - gap_b).abs() < 1e-4, "gaps differ: {gap_a} vs {gap_b}");
+    }
+
+    #[test]
+    fn amount_text_rounds_and_clamps_to_a_percent() {
+        assert_eq!(amount_text(0.25), "25%");
+        assert_eq!(amount_text(0.2549), "25%");
+        assert_eq!(amount_text(0.0), "0%");
+        assert_eq!(amount_text(1.0), "100%");
+        assert_eq!(amount_text(1.7), "100%");
+        assert_eq!(amount_text(-0.3), "0%");
+    }
+
+    /// A drag past either end of the track stops at 0 % and 100 %; inside it the value follows the
+    /// pointer, one percent per 1 % of the track's width.
+    #[test]
+    fn amount_drag_is_clamped_to_the_track() {
+        assert_eq!(drag_percent(25.0, 1000.0, 200.0), 100.0);
+        assert_eq!(drag_percent(25.0, -1000.0, 200.0), 0.0);
+        assert!((drag_percent(25.0, 10.0, 200.0) - 30.0).abs() < 1e-4);
+        assert_eq!(drag_percent(25.0, 10.0, 0.0), 25.0, "a zero-width track changes nothing");
+    }
+
+    #[test]
+    fn amount_steps_are_whole_percent_and_clamped() {
+        assert!((step_percent(0.25, 1.0) - 0.26).abs() < 1e-6);
+        assert!((step_percent(0.2549, -1.0) - 0.24).abs() < 1e-6, "rounds to 25 % first");
+        assert_eq!(step_percent(1.0, 1.0), 1.0);
+        assert_eq!(step_percent(0.0, -1.0), 0.0);
     }
 
     #[test]

@@ -996,7 +996,7 @@ impl HdCanvas {
             // Align horizontally to match Roland's bitmap layout intent:
             // - Leading spaces only -> right-aligned (e.g. `"  Analog"`, `"   0"`, `" 87.3"`).
             // - Short button/tab/bank/header labels -> centered inside Roland's exact `target_w`.
-            // - List rows (`003:Low Drone`), menu items, and left-margin titles -> left-aligned.
+            // - List rows (`003:TEST ROW`), menu items, and left-margin titles -> left-aligned.
             let rendered_w = natural_w * squash;
             let has_leading_space = tok_start > 0 && chars[0] == ' ' && chars[tok_start - 1] == ' ';
             let has_trailing_space = tok_end < chars.len() && chars[tok_end] == ' ';
