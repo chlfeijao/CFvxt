@@ -144,7 +144,7 @@ pub(crate) const SOURCES: [Label; 109] = [
     l("+PAD-Y", "PAD Y, POSITIVE", Controllers),
     l("PAD-X", "PAD X", Controllers),
     l("PAD-Y", "PAD Y", Controllers),
-    l("TRIP-R", "TIME TRIP RADIUS", Controllers),
+    l("TRIP-R", "TRIP RADIUS · NOT DRIVEN", Controllers),
     l("BEAM-L", "BEAM, LEFT", Controllers),
     l("BEAM-R", "BEAM, RIGHT", Controllers),
     l("KNOB1", "C1", Controllers),
@@ -152,6 +152,11 @@ pub(crate) const SOURCES: [Label; 109] = [
     l("VELO", "VELOCITY", VeloKey),
     l("KEYF", "KEY FOLLOW", VeloKey),
 ];
+
+/// Destinations whose sense RANDOM keeps to `-31..=63`: the oscillator 1 and 2 and TVA levels.
+pub(crate) const LEVEL_DESTS: [u8; 3] = [4, 25, 65];
+/// Destinations whose sense RANDOM keeps to `-12..=12`: the oscillator 1 and 2 pitches.
+pub(crate) const PITCH_DESTS: [u8; 2] = [1, 22];
 
 pub(crate) const DESTS: [Label; 79] = [
     l("OFF", "", Off),
@@ -260,6 +265,13 @@ pub(crate) fn source_controller(v: u8) -> Option<Controller> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_sense_range_destinations_are_the_levels_and_pitches() {
+        let shorts = |ids: &[u8]| ids.iter().map(|&d| DESTS[usize::from(d)].short).collect::<Vec<_>>();
+        assert_eq!(shorts(&LEVEL_DESTS), ["OSC1-LVL", "OSC2-LVL", "TVA-LVL"]);
+        assert_eq!(shorts(&PITCH_DESTS), ["OSC1-PITCH", "OSC2-PITCH"]);
+    }
+
     use super::*;
     use std::collections::HashSet;
 

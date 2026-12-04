@@ -554,8 +554,8 @@ static TABLE: &[Entry] = &[
 /// pitch destinations `-12..=12`, and the others take the whole `-63..=63`.
 fn sense_kind(dest: u8) -> Kind {
     let (lo, hi) = match dest {
-        4 | 25 | 65 => (-31, 63),
-        1 | 22 => (-12, 12),
+        d if super::matrix_labels::LEVEL_DESTS.contains(&d) => (-31, 63),
+        d if super::matrix_labels::PITCH_DESTS.contains(&d) => (-12, 12),
         _ => (-63, 63),
     };
     Kind::Cont { lo, hi }
@@ -1334,9 +1334,9 @@ mod tests {
 
     /// The sense range of a destination, as the roll uses it.
     fn sense_range(dest: u8) -> (i32, i32) {
-        match dest {
-            4 | 25 | 65 => (-31, 63),
-            1 | 22 => (-12, 12),
+        match crate::native_ui::matrix_labels::DESTS[usize::from(dest)].short {
+            "OSC1-LVL" | "OSC2-LVL" | "TVA-LVL" => (-31, 63),
+            "OSC1-PITCH" | "OSC2-PITCH" => (-12, 12),
             _ => (-63, 63),
         }
     }

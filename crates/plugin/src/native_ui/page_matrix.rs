@@ -1,6 +1,6 @@
 //! MATRIX page: the eight modulation slots of the patch, and below them the CONTROLLERS strip: three
-//! host-driven rings (C1, C2, BEAM) and the X-Y pad. Rows and strip follow the approved mockup
-//! (1000 × 750, scaled by 0.64 onto the 640 × 480 canvas).
+//! host-driven rings (C1, C2, BEAM) and the X-Y pad. Rows and strip are laid out on a 1000 × 750
+//! design grid, scaled by 0.64 onto the 640 × 480 canvas.
 
 #![allow(
     clippy::cast_possible_truncation,
@@ -25,11 +25,12 @@ use vxt_engine::controllers::Controller;
 /// Height kept free at the bottom of the page for the CONTROLLERS strip.
 pub(super) const STRIP_H: f32 = 80.0;
 
-/// Mockup units to screen points.
+/// Design-grid units to screen points.
 const K: f32 = 0.64;
 /// Where the page rect starts on the 640 × 480 canvas, in screen points: 24 pt in from the left
-/// (the body's side margin) and 40 pt down (the status line). [`Canvas::at`] subtracts it, so a
-/// mockup point lands relative to the page rect's top-left corner rather than the canvas's.
+/// (the body's side margin) and 40 pt down (the 24 pt status line plus the 16 pt page top
+/// padding). [`Canvas::at`] subtracts it, so a grid point lands relative to the page rect's
+/// top-left corner rather than the canvas's.
 const ORIGIN: Vec2 = Vec2::new(24.0, 40.0);
 
 /// Highest source and destination value the firmware stores.
@@ -39,25 +40,25 @@ const DEST_MAX: i32 = 78;
 const SENS_MAX: i32 = 63;
 const SENS_BIAS: i32 = 64;
 
-/// Centre line of the first row, and the distance between rows (mockup units).
+/// Centre line of the first row, and the distance between rows (design-grid units).
 const ROW0: f32 = 196.0;
 const ROW_H: f32 = 48.0;
 /// Centre x of each destination's sense ring; the value text sits beside it and the label after it.
 const DEST_RING_X: [f32; 2] = [300.0, 640.0];
 const VALUE_DX: f32 = 24.0;
 const DEST_LABEL_DX: f32 = 80.0;
-/// Widths the labels may take, in mockup units.
+/// Widths the labels may take, in design-grid units.
 const SOURCE_X: f32 = 90.0;
 const SOURCE_LABEL_W: f32 = 186.0;
 const DEST_LABEL_W: f32 = 236.0;
 
-/// The strip's controllers: each host parameter, its caption and the mockup x of its ring centre.
+/// The strip's controllers: each host parameter, its caption and the grid x of its ring centre.
 /// The ring sits on the strip's middle line, [`RING_Y`]; the caption and value sit to its right.
 const CONTROLLER_RINGS: [(Controller, &str, f32); 3] = [(Controller::C1, "C1", 300.0), (Controller::C2, "C2", 430.0), (Controller::Beam, "BEAM", 560.0)];
 const RING_Y: f32 = 625.0;
-/// Mockup x offset of a ring's caption from the ring's centre.
+/// Grid x offset of a ring's caption from the ring's centre.
 const CAPTION_DX: f32 = 26.0;
-/// The X-Y pad's square, as mockup corners (top-left and bottom-right).
+/// The X-Y pad's square, as grid corners (top-left and bottom-right).
 const PAD_TL: (f32, f32) = (720.0, 574.0);
 const PAD_BR: (f32, f32) = (828.0, 682.0);
 /// The pad's centre in normalized units: where a released pad without Hold returns.
@@ -82,7 +83,7 @@ const DEST_GROUPS: [(Group, &str); 7] = [
     (Group::Fx, "FX"),
 ];
 
-/// The painter of the rows (clipped above the strip) and the page rect, with the mockup's
+/// The painter of the rows (clipped above the strip) and the page rect, with the grid's
 /// coordinates mapped onto it.
 struct Canvas {
     painter: Painter,
@@ -90,12 +91,12 @@ struct Canvas {
 }
 
 impl Canvas {
-    /// The screen point of mockup position `(x, y)`.
+    /// The screen point of grid position `(x, y)`.
     fn at(&self, x: f32, y: f32) -> Pos2 {
         self.rect.min + (Vec2::new(x, y) * K - ORIGIN)
     }
 
-    /// Text on the mockup baseline `base`, at mockup `x`, in mockup font size `size` and letter
+    /// Text on the grid baseline `base`, at grid `x`, in grid font size `size` and letter
     /// spacing `spacing`.
     fn text(&self, x: f32, base: f32, size: f32, spacing: f32, text: &str, color: Color32) {
         let pos = self.at(x, base - 0.36 * size);
@@ -103,7 +104,7 @@ impl Canvas {
     }
 
     /// `text` cut short with an ellipsis so that it, spaced as [`Canvas::text`] spaces it, fits
-    /// `max_w` mockup units.
+    /// `max_w` design-grid units.
     fn fit(&self, text: &str, size: f32, spacing: f32, max_w: f32) -> String {
         let font = font_mono(&self.painter, size * K);
         let (max, sp) = (max_w * K, spacing * K);
@@ -124,13 +125,13 @@ impl Canvas {
 struct Row {
     /// Slot index, `0..MATRIX_SLOTS`.
     slot: usize,
-    /// Centre line of the row, in mockup units.
+    /// Centre line of the row, in design-grid units.
     yc: f32,
     /// The source is OFF: the row is dimmed but stays editable.
     off: bool,
 }
 
-/// Draw the MATRIX page inside `rect` (the 640 × 400 content area, below the page's top padding).
+/// Draw the MATRIX page inside `rect` (the 592 pt wide content area, below the page's top padding).
 pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: Option<&SynthCatalog>, actions: &mut Vec<NativeAction>) {
     let rows_rect = Rect::from_min_max(rect.min, Pos2::new(rect.right(), rect.bottom() - STRIP_H));
     let strip_rect = Rect::from_min_max(Pos2::new(rect.left(), rows_rect.bottom()), rect.max);
@@ -713,12 +714,15 @@ mod tests {
             write(&mut ui, 3, MatrixField::Dest2, i32::from(want.dest2)),
             write(&mut ui, 3, MatrixField::Sens2, i32::from(want.sens2)),
         ];
+        let waited = Instant::now();
         let before = loop {
             if let Some(s) = engine.synth_state(0) {
                 break s;
             }
+            assert!(waited.elapsed() < Duration::from_mins(2), "the engine never published a synth state");
             let _ = paced_rms(&mut audio, Duration::from_millis(100));
         };
+        assert_ne!(before.matrix[3], want, "the patch already holds the value the test writes");
         for bytes in writes {
             assert!(!bytes.is_empty(), "slot 3 is in range");
             assert!(engine.send_midi_raw(bytes), "the engine takes the message");

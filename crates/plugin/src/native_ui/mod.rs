@@ -848,7 +848,7 @@ pub(crate) mod tests {
         assert_eq!(actions.len(), 2, "after the engine state was accepted, the same edit is sent again");
     }
 
-    /// Six slots in use and two OFF, as the MATRIX page shows them in the mockup.
+    /// Six slots in use and two OFF, as the MATRIX page shows them on the page.
     fn sample_matrix() -> [MatrixSlot; MATRIX_SLOTS] {
         let source = |short: &str| matrix_labels::SOURCES.iter().position(|l| l.short == short).expect("source label") as u8;
         let dest = |short: &str| matrix_labels::DESTS.iter().position(|l| l.short == short).expect("destination label") as u8;
