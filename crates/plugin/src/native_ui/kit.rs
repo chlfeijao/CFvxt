@@ -34,6 +34,8 @@ pub enum RingSize {
     Large,
     /// 44 px, for dense rows.
     Small,
+    /// 20 px, for the MATRIX rows: no number or caption inside; the page writes its value beside it.
+    Mini,
 }
 
 impl RingSize {
@@ -42,19 +44,24 @@ impl RingSize {
         match self {
             Self::Large => 64.0,
             Self::Small => 44.0,
+            Self::Mini => 20.0,
         }
     }
 
     /// Height a ring slot needs: the circle, a gap and the caption line under it.
     #[must_use]
     pub const fn slot_height(self) -> f32 {
-        self.diameter() + 16.0
+        match self {
+            Self::Large | Self::Small => self.diameter() + 16.0,
+            Self::Mini => self.diameter(),
+        }
     }
 
     const fn value_font(self) -> f32 {
         match self {
             Self::Large => 17.0,
             Self::Small => 13.0,
+            Self::Mini => 9.0,
         }
     }
 }
@@ -159,26 +166,28 @@ pub fn value_ring_with(
     let dot = center + Vec2::new(angle.cos(), angle.sin()) * r;
     painter.circle_filled(dot, 2.5, if dragging { theme::ACCENT } else { theme::INK });
 
-    let text = text(shown);
-    // Longer words step the size down so they stay inside the ring.
-    let chars = text.chars().count().max(1) as f32;
-    let font_size = size.value_font().min(dia * 0.62 / (chars * 0.6));
-    painter.text(
-        center,
-        Align2::CENTER_CENTER,
-        text,
-        font_mono(painter, font_size),
-        if dragging { theme::ACCENT } else { theme::INK },
-    );
-    let _ = spaced_label(
-        painter,
-        Pos2::new(rect.center().x, center.y + dia * 0.5 + 8.0),
-        Align2::CENTER_CENTER,
-        spec.label,
-        7.5,
-        1.2,
-        if active { theme::INK } else { theme::INK_SEC },
-    );
+    if size != RingSize::Mini {
+        let text = text(shown);
+        // Longer words step the size down so they stay inside the ring.
+        let chars = text.chars().count().max(1) as f32;
+        let font_size = size.value_font().min(dia * 0.62 / (chars * 0.6));
+        painter.text(
+            center,
+            Align2::CENTER_CENTER,
+            text,
+            font_mono(painter, font_size),
+            if dragging { theme::ACCENT } else { theme::INK },
+        );
+        let _ = spaced_label(
+            painter,
+            Pos2::new(rect.center().x, center.y + dia * 0.5 + 8.0),
+            Align2::CENTER_CENTER,
+            spec.label,
+            7.5,
+            1.2,
+            if active { theme::INK } else { theme::INK_SEC },
+        );
+    }
 
     next
 }

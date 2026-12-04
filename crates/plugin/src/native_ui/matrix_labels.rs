@@ -9,7 +9,6 @@ use Group::{Amp, BendAft, Cc, Controllers, Cosm1, Cosm2, Fx, Off, Osc1, Osc2, Ve
 
 /// Section a matrix label belongs to, in the order the page lists them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // used by the MATRIX page
 pub(crate) enum Group {
     Off,
     Cc,
@@ -26,7 +25,6 @@ pub(crate) enum Group {
 
 /// One matrix entry: firmware-style `short` text, plain-caps `words`, and its `group`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // used by the MATRIX page
 pub(crate) struct Label {
     pub short: &'static str,
     pub words: &'static str,
@@ -43,7 +41,6 @@ const fn l(short: &'static str, words: &'static str, group: Group) -> Label {
 }
 
 /// Source labels, indexed by source value `0..=108`.
-#[allow(dead_code)] // used by the MATRIX page
 pub(crate) const SOURCES: [Label; 109] = [
     l("OFF", "", Off),
     l("CC01", "MOD WHEEL", Cc),
@@ -156,7 +153,6 @@ pub(crate) const SOURCES: [Label; 109] = [
     l("KEYF", "KEY FOLLOW", VeloKey),
 ];
 
-#[allow(dead_code)] // used by the MATRIX page
 pub(crate) const DESTS: [Label; 79] = [
     l("OFF", "", Off),
     l("OSC1-PITCH", "OSC 1 · PITCH", Osc1),
@@ -240,13 +236,11 @@ pub(crate) const DESTS: [Label; 79] = [
 ];
 
 /// The label for a source value, or `None` past the end of the table.
-#[allow(dead_code)] // used by the MATRIX page
 pub(crate) fn source(v: u8) -> Option<&'static Label> {
     SOURCES.get(usize::from(v))
 }
 
 /// The label for a destination value, or `None` past the end of the table.
-#[allow(dead_code)] // used by the MATRIX page
 pub(crate) fn dest(v: u8) -> Option<&'static Label> {
     DESTS.get(usize::from(v))
 }

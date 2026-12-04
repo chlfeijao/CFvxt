@@ -8,8 +8,10 @@
 )]
 
 use nih_plug_egui::egui::{self, Align2, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
-use vxt_engine::synth_state::{MFX_TYPES, SynthCatalog, addr_zone, dt1_nib4_u16, dt1_u7};
+use vxt_engine::synth_state::{MFX_TYPES, MatrixField, SynthCatalog, addr_zone, dt1_nib4_u16, dt1_u7};
 
+use super::kit;
+use super::page_matrix::{self, Section};
 use super::theme::{self, font_mono, font_ui_bold, with_alpha};
 use super::{ActivePicker, NativeAction, NativeUiState};
 
@@ -67,8 +69,10 @@ fn picker_layer(
     let hdr = Rect::from_min_size(modal.min, Vec2::new(modal.width(), 28.0));
     ui.painter().rect_filled(hdr, CornerRadius::same(3), theme::CARD_HEADER);
     let title = match picker {
-        ActivePicker::PcmWave { osc2 } => if osc2 { "SELECT OSC 2 PCM WAVEFORM" } else { "SELECT OSC 1 PCM WAVEFORM" },
-        ActivePicker::MfxType => "SELECT MFX TYPE (42 EFFECTS)",
+        ActivePicker::PcmWave { osc2 } => if osc2 { "SELECT OSC 2 PCM WAVEFORM" } else { "SELECT OSC 1 PCM WAVEFORM" }.to_owned(),
+        ActivePicker::MfxType => "SELECT MFX TYPE (42 EFFECTS)".to_owned(),
+        ActivePicker::MatrixSource { slot } => format!("SELECT SOURCE · CONTROL {}", slot + 1),
+        ActivePicker::MatrixDest { slot, second } => format!("SELECT DESTINATION {} · CONTROL {}", if second { 2 } else { 1 }, slot + 1),
     };
     ui.painter().text(Pos2::new(hdr.left() + 10.0, hdr.center().y), Align2::LEFT_CENTER, title, font_ui_bold(ui.painter(), 11.5), theme::INK);
 
@@ -92,7 +96,7 @@ fn picker_layer(
     let mut l_ui = ui.new_child(egui::UiBuilder::new().max_rect(list_r));
     l_ui.set_clip_rect(list_r);
 
-    let items = picker_items(picker, catalog, &q);
+    let rows = picker_rows(picker, catalog, &q);
 
     let current = match picker {
         ActivePicker::PcmWave { osc2 } => {
@@ -100,34 +104,44 @@ fn picker_layer(
             if osc2 { zs.osc2.wave_num } else { zs.osc1.wave_num }
         }
         ActivePicker::MfxType => u16::from(state.local.mfx_type),
+        ActivePicker::MatrixSource { slot } => state.local.matrix.get(usize::from(slot)).map_or(0, |m| u16::from(m.source)),
+        ActivePicker::MatrixDest { slot, second } => {
+            state.local.matrix.get(usize::from(slot)).map_or(0, |m| u16::from(if second { m.dest2 } else { m.dest1 }))
+        }
     };
 
     let row_h = 22.0;
     let col_w = (list_r.width() - 16.0) * 0.5;
-    let rows = items.len().div_ceil(2);
-    egui::ScrollArea::vertical().id_salt("vxt_picker_scroll").max_height(list_r.height()).show_rows(&mut l_ui, row_h, rows, |ui, range| {
+    egui::ScrollArea::vertical().id_salt("vxt_picker_scroll").max_height(list_r.height()).show_rows(&mut l_ui, row_h, rows.len(), |ui, range| {
         for r in range {
             let (rr, _) = ui.allocate_exact_size(Vec2::new(list_r.width() - 10.0, row_h), Sense::hover());
-            for c in 0..2 {
-                let Some((val, lbl)) = items.get(r * 2 + c) else { continue };
-                let cell = Rect::from_min_size(Pos2::new(rr.left() + c as f32 * (col_w + 4.0), rr.top() + 1.0), Vec2::new(col_w, row_h - 2.0));
-                let resp = ui.interact(cell, ui.id().with(("pick_it", *val)), Sense::click());
-                let sel = *val == current;
-                if resp.hovered() || sel {
-                    ui.painter().rect_filled(cell, CornerRadius::same(2), if sel { theme::ELEVATED } else { theme::HOVER });
+            match &rows[r] {
+                PickerRow::Heading(text) => {
+                    let _ = kit::spaced_label(ui.painter(), Pos2::new(rr.left() + 6.0, rr.center().y), Align2::LEFT_CENTER, text, 7.5, 1.2, theme::INK_SEC);
                 }
-                if sel {
-                    ui.painter().rect_stroke(cell, CornerRadius::same(2), Stroke::new(1.0_f32, theme::ACCENT), StrokeKind::Inside);
-                }
-                ui.painter().with_clip_rect(cell.shrink2(Vec2::new(4.0, 0.0))).text(
-                    Pos2::new(cell.left() + 6.0, cell.center().y),
-                    Align2::LEFT_CENTER,
-                    lbl,
-                    font_mono(ui.painter(), 9.5),
-                    theme::INK,
-                );
-                if resp.clicked() {
-                    *chosen = Some(*val);
+                PickerRow::Pair(cells) => {
+                    for (c, cell_item) in cells.iter().enumerate() {
+                        let Some((val, lbl)) = cell_item else { continue };
+                        let cell = Rect::from_min_size(Pos2::new(rr.left() + c as f32 * (col_w + 4.0), rr.top() + 1.0), Vec2::new(col_w, row_h - 2.0));
+                        let resp = ui.interact(cell, ui.id().with(("pick_it", *val)), Sense::click());
+                        let sel = *val == current;
+                        if resp.hovered() || sel {
+                            ui.painter().rect_filled(cell, CornerRadius::same(2), if sel { theme::ELEVATED } else { theme::HOVER });
+                        }
+                        if sel {
+                            ui.painter().rect_stroke(cell, CornerRadius::same(2), Stroke::new(1.0_f32, theme::ACCENT), StrokeKind::Inside);
+                        }
+                        ui.painter().with_clip_rect(cell.shrink2(Vec2::new(4.0, 0.0))).text(
+                            Pos2::new(cell.left() + 6.0, cell.center().y),
+                            Align2::LEFT_CENTER,
+                            lbl,
+                            font_mono(ui.painter(), 9.5),
+                            theme::INK,
+                        );
+                        if resp.clicked() {
+                            *chosen = Some(*val);
+                        }
+                    }
                 }
             }
         }
@@ -135,10 +149,49 @@ fn picker_layer(
 
 }
 
-/// The rows of the picker for `picker`: PCM waves (with OFF) or MFX types, filtered by the lower-case
-/// query `q`. Each row is its value and its label.
+/// One row of a picker's list: a heading over a group, or up to two entries side by side.
+enum PickerRow {
+    Heading(&'static str),
+    Pair([Option<(u16, String)>; 2]),
+}
+
+/// The rows of the list for `picker`, filtered by the lower-case query `q`.
+fn picker_rows(picker: ActivePicker, catalog: Option<&SynthCatalog>, q: &str) -> Vec<PickerRow> {
+    match picker {
+        ActivePicker::MatrixSource { .. } => section_rows(page_matrix::source_sections(q)),
+        ActivePicker::MatrixDest { .. } => section_rows(page_matrix::dest_sections(q)),
+        ActivePicker::PcmWave { .. } | ActivePicker::MfxType => pair_rows(picker_items(picker, catalog, q)),
+    }
+}
+
+/// Each group as its heading (when it has one) and its entries two to a row.
+fn section_rows(sections: Vec<Section>) -> Vec<PickerRow> {
+    let mut rows = Vec::new();
+    for section in sections {
+        if let Some(heading) = section.heading {
+            rows.push(PickerRow::Heading(heading));
+        }
+        rows.extend(pair_rows(section.items));
+    }
+    rows
+}
+
+/// The entries two to a row.
+fn pair_rows(items: Vec<(u16, String)>) -> Vec<PickerRow> {
+    let mut rows = Vec::with_capacity(items.len().div_ceil(2));
+    let mut it = items.into_iter();
+    while let Some(first) = it.next() {
+        let second = it.next();
+        rows.push(PickerRow::Pair([Some(first), second]));
+    }
+    rows
+}
+
+/// The entries of the PCM wave and MFX type pickers, filtered by the lower-case query `q`. Each is
+/// its value and its label.
 fn picker_items(picker: ActivePicker, catalog: Option<&SynthCatalog>, q: &str) -> Vec<(u16, String)> {
     match picker {
+        ActivePicker::MatrixSource { .. } | ActivePicker::MatrixDest { .. } => Vec::new(),
         ActivePicker::PcmWave { .. } => {
             let mut v = vec![(0u16, "000: OFF".to_owned())];
             if let Some(cat) = catalog {
@@ -178,6 +231,15 @@ fn commit(state: &mut NativeUiState, actions: &mut Vec<NativeAction>, picker: Ac
         ActivePicker::MfxType => {
             state.local.mfx_type = val as u8;
             state.emit(actions, dt1_u7([0x10, 0x00, 0x02, 0x00], val as u8));
+        }
+        ActivePicker::MatrixSource { slot } => {
+            let bytes = page_matrix::write(state, usize::from(slot), MatrixField::Source, i32::from(val));
+            state.emit(actions, bytes);
+        }
+        ActivePicker::MatrixDest { slot, second } => {
+            let field = if second { MatrixField::Dest2 } else { MatrixField::Dest1 };
+            let bytes = page_matrix::write(state, usize::from(slot), field, i32::from(val));
+            state.emit(actions, bytes);
         }
     }
     state.picker = None;

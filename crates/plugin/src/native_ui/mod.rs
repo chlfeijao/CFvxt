@@ -20,6 +20,7 @@ mod page_amp;
 mod page_filter;
 mod page_fx;
 mod page_home;
+mod page_matrix;
 mod page_osc;
 mod page_patches;
 mod picker;
@@ -46,10 +47,11 @@ pub enum Page {
     Filter,
     Amp,
     Fx,
+    Matrix,
 }
 
 impl Page {
-    pub const ALL: [Self; 6] = [Self::Home, Self::Patches, Self::Osc, Self::Filter, Self::Amp, Self::Fx];
+    pub const ALL: [Self; 7] = [Self::Home, Self::Patches, Self::Osc, Self::Filter, Self::Amp, Self::Fx, Self::Matrix];
 
     #[must_use]
     pub const fn label(self) -> &'static str {
@@ -60,6 +62,7 @@ impl Page {
             Self::Filter => "FILTER",
             Self::Amp => "AMP",
             Self::Fx => "FX",
+            Self::Matrix => "MATRIX",
         }
     }
 }
@@ -86,6 +89,10 @@ pub enum CosmSel {
 pub enum ActivePicker {
     PcmWave { osc2: bool },
     MfxType,
+    /// The source of matrix slot `slot` (`0..MATRIX_SLOTS`).
+    MatrixSource { slot: u8 },
+    /// The first (`second` false) or second destination of matrix slot `slot`.
+    MatrixDest { slot: u8, second: bool },
 }
 
 /// Actions emitted by one frame of the native UI for `editor.rs` to dispatch.
@@ -381,6 +388,7 @@ pub fn draw(
         Page::Filter => page_filter::draw(&mut child, content, state, catalog, &mut actions),
         Page::Amp => page_amp::draw(&mut child, content, state, catalog, &mut actions),
         Page::Fx => page_fx::draw(&mut child, content, state, catalog, &mut actions),
+        Page::Matrix => page_matrix::draw(&mut child, content, state, catalog, &mut actions),
     }
 
     // Inline overlay picker (PCM waveform or MFX list), if open
@@ -737,7 +745,7 @@ fn draw_nav(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState) {
 pub(crate) mod tests {
     use super::*;
     use std::collections::HashMap;
-    use vxt_engine::synth_state::{PatchEntry, WaveEntry};
+    use vxt_engine::synth_state::{MATRIX_SLOTS, MatrixSlot, PatchEntry, WaveEntry};
 
     fn sample_state() -> (NativeUiState, SynthCatalog) {
         let mut st = NativeUiState { has_state: true, ..NativeUiState::default() };
@@ -786,6 +794,7 @@ pub(crate) mod tests {
         z.tva_level = 120;
         z.tva_pan = 64;
         z.tva_env = vxt_engine::synth_state::EnvState { attack: 14, decay: 62, sustain: 94, release: 52 };
+        st.local.matrix = sample_matrix();
 
         let catalog = SynthCatalog {
             patches: (0..512u16)
@@ -833,8 +842,22 @@ pub(crate) mod tests {
         assert_eq!(actions.len(), 2, "after the engine state was accepted, the same edit is sent again");
     }
 
+    /// Six slots in use and two OFF, as the MATRIX page shows them in the mockup.
+    fn sample_matrix() -> [MatrixSlot; MATRIX_SLOTS] {
+        let source = |short: &str| matrix_labels::SOURCES.iter().position(|l| l.short == short).expect("source label") as u8;
+        let dest = |short: &str| matrix_labels::DESTS.iter().position(|l| l.short == short).expect("destination label") as u8;
+        let mut m = [MatrixSlot::default(); MATRIX_SLOTS];
+        m[0] = MatrixSlot { source: source("VELO"), dest1: dest("CSM1-PRM1"), sens1: 40, dest2: dest("TVA-LVL"), sens2: 20 };
+        m[1] = MatrixSlot { source: source("CC01"), dest1: dest("OSC1-LFO-PCH"), sens1: 24, dest2: 0, sens2: 0 };
+        m[2] = MatrixSlot { source: source("AFT"), dest1: dest("CSM1-PRM2"), sens1: 18, dest2: dest("OSC2-FMT/FAT"), sens2: -30 };
+        m[3] = MatrixSlot { source: source("BEND"), dest1: dest("OSC1-TIME/PW"), sens1: -12, dest2: 0, sens2: 0 };
+        m[4] = MatrixSlot { source: source("KEYF"), dest1: dest("CSM1-ENV1-DCY"), sens1: 10, dest2: 0, sens2: 0 };
+        m[5] = MatrixSlot { source: source("KNOB1"), dest1: dest("MFX1"), sens1: 63, dest2: dest("CHO-SEND"), sens2: 32 };
+        m
+    }
+
     /// Every page and sub-selection the editor can show: (name, page, OSC selection, COSM selection).
-    const VIEWS: [(&str, Page, OscSel, CosmSel); 9] = [
+    const VIEWS: [(&str, Page, OscSel, CosmSel); 10] = [
         ("home", Page::Home, OscSel::One, CosmSel::One),
         ("patches", Page::Patches, OscSel::One, CosmSel::One),
         ("osc1", Page::Osc, OscSel::One, CosmSel::One),
@@ -844,6 +867,7 @@ pub(crate) mod tests {
         ("filter2", Page::Filter, OscSel::One, CosmSel::Two),
         ("amp", Page::Amp, OscSel::One, CosmSel::One),
         ("fx", Page::Fx, OscSel::One, CosmSel::One),
+        ("matrix", Page::Matrix, OscSel::One, CosmSel::One),
     ];
 
     fn set_view(st: &mut NativeUiState, page: Page, osc: OscSel, cosm: CosmSel) {
