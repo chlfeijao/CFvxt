@@ -346,7 +346,6 @@ impl Plugin for VxtEmulator {
         // notes that were held on the old one (see `Relay::new_port`).
         if self.hub.exchange_audio(&mut self.audio) {
             self.relay.new_port();
-            self.controller_sender.reset();
         }
 
         let t_exchange = t0.elapsed();
@@ -372,12 +371,12 @@ impl Plugin for VxtEmulator {
             }
         }
         // The controller values follow the host's automation, as CCs after this block's MIDI. Only the
-        // V-Synth engine assigns them (`controllers_assigned`), so a card OS gets none.
-        if self.audio.as_ref().is_some_and(AudioPort::controllers_assigned) {
-            let values = Controller::ALL.map(|c| u8::try_from(controller::param(&self.params, c).value()).unwrap_or(0));
-            for bytes in self.controller_sender.changes(values) {
-                self.relay.push(0, bytes, 3);
-            }
+        // V-Synth OS has them assigned (`controllers_assigned`), so a card OS gets none, and a V-Synth OS
+        // that starts again gets all five values once its assignments are back.
+        let assigned = self.audio.as_ref().is_some_and(AudioPort::controllers_assigned);
+        let values = Controller::ALL.map(|c| u8::try_from(controller::param(&self.params, c).value()).unwrap_or(0));
+        for bytes in self.controller_sender.follow(assigned, values) {
+            self.relay.push(0, bytes, 3);
         }
         if let Some(a) = self.audio.as_mut() {
             self.relay.flush(a);

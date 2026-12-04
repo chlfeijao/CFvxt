@@ -66,6 +66,18 @@ impl Sender {
     }
 }
 
+impl Sender {
+    /// [`Sender::changes`] while the engine has the controller slots assigned. While it has not (a
+    /// card OS runs, or the V-Synth OS is starting again), nothing is sent and every value is
+    /// forgotten, so the first block after the assignment sends all five. Allocation-free.
+    pub fn follow(&mut self, assigned: bool, values: [u8; 5]) -> impl Iterator<Item = [u8; 3]> + '_ {
+        if !assigned {
+            self.reset();
+        }
+        self.changes(values).take(if assigned { Controller::ALL.len() } else { 0 })
+    }
+}
+
 /// One step of a controller gesture, queued by the UI and applied through the host's `ParamSetter`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ControllerEdit {
@@ -89,6 +101,17 @@ pub(crate) fn apply(setter: &ParamSetter, params: &VxtParams, edits: &mut Vec<Co
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nothing_is_sent_while_unassigned_and_all_five_follow_the_assignment() {
+        let mut sender = Sender::default();
+        let v = [0, 0, 64, 64, 0];
+        assert_eq!(sender.follow(true, v).count(), 5);
+        assert_eq!(sender.follow(true, v).count(), 0);
+        assert_eq!(sender.follow(false, v).count(), 0);
+        assert_eq!(sender.follow(false, [1, 0, 64, 64, 0]).count(), 0);
+        assert_eq!(sender.follow(true, [1, 0, 64, 64, 0]).count(), 5);
+    }
 
     #[test]
     fn a_value_is_sent_once_until_it_changes() {
