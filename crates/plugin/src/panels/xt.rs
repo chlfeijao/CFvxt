@@ -270,6 +270,11 @@ mod tests {
         let params = VxtParams {
             input_gain: crate::gain::input_param(),
             output_gain: crate::gain::output_param(),
+            c1: crate::controller::int_param(vxt_engine::controllers::Controller::C1),
+            c2: crate::controller::int_param(vxt_engine::controllers::Controller::C2),
+            pad_x: crate::controller::int_param(vxt_engine::controllers::Controller::PadX),
+            pad_y: crate::controller::int_param(vxt_engine::controllers::Controller::PadY),
+            beam: crate::controller::int_param(vxt_engine::controllers::Controller::Beam),
             package_path: Mutex::new(String::new()),
             backlight: Mutex::new(String::new()),
             skin: Mutex::new("lcd".into()),

@@ -688,6 +688,9 @@ impl CardSync {
                 self.after_non_sysex(m, &msg);
             }
         }
+        if assignments_sent(&self.outbox, &self.keep) {
+            shared.controllers_assigned.store(true, Ordering::Release);
+        }
         self.publish_queued(shared);
     }
 
@@ -735,6 +738,12 @@ impl CardSync {
             self.request_dump(model);
         }
     }
+}
+
+/// Whether the controller CC assignments in `keep` (non-empty only on the V-Synth) have all left
+/// `outbox`. Once they have, a CC the host sends reaches the firmware after them.
+fn assignments_sent(outbox: &SysexOutbox, keep: &[Vec<u8>]) -> bool {
+    !keep.is_empty() && keep.iter().all(|k| !outbox.contains(k))
 }
 
 /// Queue a message at its cycle, keeping the queue ordered.
@@ -829,3 +838,29 @@ fn publish_display(
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::controllers::setup_messages;
+
+    #[test]
+    fn the_assignments_count_as_sent_only_once_they_leave_the_outbox() {
+        let keep = setup_messages();
+        let mut outbox = SysexOutbox::vsynth();
+        for msg in &keep {
+            outbox.push(msg.clone());
+        }
+        let mut now = 0;
+        for _ in &keep {
+            assert!(!assignments_sent(&outbox, &keep), "still waiting in the outbox");
+            assert!(outbox.due(now).is_some());
+            now += 1_000_000;
+        }
+        assert!(assignments_sent(&outbox, &keep));
+    }
+
+    #[test]
+    fn no_assignments_means_none_sent() {
+        assert!(!assignments_sent(&SysexOutbox::vsynth(), &[]));
+    }
+}

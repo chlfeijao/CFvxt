@@ -594,6 +594,12 @@ impl SysexOutbox {
         len as u64 * self.byte_cycles + self.gap_cycles
     }
 
+    /// Whether a message equal to `msg` is still waiting (not yet handed to the firmware).
+    #[must_use]
+    pub fn contains(&self, msg: &[u8]) -> bool {
+        self.queue.iter().any(|q| q.as_slice() == msg)
+    }
+
     /// Number of messages still waiting (not yet handed to the firmware).
     #[must_use]
     pub fn len(&self) -> usize {

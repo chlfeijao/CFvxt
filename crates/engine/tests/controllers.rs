@@ -218,6 +218,11 @@ fn start_engine(zip: &Path, program_change: bool) -> (EngineHandle, AudioPort) {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(audio.is_ready(), "the audio side never became ready");
+    let gate = Instant::now();
+    while !audio.controllers_assigned() && gate.elapsed() < Duration::from_mins(2) {
+        let _ = paced_rms(&mut audio, Duration::from_millis(100));
+    }
+    assert!(audio.controllers_assigned(), "the controller CC assignments never left the outbox");
     let _ = paced_rms(&mut audio, Duration::from_secs(1));
     (engine, audio)
 }

@@ -76,6 +76,13 @@ impl AudioPort {
         self.shared.ready.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// True once the V-Synth's controller CC assignments have left the worker's `SysEx` outbox: a CC
+    /// sent after this reaches the OS after them. Always false on the VC cards. Lock-free.
+    #[must_use]
+    pub fn controllers_assigned(&self) -> bool {
+        self.shared.controllers_assigned.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Stereo frames waiting in the ring.
     #[must_use]
     pub fn available(&self) -> usize {

@@ -50,6 +50,9 @@ pub(crate) struct Shared {
     pub hd_enabled: AtomicBool,
     /// Set once the worker is producing audio.
     pub ready: AtomicBool,
+    /// Set once the V-Synth's controller CC assignments have left the worker's `SysEx` outbox, so a CC
+    /// sent after this reaches the OS after them. Only the V-Synth sets it.
+    pub controllers_assigned: AtomicBool,
     /// Machine cycles and idle-skipped cycles, as of the last chunk.
     pub cycles: AtomicU64,
     pub skipped_cycles: AtomicU64,
@@ -99,6 +102,7 @@ impl Shared {
             framebuffer_enabled: AtomicBool::new(false),
             hd_enabled: AtomicBool::new(false),
             ready: AtomicBool::new(false),
+            controllers_assigned: AtomicBool::new(false),
             cycles: AtomicU64::new(0),
             skipped_cycles: AtomicU64::new(0),
             busy_nanos: AtomicU64::new(0),

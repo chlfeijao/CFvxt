@@ -11,6 +11,7 @@
 
 mod config;
 pub mod editor;
+mod controller;
 mod gain;
 mod hub;
 mod midi;
@@ -29,6 +30,7 @@ use std::sync::{Arc, Mutex};
 
 use nih_plug::prelude::*;
 use nih_plug_egui::{create_egui_editor, EguiState};
+use vxt_engine::controllers::Controller;
 use vxt_engine::{AudioPort, CardMode, HostResampler, InputResampler, Options, ENGINE_RATE};
 
 use crate::hub::Hub;
@@ -95,6 +97,8 @@ pub struct VxtEmulator {
     audio: Option<AudioPort>,
     /// Carries the host's MIDI to `audio` in order, without losing any of it.
     relay: midi::Relay,
+    /// The last controller values sent to the engine, so each is sent only when it changes.
+    controller_sender: controller::Sender,
     resampler: Option<HostResampler>,
     in_resampler: Option<InputResampler>,
     scratch: Vec<[f32; 2]>,
@@ -118,6 +122,18 @@ pub struct VxtParams {
     /// The level of the plugin's output.
     #[id = "output"]
     pub output_gain: FloatParam,
+    /// The C1 and C2 performance knobs, sent to the engine as CCs (see `controller`).
+    #[id = "c1"]
+    pub c1: IntParam,
+    #[id = "c2"]
+    pub c2: IntParam,
+    /// The Time Trip pad's X and Y, and the D Beam controller.
+    #[id = "pad_x"]
+    pub pad_x: IntParam,
+    #[id = "pad_y"]
+    pub pad_y: IntParam,
+    #[id = "beam"]
+    pub beam: IntParam,
     #[persist = "package-path"]
     pub package_path: Mutex<String>,
     /// The backlight colour of the panel's keys and readouts: `red` (default), `amber` or `green`.
@@ -157,6 +173,11 @@ impl Default for VxtEmulator {
             params: Arc::new(VxtParams {
                 input_gain: gain::input_param(),
                 output_gain: gain::output_param(),
+                c1: controller::int_param(Controller::C1),
+                c2: controller::int_param(Controller::C2),
+                pad_x: controller::int_param(Controller::PadX),
+                pad_y: controller::int_param(Controller::PadY),
+                beam: controller::int_param(Controller::Beam),
                 package_path: Mutex::new(String::new()),
                 backlight: Mutex::new(String::new()),
                 skin: Mutex::new(String::new()),
@@ -170,6 +191,7 @@ impl Default for VxtEmulator {
             hub,
             audio: None,
             relay: midi::Relay::new(),
+            controller_sender: controller::Sender::default(),
             perf: Arc::new(perf::Perf::default()),
             resampler: None,
             in_resampler: None,
@@ -324,6 +346,7 @@ impl Plugin for VxtEmulator {
         // notes that were held on the old one (see `Relay::new_port`).
         if self.hub.exchange_audio(&mut self.audio) {
             self.relay.new_port();
+            self.controller_sender.reset();
         }
 
         let t_exchange = t0.elapsed();
@@ -346,6 +369,14 @@ impl Plugin for VxtEmulator {
                 // refresh takes a new delta. Atomics only; the refresh itself runs elsewhere.
                 self.hub.saved.note_change();
                 self.hub.saved.note_midi(&bytes[..len]);
+            }
+        }
+        // The controller values follow the host's automation, as CCs after this block's MIDI. Only the
+        // V-Synth engine assigns them (`controllers_assigned`), so a card OS gets none.
+        if self.audio.as_ref().is_some_and(AudioPort::controllers_assigned) {
+            let values = Controller::ALL.map(|c| u8::try_from(controller::param(&self.params, c).value()).unwrap_or(0));
+            for bytes in self.controller_sender.changes(values) {
+                self.relay.push(0, bytes, 3);
             }
         }
         if let Some(a) = self.audio.as_mut() {

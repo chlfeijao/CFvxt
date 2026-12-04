@@ -67,6 +67,11 @@ mod tests {
         let params = crate::VxtParams {
             input_gain: crate::gain::input_param(),
             output_gain: crate::gain::output_param(),
+            c1: crate::controller::int_param(vxt_engine::controllers::Controller::C1),
+            c2: crate::controller::int_param(vxt_engine::controllers::Controller::C2),
+            pad_x: crate::controller::int_param(vxt_engine::controllers::Controller::PadX),
+            pad_y: crate::controller::int_param(vxt_engine::controllers::Controller::PadY),
+            beam: crate::controller::int_param(vxt_engine::controllers::Controller::Beam),
             package_path: std::sync::Mutex::new(String::new()),
             backlight: std::sync::Mutex::new(String::new()),
             skin: std::sync::Mutex::new(String::new()),
