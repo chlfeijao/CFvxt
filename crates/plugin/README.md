@@ -142,16 +142,21 @@ directly from this folder.
 
 ## Panel skin
 
-The window is the V-Synth XT front panel from the UI handoff (`synth-rs-ui-handoff`), drawn from its
-pre-rendered sprites (route A). The geometry and the draw order are in `src/skin/layout.rs`, a copy of
-the handoff's `spec/layout.json`; `src/skin/mod.rs` paints them with egui. The window is 1040 x 606 px.
+The editor has two skins, `SkinMode::Hd` (the default) and `SkinMode::Lcd` (`src/skin/layout.rs`). The
+window size follows the skin. Nothing in the skins is a bitmap from a file: every surface is drawn at run time.
 
-- `assets/skin/1x` and `assets/skin/2x`: the sprites from the handoff, with the background relabelled for
-  this panel (the handoff's background carries another synth's key labels). Rendered with headless Chrome
-  from the handoff's `reference/panel.html`, with the labels changed in a copy of that file.
-- `assets/fonts`: JetBrains Mono Medium (the live readouts) and Roboto Condensed Regular and Bold. Only
-  JetBrains Mono is embedded; Roboto is kept for route B, where the labels are drawn, not baked.
-- The placeholder screen photo of the handoff is not in this crate.
+- HD: the native synth editor in `src/native_ui`, drawn with egui vector primitives on a 640 x 480 screen
+  (a 24 px status line, six pages in a 640 x 416 body, a 40 px navigation line). `src/panels/hd.rs` shows
+  the loading view until an editor has its data.
+- LCD: a control-for-control copy of the V-Synth XT front panel, 1560 x 572 logical points. The faceplate is
+  rasterised once in software by `src/skin/xt_chassis.rs` with the helpers of `src/skin/chassis.rs`
+  (antialiased shapes, box shadows, grain, and text in Roboto Condensed Bold). The key caps are rasterised
+  the same way into one sprite sheet by `src/skin/xt_caps.rs`. `src/panels/xt.rs` paints the moving parts
+  each frame: caps, knob marks, the VALUE dimple and the firmware's 320 x 240 screen. The 2x raster is used
+  when the scale factor is 1.5 or more (`skin::wants_2x`).
+- Fonts: `assets/fonts`, embedded with `include_bytes!` in `src/skin/assets.rs`. Geist and Geist Mono set
+  the HD UI text and numerals; JetBrains Mono Medium is the readout font; Roboto Condensed Regular and Bold
+  are used by the loading view and the LCD labels.
 
 Key map, panel rows left to right:
 
@@ -171,7 +176,8 @@ LOADING, READY (green, red when there are dropouts) or ERROR, with the speed, dr
   Authors. SIL Open Font License 1.1, text in `assets/fonts/OFL-JetBrainsMono.txt`.
 - Roboto Condensed (`assets/fonts/RobotoCondensed-Regular.ttf`, `RobotoCondensed-Bold.ttf`): Copyright 2011
   Google Inc. SIL Open Font License 1.1, text in `assets/fonts/OFL-RobotoCondensed.txt`.
-- The sprites and the relabelled background are derived from the UI handoff package for this project.
+- Geist (`assets/fonts/Geist-Regular-Variable.ttf`) and Geist Mono (`assets/fonts/GeistMono-Regular-Variable.ttf`):
+  Copyright 2024 The Geist Project Authors. SIL Open Font License 1.1, text in `assets/fonts/OFL-Geist.txt`.
 
 ## Known limits (phase 1)
 

@@ -46,12 +46,14 @@ pub(crate) struct TimedMidi {
     pub bytes: [u8; 3],
 }
 
-/// Audio-thread end of an engine: the frame consumer and the MIDI producer.
+/// Audio-thread end of an engine: the output frame consumer, external audio input producer, and
+/// MIDI producer.
 ///
 /// Frame positions are counted from the first frame the port delivers. Once the port has handed
 /// out `n` frames, the next frame is number `n`.
 pub struct AudioPort {
     frames: rtrb::Consumer<[f32; 2]>,
+    in_frames: rtrb::Producer<[f32; 2]>,
     midi: rtrb::Producer<TimedMidi>,
     shared: Arc<Shared>,
     consumed: u64,
@@ -61,10 +63,11 @@ pub struct AudioPort {
 impl AudioPort {
     pub(crate) fn new(
         frames: rtrb::Consumer<[f32; 2]>,
+        in_frames: rtrb::Producer<[f32; 2]>,
         midi: rtrb::Producer<TimedMidi>,
         shared: Arc<Shared>,
     ) -> Self {
-        Self { frames, midi, shared, consumed: 0, fade: Fade { gain: 1.0, hold: [0.0; 2]} }
+        Self { frames, in_frames, midi, shared, consumed: 0, fade: Fade { gain: 1.0, hold: [0.0; 2] } }
     }
 
     /// True once the worker is producing audio. Lock-free, so it is safe on the audio thread.
@@ -103,6 +106,21 @@ impl AudioPort {
         }
         self.consumed += n as u64;
         n
+    }
+
+    /// Push stereo external audio input frames (at the engine's 44.1 kHz sample rate) into the
+    /// lock-free ring feeding the V-Synth XT's ESP analog audio inputs (`ExtIn` / `VC-2`).
+    /// Wait-free and allocation-free; excess frames are dropped silently if the ring is full.
+    pub fn push_input_frames(&mut self, input: &[[f32; 2]]) -> usize {
+        let mut pushed = 0usize;
+        for &frame in input {
+            if self.in_frames.push(frame).is_ok() {
+                pushed += 1;
+            } else {
+                break;
+            }
+        }
+        pushed
     }
 
     /// Queue a MIDI message (1 to 3 bytes) to take effect at engine frame `at_frame`. A frame
@@ -146,10 +164,11 @@ impl AudioPort {
     pub fn with_midi_tap(midi_capacity: usize) -> (Self, MidiTap) {
         let (frame_tx, frame_rx) = rtrb::RingBuffer::new(1);
         drop(frame_tx);
+        let (in_tx, _in_rx) = rtrb::RingBuffer::new(1);
         let (midi_tx, midi_rx) = rtrb::RingBuffer::new(midi_capacity);
         let shared = Arc::new(Shared::new(0));
         shared.ready.store(true, std::sync::atomic::Ordering::Release);
-        (Self::new(frame_rx, midi_tx, shared), MidiTap { midi: midi_rx })
+        (Self::new(frame_rx, in_tx, midi_tx, shared), MidiTap { midi: midi_rx })
     }
 
     /// A port with no engine behind it: the caller pushes frames into the returned producer. For
@@ -157,10 +176,11 @@ impl AudioPort {
     #[must_use]
     pub fn detached(capacity: usize) -> (Self, rtrb::Producer<[f32; 2]>) {
         let (frame_tx, frame_rx) = rtrb::RingBuffer::new(capacity);
+        let (in_tx, _in_rx) = rtrb::RingBuffer::new(capacity.max(1));
         let (midi_tx, _midi_rx) = rtrb::RingBuffer::new(16);
         let shared = Arc::new(Shared::new(0));
         shared.ready.store(true, std::sync::atomic::Ordering::Release);
-        (Self::new(frame_rx, midi_tx, shared), frame_tx)
+        (Self::new(frame_rx, in_tx, midi_tx, shared), frame_tx)
     }
 }
 

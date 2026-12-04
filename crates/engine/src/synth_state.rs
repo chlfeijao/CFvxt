@@ -1,0 +1,894 @@
+//! Live V-Synth XT (OS 2.02) synth state reader, catalog extractor, and Roland SysEx `DT1` encoder.
+//!
+//! Reads the live bit-packed Temporary Patch buffer directly from `machine.board.xt_ram` (Area 2,
+//! SH-4 P1 virtual `0x8800_0000..0x8C00_0000`) with zero firmware GUI hooks and zero JIT overhead.
+//! Parameter edits are sent back to the V-Synth XT OS as standard Roland SysEx `DT1` messages over
+//! MIDI serial RX (`SCIF ch 1`), ensuring Roland's OS updates both the Temporary Patch and live
+//! ESP DSP coefficients cleanly and stays 100% synchronized with the original `LCD` skin.
+
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "bit-packed V-Synth parameter widths (1..=16 bits) are bounded by the firmware descriptor table"
+)]
+
+use machine::Machine;
+
+/// Base P1 virtual address of `m.board.xt_ram` (Area 2).
+const XT_RAM_BASE: u32 = 0x8800_0000;
+/// Master parameter descriptor table in `xt_ram` (12 bytes per `param_id`).
+const DESC_TABLE_VA: u32 = 0x897A_167C;
+/// Setup / System Common bit-packed block (holds Part 1 Bank MSB/LSB/PC at `pid 0..=2`).
+const SETUP_BASE_VA: u32 = 0x8997_9CD0;
+/// Live Temporary Patch (Part 0) base in `xt_ram`.
+const PATCH_BASE_VA: u32 = 0x89C1_D585;
+/// Patch MFX block base in `xt_ram`.
+const MFX_BASE_VA: u32 = 0x89C1_D5D9;
+/// Patch Chorus block base in `xt_ram`.
+const CHO_BASE_VA: u32 = 0x89C1_D61D;
+/// Patch Reverb block base in `xt_ram`.
+const REV_BASE_VA: u32 = 0x89C1_D639;
+/// Patch Arpeggiator Common base in `xt_ram`.
+const ARP_BASE_VA: u32 = 0x89C1_E80B;
+/// Zone 0..15 OSC/MOD/TVA block base and stride.
+const ZONE_BASE_VA: u32 = 0x89C1_D66B;
+const ZONE_STRIDE: u32 = 0x52;
+/// Zone 0..15 Envelopes block base and stride.
+const ENV_BASE_VA: u32 = 0x89C1_DB8B;
+const ENV_STRIDE: u32 = 0x70;
+/// Zone 0..15 LFOs block base and stride.
+const LFO_BASE_VA: u32 = 0x89C1_E28B;
+const LFO_STRIDE: u32 = 0x14;
+/// Zone 0..15 COSM1 & COSM2 block bases and stride.
+const COSM1_BASE_VA: u32 = 0x89C1_E3CB;
+const COSM2_BASE_VA: u32 = 0x89C1_E5EB;
+const COSM_STRIDE: u32 = 0x22;
+/// PCM Waveform table in `xt_ram` (Wave #0 at `0x89C3_9AC0`, stride `0x210`, 16-byte ASCII name).
+const WAVE_TABLE_VA: u32 = 0x89C3_9AC0;
+const WAVE_STRIDE: usize = 0x210;
+const MAX_WAVES: usize = 512;
+
+/// Roland V-Synth XT SysEx Manufacturer / Device / Model ID (`41 10 00 53`, command `12` = DT1).
+const SYSEX_HEADER: [u8; 6] = [0xF0, 0x41, 0x10, 0x00, 0x53, 0x12];
+
+pub const OSC_TYPES: &[&str] = &["Analog", "PCM", "Ext In"];
+
+pub const ANALOG_WAVES: &[&str] = &[
+    "SAW",
+    "SQUARE",
+    "TRIANGLE",
+    "SINE",
+    "RAMP",
+    "JUNO",
+    "HQ-SAW",
+    "HQ-SQUARE",
+    "NOISE",
+    "LA-SAW",
+    "LA-SQUARE",
+    "SUPER-SAW",
+    "FEEDBACK-OSC",
+    "X-MOD-OSC",
+];
+
+pub const MOD_TYPES: &[&str] = &["Mix", "Ring + Orig", "FM + Orig", "Env Ring", "OSC Sync"];
+
+pub const STRUCTURES: &[&str] = &["Struct 1", "Struct 2", "Struct 3"];
+
+pub const COSM_TYPES: &[&str] = &[
+    "Through",
+    "Overdrive / Dist",
+    "Wave Shape",
+    "Amp Simulator",
+    "Speaker Sim",
+    "Resonator",
+    "1st SideBandFlt",
+    "2nd SideBandFlt",
+    "Comb Filter",
+    "Dual Filter",
+    "TVF",
+    "Dynamic TVF",
+    "Compressor",
+    "Limiter",
+    "Freq Shifter",
+    "Lo-Fi Processor",
+    "TB Filter",
+];
+
+pub const MFX_TYPES: &[&str] = &[
+    "Thru",
+    "Parametric EQ",
+    "Graphic EQ",
+    "Resonant Filter",
+    "Isolator & Flt",
+    "Distortion / OD",
+    "Amp Simulator",
+    "Auto Wah",
+    "Humanizer",
+    "Dynamic Proc",
+    "Tape Echo Sim",
+    "Stereo Delay",
+    "Multi Tap Delay",
+    "Reverse Delay",
+    "Vocal Echo",
+    "Band Pass Delay",
+    "AnalogDly->Cho",
+    "Digital Chorus",
+    "Space Chorus",
+    "Hexa Chorus",
+    "Analog Flanger",
+    "BOSS Flanger",
+    "Step Flanger",
+    "Analog Phaser",
+    "Digital Phaser",
+    "Rotary",
+    "Tremolo/AutoPan",
+    "Stereo PitchShf",
+    "OD/DS->Cho/Flg",
+    "OD/DS->Delay",
+    "Cho/Flg->Delay",
+    "Enh->Cho/Flg",
+    "Enh->Delay",
+    "Vocal Multi",
+    "Guitar Multi",
+    "Bass Multi",
+    "EP Multi",
+    "Keyboard Multi",
+    "Phonograph",
+    "Radio Tuning",
+    "Bit Rate Conv",
+    "Pseudo Stereo",
+];
+
+pub const CHORUS_TYPES: &[&str] = &[
+    "Off",
+    "Chorus 1",
+    "Chorus 2",
+    "Chorus 3",
+    "Chorus 4",
+    "Feedback Chorus",
+    "Flanger",
+    "Short Delay",
+    "Fbk Short Delay",
+];
+
+pub const REVERB_TYPES: &[&str] = &[
+    "Room 1",
+    "Room 2",
+    "Room 3",
+    "Hall 1",
+    "Hall 2",
+    "Hall 3",
+    "Garage",
+    "Plate",
+    "Non-Linear",
+    "Delay",
+];
+
+pub const LFO_WAVES: &[&str] = &["TRI", "SIN", "SAW", "SQR", "TRP", "S&H", "RND", "CHS"];
+
+pub const CATEGORIES: &[&str] = &[
+    "No Assign",
+    "Keyboard",
+    "Organ",
+    "Guitar",
+    "Bass",
+    "Strings",
+    "Brass",
+    "Wind",
+    "Vox / Choir",
+    "Synth Lead",
+    "Synth Pad",
+    "Synth Poly",
+    "Synth Seq",
+    "Perc / Hit",
+    "Rhythm / Loop",
+    "SFX / Motion",
+];
+
+pub const TVF_MODES: &[&str] = &["LPF", "BPF", "HPF", "PKG", "LPF2", "LPF3"];
+
+/// Static patch & PCM waveform catalog loaded once from NAND and `xt_ram`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SynthCatalog {
+    /// All patches found in `\Patch\NNN Name.p00` sorted by 0-based patch number (`0..512`).
+    pub patches: Vec<PatchEntry>,
+    /// Factory/user PCM waveforms from `xt_ram` wave table (`index = 1..`).
+    pub waves: Vec<WaveEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PatchEntry {
+    /// 0-based patch index (`0..=511`, displayed as `001..=512`).
+    pub index: u16,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WaveEntry {
+    pub index: u16,
+    pub name: String,
+}
+
+/// ADSR envelope snapshot (times `0..=144`, sustain `0..=127`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EnvState {
+    pub attack: u8,
+    pub decay: u8,
+    pub sustain: u8,
+    pub release: u8,
+}
+
+/// LFO snapshot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LfoState {
+    pub wave: u8,
+    pub rate: u8,
+    pub delay: u8,
+    pub key_sync: bool,
+}
+
+/// Oscillator 1 or 2 snapshot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OscState {
+    pub sw: bool,
+    /// `0` = Analog, `1` = PCM, `2` = External In.
+    pub osc_type: u8,
+    pub pitch: i8,
+    pub pitch_lfo: i8,
+    pub pitch_env: i8,
+    pub coarse: i8,
+    pub fine: i8,
+    pub level: u8,
+    pub level_lfo: i8,
+    // Analog params
+    pub ana_wave: u8,
+    pub impact: u8,
+    pub pw: i8,
+    pub pw_lfo: i8,
+    pub pw_env: i8,
+    pub fat: u8,
+    pub fat_lfo: i8,
+    pub fat_env: i8,
+    pub detune: i8,
+    pub sub_oct: u8,
+    pub sub_lvl: u8,
+    // PCM / VariPhrase params
+    pub wave_num: u16,
+    pub time: i8,
+    pub time_lfo: i8,
+    pub time_env: i8,
+    pub formant: i8,
+    pub formant_lfo: i8,
+    pub formant_env: i8,
+    pub tempo_sync: bool,
+    pub robot: bool,
+    pub play_mode: u8,
+    pub loop_mode: u8,
+    pub vari_sw: bool,
+    // Modulation
+    pub lfo: LfoState,
+    pub pitch_adsr: EnvState,
+    pub tva_adsr: EnvState,
+}
+
+/// COSM 1 or 2 snapshot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CosmState {
+    pub sw: bool,
+    /// `0..=16` (`COSM_TYPES`).
+    pub cosm_type: u8,
+    /// Up to 16 type-dependent parameters (`params[0..16]`).
+    /// For TVF (`cosm_type == 10`): `params[0]`=Mode, `params[1]`=Reso, `params[4]`=Cutoff,
+    /// `params[5]`=KeyFollow, `params[7]`=EnvDepth.
+    pub params: [i16; 16],
+    pub env: EnvState,
+    pub lfo: LfoState,
+}
+
+/// One keyboard zone (`0..=15`) of the active Temporary Patch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ZoneState {
+    /// `0..=2` (Structure 1..3).
+    pub structure: u8,
+    // MOD
+    pub mod_sw: bool,
+    pub mod_type: u8,
+    pub mod_orig_lvl: u8,
+    pub mod_atk: u8,
+    pub mod_rel: u8,
+    // TVA
+    pub tva_sw: bool,
+    pub tva_level: u8,
+    pub tva_pan: u8,
+    pub tva_lvl_lfo: i8,
+    pub tva_pan_lfo: i8,
+    pub tva_env: EnvState,
+    pub tva_lfo: LfoState,
+    // Zone sends
+    pub mfx_send: u8,
+    pub cho_send: u8,
+    pub rev_send: u8,
+    // Oscillators & COSM
+    pub osc1: OscState,
+    pub osc2: OscState,
+    pub cosm1: CosmState,
+    pub cosm2: CosmState,
+}
+
+/// Complete live V-Synth XT Temporary Patch state snapshot.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SynthState {
+    /// Monotonic counter bumped whenever the worker detects any parameter change.
+    pub generation: u64,
+    /// Current 0-based patch number (`0..=511`).
+    pub patch_num: u16,
+    /// Current patch name (trimmed ASCII, up to 12 chars).
+    pub patch_name: String,
+    pub category: u8,
+    /// Tempo in tenths of a BPM (`200..=2500` => `20.0..=250.0`).
+    pub tempo_x10: u16,
+    pub coarse_tune: i8,
+    pub fine_tune: i8,
+    pub octave_shift: i8,
+    pub mono_poly: u8,
+    pub legato: bool,
+    pub porta_sw: bool,
+    pub porta_time: u8,
+    pub bend_up: u8,
+    pub bend_down: u8,
+    pub arp_sw: bool,
+    pub arp_hold: bool,
+    // Effects
+    pub mfx_sw: bool,
+    pub mfx_type: u8,
+    pub mfx_level: u8,
+    pub mfx_cho_send: u8,
+    pub mfx_rev_send: u8,
+    pub mfx_params: [i16; 16],
+    pub cho_sw: bool,
+    pub cho_type: u8,
+    pub cho_level: u8,
+    pub cho_rev_send: u8,
+    pub cho_params: [i16; 8],
+    pub rev_sw: bool,
+    pub rev_type: u8,
+    pub rev_level: u8,
+    pub rev_params: [i16; 8],
+    // Zones
+    pub zone_splits: [u8; 15],
+    pub zones: [ZoneState; 16],
+}
+
+/// Read one bit-packed parameter from `xt_ram` using the firmware's master descriptor table.
+fn read_param(xt_ram: &[u8], block_va: u32, pid: usize) -> Option<i32> {
+    // Multi-nibble parameters store intermediate nibble markers (`bit_width == -4`) at the
+    // leading `pid`s and the full packed descriptor (`-8` / `-16` / `-32`) at the final nibble.
+    let mut resolved = pid;
+    for _ in 0..7 {
+        let off = (DESC_TABLE_VA - XT_RAM_BASE) as usize + resolved * 12;
+        if off + 12 > xt_ram.len() {
+            return None;
+        }
+        if xt_ram[off + 2] as i8 == -4 {
+            resolved += 1;
+        } else {
+            break;
+        }
+    }
+    let desc_off = (DESC_TABLE_VA - XT_RAM_BASE) as usize + resolved * 12;
+    if desc_off + 12 > xt_ram.len() {
+        return None;
+    }
+    let boff = u16::from_le_bytes([xt_ram[desc_off], xt_ram[desc_off + 1]]) as usize;
+    let w = xt_ram[desc_off + 2] as i8;
+    let bpos = u32::from(xt_ram[desc_off + 3]);
+    let zoff = i32::from(u16::from_le_bytes([xt_ram[desc_off + 4], xt_ram[desc_off + 5]]));
+    let defv = i32::from(u16::from_le_bytes([xt_ram[desc_off + 6], xt_ram[desc_off + 7]]));
+    let mn = i32::from(u16::from_le_bytes([xt_ram[desc_off + 8], xt_ram[desc_off + 9]]));
+    let mx = i32::from(u16::from_le_bytes([xt_ram[desc_off + 10], xt_ram[desc_off + 11]]));
+
+    let aw = u32::from(w.unsigned_abs());
+    if aw == 0 || aw > 24 {
+        return None;
+    }
+    let nbytes = ((bpos + aw + 7) / 8) as usize;
+    let base = block_va.checked_sub(XT_RAM_BASE)? as usize + boff;
+    if base + nbytes > xt_ram.len() {
+        return None;
+    }
+    let mut acc = 0u32;
+    for i in 0..nbytes {
+        acc = (acc << 8) | u32::from(xt_ram[base + i]);
+    }
+    let rshift = (nbytes as u32 * 8) - (bpos + aw);
+    let mask = if aw == 32 { u32::MAX } else { (1u32 << aw) - 1 };
+    let raw = ((acc >> rshift) & mask) as i32;
+    let clamped = if mn != mx && !(mn..=mx).contains(&raw) { defv } else { raw };
+    Some(clamped - zoff)
+}
+
+/// Quick signature check that V-Synth XT OS 2.02 (`vapp1`) is resident in `xt_ram` (returns
+/// `false` while booting or when a VC-1/VC-2 card OS is running instead).
+#[must_use]
+pub fn is_vsynth_os_active(m: &Machine) -> bool {
+    if m.board.model != machine::Model::VSynthXt {
+        return false;
+    }
+    let ram = &m.board.xt_ram;
+    // Check `pid 0x0103` (Patch Name char 0) and `pid 0x0104` (char 1) in the master descriptor table:
+    // byte_off=1, width=7, bit_pos=0/7, min=0x20, max=0x7F.
+    let desc0 = (DESC_TABLE_VA - XT_RAM_BASE) as usize + 0x0103 * 12;
+    let desc1 = desc0 + 12;
+    if desc1 + 12 > ram.len() {
+        return false;
+    }
+    ram[desc0..desc0 + 12] == [0x01, 0x00, 0x07, 0x00, 0x00, 0x00, 0x20, 0x00, 0x20, 0x00, 0x7F, 0x00]
+        && ram[desc1..desc1 + 12] == [0x01, 0x00, 0x07, 0x07, 0x00, 0x00, 0x20, 0x00, 0x20, 0x00, 0x7F, 0x00]
+}
+
+fn rp(ram: &[u8], va: u32, pid: usize) -> i32 {
+    read_param(ram, va, pid).unwrap_or(0)
+}
+
+fn read_env(ram: &[u8], env_va: u32, offset: usize) -> EnvState {
+    let base = 0x0314 + offset;
+    EnvState {
+        attack: rp(ram, env_va, base).clamp(0, 144) as u8,
+        decay: rp(ram, env_va, base + 2).clamp(0, 144) as u8,
+        sustain: rp(ram, env_va, base + 4).clamp(0, 127) as u8,
+        release: rp(ram, env_va, base + 5).clamp(0, 144) as u8,
+    }
+}
+
+fn read_lfo(ram: &[u8], lfo_va: u32, offset: usize) -> LfoState {
+    let base = 0x03BE + offset;
+    LfoState {
+        wave: rp(ram, lfo_va, base).clamp(0, 7) as u8,
+        rate: rp(ram, lfo_va, base + 1).clamp(0, 144) as u8,
+        delay: rp(ram, lfo_va, base + 4).clamp(0, 127) as u8,
+        key_sync: rp(ram, lfo_va, base + 7) != 0,
+    }
+}
+
+fn read_cosm(ram: &[u8], cosm_va: u32, env_va: u32, env_off: usize, lfo_va: u32, lfo_off: usize) -> CosmState {
+    let mut params = [0i16; 16];
+    for (i, slot) in params.iter_mut().enumerate() {
+        *slot = rp(ram, cosm_va, 0x03E9 + i * 4).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+    }
+    CosmState {
+        sw: rp(ram, cosm_va, 0x03E7) != 0,
+        cosm_type: rp(ram, cosm_va, 0x03E8).clamp(0, (COSM_TYPES.len() - 1) as i32) as u8,
+        params,
+        env: read_env(ram, env_va, env_off),
+        lfo: read_lfo(ram, lfo_va, lfo_off),
+    }
+}
+
+fn read_osc(ram: &[u8], zone_va: u32, env_va: u32, lfo_va: u32, is_osc2: bool) -> OscState {
+    let d = if is_osc2 { 0x34 } else { 0x00 };
+    let det_pid = if is_osc2 { 0x0310 } else { 0x030D };
+    let env_off = if is_osc2 { 0x34 } else { 0x00 };
+    let tva_env_off = if is_osc2 { 0x5B } else { 0x27 };
+    let lfo_off = if is_osc2 { 0x08 } else { 0x00 };
+
+    OscState {
+        sw: rp(ram, zone_va, 0x02A4 + d) != 0,
+        osc_type: rp(ram, zone_va, 0x02A5 + d).clamp(0, 2) as u8,
+        pitch: rp(ram, zone_va, 0x02A7 + d).clamp(-63, 63) as i8,
+        pitch_lfo: rp(ram, zone_va, 0x02A9 + d).clamp(-63, 63) as i8,
+        pitch_env: rp(ram, zone_va, 0x02AA + d).clamp(-63, 63) as i8,
+        coarse: rp(ram, zone_va, 0x02AB + d).clamp(-48, 48) as i8,
+        fine: rp(ram, zone_va, 0x02AC + d).clamp(-50, 50) as i8,
+        level: rp(ram, zone_va, 0x02AE + d).clamp(0, 127) as u8,
+        level_lfo: rp(ram, zone_va, 0x02B0 + d).clamp(-63, 63) as i8,
+        ana_wave: rp(ram, zone_va, 0x02B1 + d).clamp(0, (ANALOG_WAVES.len() - 1) as i32) as u8,
+        impact: rp(ram, zone_va, 0x02B2 + d).clamp(0, 40) as u8,
+        pw: rp(ram, zone_va, 0x02B3 + d).clamp(-63, 63) as i8,
+        pw_lfo: rp(ram, zone_va, 0x02B5 + d).clamp(-63, 63) as i8,
+        pw_env: rp(ram, zone_va, 0x02B6 + d).clamp(-63, 63) as i8,
+        fat: rp(ram, zone_va, 0x02B7 + d).clamp(0, 127) as u8,
+        fat_lfo: rp(ram, zone_va, 0x02B9 + d).clamp(-63, 63) as i8,
+        fat_env: rp(ram, zone_va, 0x02BA + d).clamp(-63, 63) as i8,
+        detune: rp(ram, zone_va, det_pid).clamp(-63, 63) as i8,
+        sub_oct: rp(ram, zone_va, det_pid + 1).clamp(0, 3) as u8,
+        sub_lvl: rp(ram, zone_va, det_pid + 2).clamp(0, 127) as u8,
+        wave_num: rp(ram, zone_va, 0x02BB + d).clamp(0, 999) as u16,
+        time: rp(ram, zone_va, 0x02C7 + d).clamp(-63, 63) as i8,
+        time_lfo: rp(ram, zone_va, 0x02C9 + d).clamp(-63, 63) as i8,
+        time_env: rp(ram, zone_va, 0x02CA + d).clamp(-63, 63) as i8,
+        formant: rp(ram, zone_va, 0x02CC + d).clamp(-63, 63) as i8,
+        formant_lfo: rp(ram, zone_va, 0x02CE + d).clamp(-63, 63) as i8,
+        formant_env: rp(ram, zone_va, 0x02CF + d).clamp(-63, 63) as i8,
+        tempo_sync: rp(ram, zone_va, 0x02D0 + d) != 0,
+        robot: rp(ram, zone_va, 0x02D1 + d) != 0,
+        play_mode: rp(ram, zone_va, 0x02D2 + d).clamp(0, 7) as u8,
+        loop_mode: rp(ram, zone_va, 0x02D3 + d).clamp(0, 7) as u8,
+        vari_sw: rp(ram, zone_va, 0x02D4 + d) != 0,
+        lfo: read_lfo(ram, lfo_va, lfo_off),
+        pitch_adsr: read_env(ram, env_va, env_off),
+        tva_adsr: read_env(ram, env_va, tva_env_off),
+    }
+}
+
+impl SynthState {
+    /// Read a fresh snapshot of the live V-Synth XT Temporary Patch from `m.board.xt_ram`.
+    /// Returns `None` if V-Synth XT OS 2.02 is not currently active (e.g. VC-1 / VC-2 mode).
+    #[must_use]
+    pub fn read_from_machine(m: &Machine) -> Option<Self> {
+        if !is_vsynth_os_active(m) {
+            return None;
+        }
+        let ram = &m.board.xt_ram;
+
+        let bank_lsb = rp(ram, SETUP_BASE_VA, 0x0001).clamp(0, 3) as u16;
+        let pc = rp(ram, SETUP_BASE_VA, 0x0002).clamp(0, 127) as u16;
+        let patch_num = (bank_lsb << 7) | pc;
+
+        let mut name_bytes = Vec::with_capacity(12);
+        for i in 0..12 {
+            let ch = rp(ram, PATCH_BASE_VA, 0x0103 + i).clamp(32, 126) as u8;
+            name_bytes.push(ch);
+        }
+        let patch_name = String::from_utf8_lossy(&name_bytes).trim_end().to_owned();
+
+        let mut mfx_params = [0i16; 16];
+        for (i, slot) in mfx_params.iter_mut().enumerate() {
+            *slot = rp(ram, MFX_BASE_VA, 0x017B + i * 4).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        }
+        let mut cho_params = [0i16; 8];
+        for (i, slot) in cho_params.iter_mut().enumerate() {
+            *slot = rp(ram, CHO_BASE_VA, 0x01FF + i * 4).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        }
+        let mut rev_params = [0i16; 8];
+        for (i, slot) in rev_params.iter_mut().enumerate() {
+            *slot = rp(ram, REV_BASE_VA, 0x0232 + i * 4).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        }
+
+        let mut zone_splits = [0u8; 15];
+        for (i, slot) in zone_splits.iter_mut().enumerate() {
+            *slot = rp(ram, PATCH_BASE_VA, 0x0124 + i).clamp(0, 127) as u8;
+        }
+
+        let mut zones = [ZoneState::default(); 16];
+        for (z, zone) in zones.iter_mut().enumerate() {
+            let zu = z as u32;
+            let zone_va = ZONE_BASE_VA + zu * ZONE_STRIDE;
+            let env_va = ENV_BASE_VA + zu * ENV_STRIDE;
+            let lfo_va = LFO_BASE_VA + zu * LFO_STRIDE;
+            let c1_va = COSM1_BASE_VA + zu * COSM_STRIDE;
+            let c2_va = COSM2_BASE_VA + zu * COSM_STRIDE;
+
+            *zone = ZoneState {
+                structure: rp(ram, zone_va, 0x0293).clamp(0, 2) as u8,
+                mod_sw: rp(ram, zone_va, 0x0294) != 0,
+                mod_type: rp(ram, zone_va, 0x0295).clamp(0, (MOD_TYPES.len() - 1) as i32) as u8,
+                mod_orig_lvl: rp(ram, zone_va, 0x0296).clamp(0, 127) as u8,
+                mod_atk: rp(ram, zone_va, 0x0297).clamp(0, 127) as u8,
+                mod_rel: rp(ram, zone_va, 0x0298).clamp(0, 127) as u8,
+                tva_sw: rp(ram, zone_va, 0x0299) != 0,
+                tva_level: rp(ram, zone_va, 0x029A).clamp(0, 127) as u8,
+                tva_lvl_lfo: rp(ram, zone_va, 0x029C).clamp(-63, 63) as i8,
+                tva_pan: rp(ram, zone_va, 0x029D).clamp(0, 127) as u8,
+                tva_pan_lfo: rp(ram, zone_va, 0x029F).clamp(-63, 63) as i8,
+                mfx_send: rp(ram, zone_va, 0x02A0).clamp(0, 127) as u8,
+                cho_send: rp(ram, zone_va, 0x02A1).clamp(0, 127) as u8,
+                rev_send: rp(ram, zone_va, 0x02A2).clamp(0, 127) as u8,
+                tva_env: read_env(ram, env_va, 0x9C),
+                tva_lfo: read_lfo(ram, lfo_va, 0x20),
+                osc1: read_osc(ram, zone_va, env_va, lfo_va, false),
+                osc2: read_osc(ram, zone_va, env_va, lfo_va, true),
+                cosm1: read_cosm(ram, c1_va, env_va, 0x68, lfo_va, 0x10),
+                cosm2: read_cosm(ram, c2_va, env_va, 0x82, lfo_va, 0x18),
+            };
+        }
+
+        Some(Self {
+            generation: 0,
+            patch_num,
+            patch_name,
+            category: rp(ram, PATCH_BASE_VA, 0x010F).clamp(0, 15) as u8,
+            coarse_tune: rp(ram, PATCH_BASE_VA, 0x0110).clamp(-48, 48) as i8,
+            fine_tune: rp(ram, PATCH_BASE_VA, 0x0111).clamp(-50, 50) as i8,
+            octave_shift: rp(ram, PATCH_BASE_VA, 0x0112).clamp(-3, 3) as i8,
+            mono_poly: rp(ram, PATCH_BASE_VA, 0x0113).clamp(0, 1) as u8,
+            legato: rp(ram, PATCH_BASE_VA, 0x0114) != 0,
+            porta_sw: rp(ram, PATCH_BASE_VA, 0x0115) != 0,
+            porta_time: rp(ram, PATCH_BASE_VA, 0x0118).clamp(0, 127) as u8,
+            tempo_x10: rp(ram, PATCH_BASE_VA, 0x011A).clamp(200, 2500) as u16,
+            bend_up: rp(ram, PATCH_BASE_VA, 0x011E).clamp(0, 48) as u8,
+            bend_down: rp(ram, PATCH_BASE_VA, 0x011F).clamp(0, 48) as u8,
+            mfx_sw: rp(ram, PATCH_BASE_VA, 0x0120) != 0,
+            cho_sw: rp(ram, PATCH_BASE_VA, 0x0121) != 0,
+            rev_sw: rp(ram, PATCH_BASE_VA, 0x0122) != 0,
+            arp_sw: rp(ram, ARP_BASE_VA, 0x042E) != 0,
+            arp_hold: rp(ram, ARP_BASE_VA, 0x042F) != 0,
+            mfx_type: rp(ram, MFX_BASE_VA, 0x0177).clamp(0, (MFX_TYPES.len() - 1) as i32) as u8,
+            mfx_level: rp(ram, MFX_BASE_VA, 0x0178).clamp(0, 127) as u8,
+            mfx_cho_send: rp(ram, MFX_BASE_VA, 0x0179).clamp(0, 127) as u8,
+            mfx_rev_send: rp(ram, MFX_BASE_VA, 0x017A).clamp(0, 127) as u8,
+            mfx_params,
+            cho_type: rp(ram, CHO_BASE_VA, 0x01FC).clamp(0, (CHORUS_TYPES.len() - 1) as i32) as u8,
+            cho_level: rp(ram, CHO_BASE_VA, 0x01FD).clamp(0, 127) as u8,
+            cho_rev_send: rp(ram, CHO_BASE_VA, 0x01FE).clamp(0, 127) as u8,
+            cho_params,
+            rev_type: rp(ram, REV_BASE_VA, 0x0230).clamp(0, (REVERB_TYPES.len() - 1) as i32) as u8,
+            rev_level: rp(ram, REV_BASE_VA, 0x0231).clamp(0, 127) as u8,
+            rev_params,
+            zone_splits,
+            zones,
+        })
+    }
+
+    /// Compare all synth parameters while ignoring `generation`.
+    #[must_use]
+    pub fn same_params(&self, other: &Self) -> bool {
+        let mut a = self.clone();
+        let mut b = other.clone();
+        a.generation = 0;
+        b.generation = 0;
+        a == b
+    }
+}
+
+/// Extract the 512-patch catalog from internal NAND FAT16 entries and the PCM waveform table
+/// from `xt_ram`. Fast (~1-2 ms) and run once when the engine becomes ready.
+#[must_use]
+pub fn read_catalog(m: &Machine) -> SynthCatalog {
+    let patches = m.board.nand.as_ref().map_or_else(Vec::new, |n| scan_nand_patches(n.raw()));
+    let waves = if is_vsynth_os_active(m) { scan_xt_waves(&m.board.xt_ram) } else { Vec::new() };
+    SynthCatalog { patches, waves }
+}
+
+fn scan_xt_waves(xt_ram: &[u8]) -> Vec<WaveEntry> {
+    let base = (WAVE_TABLE_VA - XT_RAM_BASE) as usize;
+    let mut waves = Vec::new();
+    for idx in 1..MAX_WAVES {
+        let off = base + idx * WAVE_STRIDE;
+        if off + 16 > xt_ram.len() {
+            break;
+        }
+        let slice = &xt_ram[off..off + 16];
+        let end = slice.iter().position(|&b| b == 0).unwrap_or(16);
+        let name_bytes = &slice[..end];
+        if name_bytes.is_empty() || name_bytes.iter().all(|&b| b == b' ') {
+            continue;
+        }
+        if name_bytes.iter().all(|&b| (0x20..=0x7E).contains(&b)) {
+            let name = String::from_utf8_lossy(name_bytes).trim().to_owned();
+            if !name.is_empty() {
+                waves.push(WaveEntry { index: idx as u16, name });
+            }
+        }
+    }
+    waves
+}
+
+/// Scan FAT16 directory entries inside the SmartMedia NAND image for `\Patch\NNN Name.p00` files.
+fn scan_nand_patches(raw_nand: &[u8]) -> Vec<PatchEntry> {
+    let mut by_idx: [Option<String>; 512] = std::array::from_fn(|_| None);
+    let mut lfn_parts: Vec<(u8, String)> = Vec::new();
+
+    for page in raw_nand.chunks_exact(528) {
+        let sector = &page[..512];
+        for entry in sector.chunks_exact(32) {
+            let first = entry[0];
+            if first == 0x00 || first == 0xE5 {
+                lfn_parts.clear();
+                continue;
+            }
+            let attr = entry[11];
+            if attr == 0x0F {
+                // FAT Long File Name entry (UTF-16LE across offsets 1..11, 14..26, 28..32).
+                let seq = first & 0x3F;
+                if first & 0x40 != 0 {
+                    lfn_parts.clear();
+                }
+                let mut units = Vec::with_capacity(13);
+                for &(start, end) in &[(1usize, 11usize), (14, 26), (28, 32)] {
+                    for pair in entry[start..end].chunks_exact(2) {
+                        let u = u16::from_le_bytes([pair[0], pair[1]]);
+                        if u == 0x0000 || u == 0xFFFF {
+                            break;
+                        }
+                        units.push(u);
+                    }
+                }
+                lfn_parts.push((seq, String::from_utf16_lossy(&units)));
+                continue;
+            }
+
+            let ext = &entry[8..11];
+            let is_p00 = ext.eq_ignore_ascii_case(b"P00") && (attr & 0x18) == 0;
+            if is_p00 {
+                let full_name = if !lfn_parts.is_empty() {
+                    lfn_parts.sort_by_key(|(seq, _)| *seq);
+                    let joined: String = lfn_parts.iter().map(|(_, s)| s.as_str()).collect();
+                    joined
+                } else {
+                    let stem = String::from_utf8_lossy(&entry[0..8]).trim_end().to_owned();
+                    format!("{stem}.p00")
+                };
+                if let Some((idx, name)) = parse_patch_filename(&full_name) {
+                    by_idx[usize::from(idx)] = Some(name);
+                }
+            }
+            lfn_parts.clear();
+        }
+    }
+
+    let mut out = Vec::with_capacity(512);
+    for (i, slot) in by_idx.into_iter().enumerate() {
+        let name = slot.unwrap_or_else(|| format!("Patch {:03}", i + 1));
+        out.push(PatchEntry { index: i as u16, name });
+    }
+    out
+}
+
+fn parse_patch_filename(filename: &str) -> Option<(u16, String)> {
+    let trimmed = filename.trim();
+    let stem = trimmed
+        .strip_suffix(".p00")
+        .or_else(|| trimmed.strip_suffix(".P00"))
+        .unwrap_or(trimmed);
+    // `get` keeps this panic-free when byte 3 falls inside a multi-byte char (names come from lossy decoding).
+    let digits = stem.get(..3)?;
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let one_based: u16 = digits.parse().ok()?;
+    if !(1..=512).contains(&one_based) {
+        return None;
+    }
+    let name = stem.get(3..)?.trim_start_matches([' ', ':', '_']).trim_end().to_owned();
+    Some((one_based - 1, name))
+}
+
+// ============================================================================
+// Roland V-Synth XT SysEx DT1 & MIDI Patch Select Encoders
+// ============================================================================
+
+/// Build a Roland V-Synth XT SysEx `DT1` packet with valid Roland checksum.
+#[must_use]
+pub fn sysex_dt1(addr: [u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut sum: u32 = addr.iter().map(|&b| u32::from(b)).sum();
+    for &b in data {
+        sum += u32::from(b);
+    }
+    let csum = ((128 - (sum & 0x7F)) & 0x7F) as u8;
+    let mut msg = Vec::with_capacity(SYSEX_HEADER.len() + 4 + data.len() + 2);
+    msg.extend_from_slice(&SYSEX_HEADER);
+    msg.extend_from_slice(&addr);
+    msg.extend_from_slice(data);
+    msg.push(csum);
+    msg.push(0xF7);
+    msg
+}
+
+/// 1-byte unsigned 7-bit parameter (`0..=127`).
+#[must_use]
+pub fn dt1_u7(addr: [u8; 4], value: u8) -> Vec<u8> {
+    sysex_dt1(addr, &[value & 0x7F])
+}
+
+/// 1-byte biased signed parameter (e.g. `-63..=+63` with `bias = 64`).
+#[must_use]
+pub fn dt1_biased(addr: [u8; 4], value: i32, bias: i32) -> Vec<u8> {
+    let raw = (value + bias).clamp(0, 127) as u8;
+    sysex_dt1(addr, &[raw])
+}
+
+/// 2-nibble 8-bit parameter (`0..=144`, e.g. Envelope Attack/Decay/Release, LFO Rate).
+#[must_use]
+pub fn dt1_nib2(addr: [u8; 4], value: u8) -> Vec<u8> {
+    sysex_dt1(addr, &[(value >> 4) & 0x0F, value & 0x0F])
+}
+
+/// 4-nibble unsigned 16-bit parameter (e.g. Tempo `200..=2500`, PCM Wave Number `0..=999`).
+#[must_use]
+pub fn dt1_nib4_u16(addr: [u8; 4], value: u16) -> Vec<u8> {
+    sysex_dt1(
+        addr,
+        &[
+            ((value >> 12) & 0x0F) as u8,
+            ((value >> 8) & 0x0F) as u8,
+            ((value >> 4) & 0x0F) as u8,
+            (value & 0x0F) as u8,
+        ],
+    )
+}
+
+/// 4-nibble biased 16-bit parameter (`(value + 0x8000) as u16`) used by COSM1/2, MFX, Chorus, Reverb.
+#[must_use]
+pub fn dt1_nib4_biased(addr: [u8; 4], value: i32) -> Vec<u8> {
+    let raw = (value + 0x8000).clamp(0, 0xFFFF) as u16;
+    dt1_nib4_u16(addr, raw)
+}
+
+/// MIDI Bank Select (MSB=87, LSB=0..3) + Program Change (0..127) to switch to any of the 512 patches.
+#[must_use]
+pub fn midi_select_patch(patch_0based: u16) -> Vec<u8> {
+    let p = patch_0based.min(511);
+    let lsb = (p >> 7) as u8;
+    let pc = (p & 0x7F) as u8;
+    vec![0xB0, 0x00, 87, 0xB0, 0x20, lsb, 0xC0, pc]
+}
+
+/// SysEx address helper for Zone `z` (`0..=15`) OSC/MOD/TVA block (`10 00 (10+z) dd`).
+#[must_use]
+pub const fn addr_zone(zone: u8, dd: u8) -> [u8; 4] {
+    [0x10, 0x00, 0x10 + (zone & 0x0F), dd]
+}
+
+/// SysEx address helper for Zone `z` (`0..=15`) Envelope block (`10 00 (20+2*z + hi) lo`).
+/// `env_offset` is `0x00..=0xA8` (e.g. `0x9C` for TVA Env).
+#[must_use]
+pub const fn addr_env(zone: u8, env_offset: u8) -> [u8; 4] {
+    let z_base = 0x20 + 2 * (zone & 0x0F);
+    let hi = env_offset >> 7;
+    let lo = env_offset & 0x7F;
+    [0x10, 0x00, z_base + hi, lo]
+}
+
+/// SysEx address helper for Zone `z` (`0..=15`) LFO block (`10 00 (40+z) dd`).
+#[must_use]
+pub const fn addr_lfo(zone: u8, dd: u8) -> [u8; 4] {
+    [0x10, 0x00, 0x40 + (zone & 0x0F), dd]
+}
+
+/// SysEx address helper for Zone `z` (`0..=15`) COSM 1 (`10 00 (50+z) dd`) or COSM 2 (`10 00 (60+z) dd`).
+#[must_use]
+pub const fn addr_cosm(zone: u8, is_cosm2: bool, dd: u8) -> [u8; 4] {
+    let base = if is_cosm2 { 0x60 } else { 0x50 };
+    [0x10, 0x00, base + (zone & 0x0F), dd]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sysex_checksum_matches_verified_cosm2_cutoff_and_tva_level() {
+        // Verified live on V-Synth XT OS 2.02:
+        // Zone 1 COSM 2 Cutoff = 127 (0x807F -> 08 00 07 0F), checksum = 0x60
+        let msg = dt1_nib4_biased(addr_cosm(0, true, 0x12), 127);
+        assert_eq!(msg, vec![0xF0, 0x41, 0x10, 0x00, 0x53, 0x12, 0x10, 0x00, 0x60, 0x12, 0x08, 0x00, 0x07, 0x0F, 0x60, 0xF7]);
+
+        // Zone 1 TVA Level = 0, checksum = 0x59
+        let tva = dt1_u7(addr_zone(0, 0x07), 0);
+        assert_eq!(tva, vec![0xF0, 0x41, 0x10, 0x00, 0x53, 0x12, 0x10, 0x00, 0x10, 0x07, 0x00, 0x59, 0xF7]);
+    }
+
+    #[test]
+    fn addr_env_handles_7bit_rollover_for_tva_env() {
+        // TVA Env offset 0x9C = 156 => 128 + 28 => hi=1, lo=0x1C => 10 00 21 1C for Zone 0.
+        assert_eq!(addr_env(0, 0x9C), [0x10, 0x00, 0x21, 0x1C]);
+        assert_eq!(addr_env(0, 0x9C + 2), [0x10, 0x00, 0x21, 0x1E]);
+        assert_eq!(addr_env(0, 0x9C + 4), [0x10, 0x00, 0x21, 0x20]);
+        assert_eq!(addr_env(0, 0x9C + 5), [0x10, 0x00, 0x21, 0x21]);
+        // Zone 1 TVA Env => 10 00 23 1C
+        assert_eq!(addr_env(1, 0x9C), [0x10, 0x00, 0x23, 0x1C]);
+    }
+
+    #[test]
+    fn patch_filename_parsing_handles_standard_and_short_names() {
+        assert_eq!(parse_patch_filename("001 Test Patch.p00"), Some((0, "Test Patch".into())));
+        assert_eq!(parse_patch_filename("512  Pad Sweep 5.P00"), Some((511, "Pad Sweep 5".into())));
+        assert_eq!(parse_patch_filename("000 Invalid.p00"), None);
+    }
+
+    #[test]
+    fn patch_filename_parsing_rejects_non_char_boundary_names_without_panicking() {
+        // Names come from lossy UTF-8 decoding, so replacement characters can sit at any byte offset.
+        assert_eq!(parse_patch_filename("a\u{FFFD}bc.p00"), None);
+        assert_eq!(parse_patch_filename("\u{FFFD}\u{FFFD}.p00"), None);
+        assert_eq!(parse_patch_filename("\u{FFFD}.p00"), None);
+    }
+
+    #[test]
+    fn midi_patch_select_covers_all_four_banks() {
+        assert_eq!(midi_select_patch(0), vec![0xB0, 0x00, 87, 0xB0, 0x20, 0, 0xC0, 0]);
+        assert_eq!(midi_select_patch(128), vec![0xB0, 0x00, 87, 0xB0, 0x20, 1, 0xC0, 0]);
+        assert_eq!(midi_select_patch(511), vec![0xB0, 0x00, 87, 0xB0, 0x20, 3, 0xC0, 127]);
+    }
+}

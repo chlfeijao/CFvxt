@@ -10,10 +10,12 @@ use std::time::{Duration, Instant};
 use machine::dsp::DspEngine;
 pub use machine::panel::Switch;
 
+use crate::card_sysex::{self, CardImage, Model, PatchNames};
 use crate::framebuffer::Framebuffer;
 use crate::port::AudioPort;
 use crate::shared::Shared;
 use crate::state::{RestoreReport, StateRequest, StateRequester};
+use crate::synth_state::{SynthCatalog, SynthState};
 use crate::{setup, worker};
 
 /// MIDI messages that can wait for the worker at once. The worker drains the queue only while it
@@ -84,6 +86,50 @@ impl Default for Options {
     }
 }
 
+/// Which internal V-Synth XT system / V-Card OS to boot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CardMode {
+    /// V-Synth System Version 2.0 (default).
+    #[default]
+    VSynth,
+    /// Built-in VC-1 Roland D-50 Linear Synthesizer card.
+    Vc1,
+    /// Built-in VC-2 Vocal Designer card (vocoder & vocal modeling).
+    Vc2,
+}
+
+impl CardMode {
+    pub const ALL: [Self; 3] = [Self::VSynth, Self::Vc1, Self::Vc2];
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::VSynth => "vsynth",
+            Self::Vc1 => "vc1",
+            Self::Vc2 => "vc2",
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::VSynth => "V-Synth 2.0",
+            Self::Vc1 => "VC-1 (D-50)",
+            Self::Vc2 => "VC-2 (Vocal Designer)",
+        }
+    }
+
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "vsynth" | "v-synth" | "" => Some(Self::VSynth),
+            "vc1" | "vc-1" | "d50" | "d-50" => Some(Self::Vc1),
+            "vc2" | "vc-2" | "vocal" => Some(Self::Vc2),
+            _ => None,
+        }
+    }
+}
+
 /// Everything the engine needs to start.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
@@ -91,6 +137,8 @@ pub struct Config {
     pub package: PathBuf,
     /// Directory for boot snapshots. Created if missing.
     pub cache_dir: PathBuf,
+    /// Which internal XT OS / V-Card to boot (`V-Synth 2.0`, `VC-1 D-50`, or `VC-2 Vocal Designer`).
+    pub card: CardMode,
     /// Tuning.
     pub options: Options,
     /// Display framebuffer published by the worker when enabled.
@@ -102,11 +150,12 @@ pub struct Config {
 }
 
 impl Config {
-    /// A configuration with default tuning and framebuffer, starting fresh.
+    /// A configuration with default tuning and framebuffer, starting fresh on V-Synth 2.0.
     pub fn new(package: impl Into<PathBuf>, cache_dir: impl Into<PathBuf>) -> Self {
         Self {
             package: package.into(),
             cache_dir: cache_dir.into(),
+            card: CardMode::VSynth,
             options: Options::default(),
             framebuffer: Framebuffer::default(),
             restore: None,
@@ -161,9 +210,9 @@ pub struct Stats {
     pub dsp_failed: u64,
 }
 
-/// An input to the front-panel microcontroller model. The worker applies these between chunks, in
-/// the order they were sent.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// An input to the front-panel microcontroller model or internal MIDI RX. The worker applies these
+/// between chunks, in the order they were sent.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PanelInput {
     /// Set analog channel `ch` (0..32) to a 10-bit `value`. The panel reports the change to the
     /// host over SCIF channel 2, as the real panel does.
@@ -181,6 +230,9 @@ pub enum PanelInput {
     /// Set edit knob `knob` (0..8, the number shown on the LCD minus one) to `value` (0..=127). The
     /// knob acts on the parameter shown at that number on the current page.
     Knob { knob: u8, value: u8 },
+    /// Raw MIDI bytes (e.g. Roland SysEx `DT1` parameter writes or Bank Select + Program Change)
+    /// pushed directly to MIDI serial RX (`SCIF ch 1`).
+    MidiRaw(Vec<u8>),
 }
 
 /// Entry point: `Engine::start(config)` returns a running engine.
@@ -201,12 +253,14 @@ impl Engine {
         let max_fill = config.options.max_fill_frames.max(target);
         let ring_capacity = max_fill.max(config.options.preroll_frames) + 2 * bound;
         let (mut frame_tx, frame_rx) = rtrb::RingBuffer::new(ring_capacity);
+        let (in_frame_tx, mut in_frame_rx) = rtrb::RingBuffer::new(ring_capacity);
         let (midi_tx, mut midi_rx) = rtrb::RingBuffer::new(MIDI_CAPACITY);
         let (panel_tx, panel_rx) = mpsc::channel();
         let (state_tx, state_rx) = mpsc::channel();
         let worker_shared = Arc::clone(&shared);
         let worker_stop = Arc::clone(&stop);
         let worker_qos = config.options.worker_qos;
+        let card = config.card;
         let thread = std::thread::Builder::new().name("vxt-engine".into()).spawn(move || {
             if worker_qos {
                 // User-interactive: in VCV Rack a user-initiated worker ran at about 0.6x the speed
@@ -214,10 +268,15 @@ impl Engine {
                 // The host's real-time audio threads still outrank this class.
                 let _promoted = crate::qos::set_user_interactive();
             }
-            let mut inputs = worker::Inputs { midi: &mut midi_rx, panel: &panel_rx, state: &state_rx };
+            let mut inputs = worker::Inputs {
+                in_frames: &mut in_frame_rx,
+                midi: &mut midi_rx,
+                panel: &panel_rx,
+                state: &state_rx,
+            };
             worker::run(&config, &worker_shared, &worker_stop, &mut frame_tx, &mut inputs, ring_capacity);
         })?;
-        let audio = AudioPort::new(frame_rx, midi_tx, Arc::clone(&shared));
+        let audio = AudioPort::new(frame_rx, in_frame_tx, midi_tx, Arc::clone(&shared));
         Ok(EngineHandle {
             shared,
             stop,
@@ -226,8 +285,22 @@ impl Engine {
             panel: panel_tx,
             state: state_tx,
             started: Instant::now(),
+            card,
         })
     }
+}
+
+/// One published 4× HD vector framebuffer update (either a full `1280×960` frame or a dirty
+/// sub-rectangle patch when `full == false`).
+#[derive(Clone, Debug)]
+pub struct HdFrame {
+    pub x: usize,
+    pub y: usize,
+    pub width: usize,
+    pub height: usize,
+    pub full: bool,
+    pub rgba: Vec<u8>,
+    pub generation: u64,
 }
 
 /// A running engine. Dropping it stops and joins the worker.
@@ -239,6 +312,7 @@ pub struct EngineHandle {
     panel: mpsc::Sender<PanelInput>,
     state: mpsc::Sender<StateRequest>,
     started: Instant,
+    card: CardMode,
 }
 
 impl EngineHandle {
@@ -318,9 +392,70 @@ impl EngineHandle {
         self.panel.send(input).is_ok()
     }
 
+    /// Queue raw MIDI bytes (Roland SysEx `DT1`, Bank Select + PC) to the engine's MIDI RX port.
+    pub fn send_midi_raw(&self, bytes: Vec<u8>) -> bool {
+        self.panel.send(PanelInput::MidiRaw(bytes)).is_ok()
+    }
+
+    /// Ask the VC-1 or VC-2 card for its whole temporary area: one RQ1 per block, paced by the
+    /// worker, so the answers arrive as DT1s and update [`EngineHandle::card_image`]. The worker
+    /// also does this once when the card starts and after each Program Change it forwards. Returns
+    /// `false` on V-Synth 2.0 (nothing is requested) or when the worker has stopped.
+    pub fn request_card_dump(&self) -> bool {
+        let Some(model) = Model::from_card(self.card) else {
+            return false;
+        };
+        card_sysex::dump_requests(model).into_iter().all(|req| self.send_midi_raw(req))
+    }
+
+    /// The card temporary-area image when it is newer than `seen_generation`. `None` on V-Synth 2.0,
+    /// before the first DT1, or when unchanged.
+    #[must_use]
+    pub fn card_image(&self, seen_generation: u64) -> Option<CardImage> {
+        let guard = self.shared.card_image.lock().ok()?;
+        let image = guard.as_ref()?;
+        (image.generation != 0 && image.generation != seen_generation).then(|| image.clone())
+    }
+
+    /// The stored patch names of the VC-1 or VC-2 card when newer than `seen_generation`. They are read
+    /// once when the card starts (and whenever a name changes); the handle does not request them again.
+    /// `None` on V-Synth 2.0, before the first name arrives, or when unchanged.
+    #[must_use]
+    pub fn card_patch_names(&self, seen_generation: u64) -> Option<PatchNames> {
+        let guard = self.shared.card_names.lock().ok()?;
+        let names = guard.as_ref()?;
+        (names.generation != 0 && names.generation != seen_generation).then(|| names.clone())
+    }
+
+    /// Latest live V-Synth XT Temporary Patch state when newer than `seen_generation`.
+    /// Returns `None` if unchanged, not yet ready, or if a non-V-Synth OS (e.g. VC-1/VC-2) is active.
+    #[must_use]
+    pub fn synth_state(&self, seen_generation: u64) -> Option<SynthState> {
+        let guard = self.shared.synth_state.lock().ok()?;
+        let st = guard.as_ref()?;
+        (st.generation != 0 && st.generation != seen_generation).then(|| st.clone())
+    }
+
+    /// Whether V-Synth XT OS is currently publishing native synth state (`false` on VC-1 / VC-2).
+    #[must_use]
+    pub fn has_synth_state(&self) -> bool {
+        self.shared.synth_state.lock().ok().is_some_and(|g| g.is_some())
+    }
+
+    /// Static 512-patch + PCM waveform catalog loaded once from NAND and `xt_ram`.
+    #[must_use]
+    pub fn synth_catalog(&self) -> Option<Arc<SynthCatalog>> {
+        self.shared.synth_catalog.lock().ok()?.clone()
+    }
+
     /// Turn framebuffer publishing on or off (about 30 times per second while on).
     pub fn set_framebuffer_enabled(&self, on: bool) {
         self.shared.framebuffer_enabled.store(on, Ordering::Relaxed);
+    }
+
+    /// Turn live 4× HD vector rendering on or off (only active while framebuffer publishing is on).
+    pub fn set_hd_enabled(&self, on: bool) {
+        self.shared.hd_enabled.store(on, Ordering::Relaxed);
     }
 
     /// Copy of the latest published framebuffer (`0x00RRGGBB`), or `None` while publishing is off.
@@ -330,6 +465,52 @@ impl EngineHandle {
             return None;
         }
         self.shared.framebuffer.lock().ok().map(|f| f.clone())
+    }
+
+    /// Copy of the latest published 4× HD RGBA framebuffer when its generation is newer than
+    /// `seen_generation`. Returns `None` while HD rendering is disabled, not yet rendered, or
+    /// unchanged since `seen_generation`.
+    #[must_use]
+    pub fn hd_framebuffer(&self, seen_generation: u64) -> Option<HdFrame> {
+        if !self.shared.framebuffer_enabled.load(Ordering::Relaxed)
+            || !self.shared.hd_enabled.load(Ordering::Relaxed)
+        {
+            return None;
+        }
+        let guard = self.shared.hd_framebuffer.lock().ok()?;
+        if guard.generation == 0 || guard.generation == seen_generation || guard.rgba.is_empty() {
+            return None;
+        }
+        // Fast path: editor already holds the immediately preceding generation and we have a tight
+        // dirty-rect patch -> return only the changed sub-rectangle for `texture.set_partial`.
+        if seen_generation > 0
+            && seen_generation.wrapping_add(1) == guard.generation
+            && guard.patch_gen == guard.generation
+        {
+            let [x0, y0, x1, y1] = guard.patch_rect;
+            let rw = x1.saturating_sub(x0);
+            let rh = y1.saturating_sub(y0);
+            if rw > 0 && rh > 0 && guard.patch_rgba.len() == rw * rh * 4 {
+                return Some(HdFrame {
+                    x: x0,
+                    y: y0,
+                    width: rw,
+                    height: rh,
+                    full: false,
+                    rgba: guard.patch_rgba.clone(),
+                    generation: guard.generation,
+                });
+            }
+        }
+        Some(HdFrame {
+            x: 0,
+            y: 0,
+            width: guard.width,
+            height: guard.height,
+            full: true,
+            rgba: guard.rgba.clone(),
+            generation: guard.generation,
+        })
     }
 
     /// Block until the worker is ready or failed, or until `timeout`. Returns the last status.

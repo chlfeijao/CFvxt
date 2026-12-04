@@ -78,6 +78,67 @@ impl HostResampler {
     }
 }
 
+/// Converts host-rate stereo external audio input frames into 44.1 kHz engine frames and pushes
+/// them into [`AudioPort::push_input_frames`]. Allocation-free once constructed in `initialize`.
+pub struct InputResampler {
+    inner: Async<f32>,
+    in_fifo: VecDeque<[f32; 2]>,
+    in_chunk: Vec<[f32; 2]>,
+    out_interleaved: Vec<f32>,
+    out_frames: Vec<[f32; 2]>,
+    max_out: usize,
+}
+
+impl InputResampler {
+    /// Build the input converter from `host_rate` to 44.1 kHz. Allocates; call outside audio thread.
+    ///
+    /// # Errors
+    /// Fails if `rubato` rejects the rate ratio.
+    pub fn new(host_rate: f64, max_block: usize) -> Result<Self, String> {
+        let ratio = ENGINE_RATE / host_rate;
+        let inner = Async::<f32>::new_poly(ratio, 1.1, PolynomialDegree::Cubic, CHUNK, 2, FixedAsync::Input)
+            .map_err(|e| e.to_string())?;
+        let max_out = inner.output_frames_max();
+        Ok(Self {
+            inner,
+            in_fifo: VecDeque::with_capacity(max_block + CHUNK * 2),
+            in_chunk: vec![[0.0; 2]; CHUNK],
+            out_interleaved: vec![0.0; 2 * max_out],
+            out_frames: vec![[0.0; 2]; max_out],
+            max_out,
+        })
+    }
+
+    /// Push host-rate stereo input frames and forward resampled 44.1 kHz frames to `audio`.
+    /// Never allocates.
+    pub fn push(&mut self, audio: &mut AudioPort, input: &[[f32; 2]]) {
+        for &frame in input {
+            if self.in_fifo.len() == self.in_fifo.capacity() {
+                let _ = self.in_fifo.pop_front();
+            }
+            self.in_fifo.push_back(frame);
+        }
+        while self.in_fifo.len() >= CHUNK {
+            for slot in &mut self.in_chunk {
+                *slot = self.in_fifo.pop_front().unwrap_or([0.0; 2]);
+            }
+            let (Ok(in_buf), Ok(mut out_buf)) = (
+                InterleavedSlice::new(self.in_chunk.as_flattened(), 2, CHUNK),
+                InterleavedSlice::new_mut(&mut self.out_interleaved, 2, self.max_out),
+            ) else {
+                break;
+            };
+            let Ok((_, frames)) = self.inner.process_into_buffer(&in_buf, &mut out_buf, None) else {
+                break;
+            };
+            for i in 0..frames {
+                self.out_frames[i] = [self.out_interleaved[i * 2], self.out_interleaved[i * 2 + 1]];
+            }
+            audio.push_input_frames(&self.out_frames[..frames]);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -100,5 +161,18 @@ mod tests {
             }
         });
         assert!(out.iter().any(|f| f[0].abs() > 0.01), "resampled output should carry the input");
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss, reason = "a test signal")]
+    fn input_resampler_push_does_not_allocate() {
+        let (mut port, _tx) = AudioPort::detached(1 << 16);
+        let mut r = InputResampler::new(48_000.0, 512).expect("48 kHz input ratio");
+        let block: Vec<[f32; 2]> = (0..480).map(|i| [(i as f32 * 0.05).sin(), 0.25]).collect();
+        assert_no_alloc::assert_no_alloc(|| {
+            for _ in 0..20 {
+                r.push(&mut port, &block);
+            }
+        });
     }
 }

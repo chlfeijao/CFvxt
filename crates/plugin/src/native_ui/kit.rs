@@ -1,0 +1,653 @@
+//! Shared widget kit for the HD editor: value rings, big numerals, spaced labels, segment
+//! selectors, capsule toggles and line-graph wells.
+//!
+//! Colours come from `theme` only. Drag and scroll conventions: a drag maps the
+//! value linearly over about 130 px (520 px with Shift), a scroll step moves by one, a double-click
+//! resets to the caller's default, and a changed value is reported as `Some(new_value)`.
+
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    reason = "kit geometry and normalized value math operate on small screen pixel coordinates"
+)]
+
+use std::f32::consts::PI;
+
+use nih_plug_egui::egui::{
+    self, Align, Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Vec2,
+};
+
+use vxt_engine::synth_state::EnvState;
+
+use super::theme::{self, font_mono, font_ui_bold};
+
+/// Ring arc start (bottom-left, 135°) and sweep (270°), in screen coordinates (+Y down).
+const RING_START: f32 = 0.75 * PI;
+const RING_SWEEP: f32 = 1.50 * PI;
+
+/// Diameter of a value ring.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RingSize {
+    /// 64 px, for the E1–E8 controls on HOME.
+    Large,
+    /// 44 px, for dense rows.
+    Small,
+}
+
+impl RingSize {
+    #[must_use]
+    pub const fn diameter(self) -> f32 {
+        match self {
+            Self::Large => 64.0,
+            Self::Small => 44.0,
+        }
+    }
+
+    /// Height a ring slot needs: the circle, a gap and the caption line under it.
+    #[must_use]
+    pub const fn slot_height(self) -> f32 {
+        self.diameter() + 16.0
+    }
+
+    const fn value_font(self) -> f32 {
+        match self {
+            Self::Large => 17.0,
+            Self::Small => 13.0,
+        }
+    }
+}
+
+/// What a value ring edits and how it is shown.
+pub struct RingSpec<'a> {
+    /// Tiny spaced caption under the ring.
+    pub label: &'a str,
+    pub value: i32,
+    pub min: i32,
+    pub max: i32,
+    pub default: i32,
+    /// Prefix positive values with `+` (bipolar parameters).
+    pub signed: bool,
+}
+
+/// A 1 px circle with a white dot riding the ring at the value's angle (-135°…+135°), the value in
+/// mono numerals in the middle and a tiny spaced label under it. While dragged, the dot and the arc
+/// from the start angle to the dot turn orange.
+///
+/// `rect` is the slot: the ring sits centred at its top, the label under it. Returns `Some(new)`
+/// when the user drags, scrolls or resets the value.
+pub fn value_ring(ui: &mut egui::Ui, id_salt: &str, rect: Rect, size: RingSize, spec: &RingSpec<'_>) -> Option<i32> {
+    let signed = spec.signed;
+    value_ring_with(ui, id_salt, rect, size, spec, &|v| if signed && v > 0 { format!("+{v}") } else { v.to_string() })
+}
+
+/// [`value_ring`] with the value in the middle written by `text` (a note name, a word, a unit), for
+/// values whose raw number means nothing to a player.
+pub fn value_ring_with(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    rect: Rect,
+    size: RingSize,
+    spec: &RingSpec<'_>,
+    text: &dyn Fn(i32) -> String,
+) -> Option<i32> {
+    let dia = size.diameter();
+    let center = Pos2::new(rect.center().x, rect.top() + dia * 0.5);
+    let circle = Rect::from_center_size(center, Vec2::splat(dia));
+    let id = ui.id().with(("kit_ring", id_salt));
+    let response = ui.interact(circle, id, Sense::click_and_drag());
+
+    let span = (spec.max - spec.min).max(1) as f32;
+    let mut next: Option<i32> = None;
+
+    if response.double_clicked() {
+        let clamped = spec.default.clamp(spec.min, spec.max);
+        if clamped != spec.value {
+            next = Some(clamped);
+        }
+    } else {
+        // The fractional value accumulates in egui memory so small drags add up.
+        let acc_id = id.with("acc");
+        if response.drag_started() {
+            ui.ctx().data_mut(|m| m.insert_temp(acc_id, spec.value as f32));
+        }
+        if response.dragged() {
+            let delta = response.drag_delta();
+            let fine = ui.input(|i| i.modifiers.shift);
+            let pixels_full = if fine { 520.0 } else { 130.0 };
+            let dv = (delta.x * 0.5 - delta.y) * (span / pixels_full);
+            let mut acc: f32 = ui.ctx().data_mut(|m| m.get_temp(acc_id).unwrap_or(spec.value as f32));
+            acc = (acc + dv).clamp(spec.min as f32, spec.max as f32);
+            ui.ctx().data_mut(|m| m.insert_temp(acc_id, acc));
+            let rounded = acc.round() as i32;
+            if rounded != spec.value {
+                next = Some(rounded);
+            }
+        }
+        if response.hovered() {
+            let scroll = ui.input_mut(|i| {
+                let s = i.smooth_scroll_delta.y;
+                if s.abs() > 0.01 {
+                    i.smooth_scroll_delta.y = 0.0;
+                }
+                s
+            });
+            if scroll.abs() > 0.5 {
+                let step = if scroll > 0.0 { 1 } else { -1 };
+                let stepped = (spec.value + step).clamp(spec.min, spec.max);
+                if stepped != spec.value {
+                    next = Some(stepped);
+                }
+            }
+        }
+    }
+
+    let shown = next.unwrap_or(spec.value).clamp(spec.min, spec.max);
+    let norm = ((shown - spec.min) as f32 / span).clamp(0.0, 1.0);
+    let dragging = response.dragged();
+    let active = response.hovered() || dragging;
+    let r = dia * 0.5 - 1.0;
+    let angle = RING_START + norm * RING_SWEEP;
+
+    let painter = ui.painter();
+    painter.circle_stroke(center, r, Stroke::new(1.0_f32, if active { theme::INK_SEC } else { theme::HAIRLINE_HI }));
+    if dragging && angle - RING_START > 0.02 {
+        let segs = ((angle - RING_START) / RING_SWEEP * 40.0).ceil().max(2.0) as usize;
+        painter.add(Shape::line(arc_points(center, r, RING_START, angle, segs), Stroke::new(1.5_f32, theme::ACCENT)));
+    }
+    let dot = center + Vec2::new(angle.cos(), angle.sin()) * r;
+    painter.circle_filled(dot, 2.5, if dragging { theme::ACCENT } else { theme::INK });
+
+    let text = text(shown);
+    // Longer words step the size down so they stay inside the ring.
+    let chars = text.chars().count().max(1) as f32;
+    let font_size = size.value_font().min(dia * 0.62 / (chars * 0.6));
+    painter.text(
+        center,
+        Align2::CENTER_CENTER,
+        text,
+        font_mono(painter, font_size),
+        if dragging { theme::ACCENT } else { theme::INK },
+    );
+    let _ = spaced_label(
+        painter,
+        Pos2::new(rect.center().x, center.y + dia * 0.5 + 8.0),
+        Align2::CENTER_CENTER,
+        spec.label,
+        7.5,
+        1.2,
+        if active { theme::INK } else { theme::INK_SEC },
+    );
+
+    next
+}
+
+/// A ring that does not exist for this effect or patch: the outline in hairline with a dim dash
+/// inside, the same size and place as a live ring so that rows keep their rhythm.
+pub fn empty_ring(painter: &Painter, slot: Rect, size: RingSize) {
+    let dia = size.diameter();
+    let center = Pos2::new(slot.center().x, slot.top() + dia * 0.5);
+    painter.circle_stroke(center, dia * 0.5 - 1.0, Stroke::new(1.0_f32, theme::HAIRLINE));
+    painter.text(center, Align2::CENTER_CENTER, "—", font_mono(painter, size.value_font()), theme::INK_MUTED);
+}
+
+/// Big mono numeral (use 64–96 px for hero values). Returns the drawn rect so a caller can place a
+/// unit or label beside it.
+#[must_use]
+pub fn big_numeral(painter: &Painter, pos: Pos2, align: Align2, text: &str, size: f32, color: Color32) -> Rect {
+    painter.text(pos, align, text, font_mono(painter, size), color)
+}
+
+/// Tiny uppercase label with letter spacing, drawn per character (egui has no tracking).
+/// `spacing` is the extra gap in points between characters. Returns the drawn width.
+#[must_use]
+pub fn spaced_label(painter: &Painter, pos: Pos2, align: Align2, text: &str, size: f32, spacing: f32, color: Color32) -> f32 {
+    let font = font_mono(painter, size);
+    let width = spaced_width(painter, &font, text, spacing);
+    let x_factor = match align.x() {
+        Align::Min => 0.0,
+        Align::Center => 0.5,
+        Align::Max => 1.0,
+    };
+    let mut x = pos.x - width * x_factor;
+    let anchor = Align2([Align::Min, align.y()]);
+    for c in text.chars() {
+        let glyph_w = painter.fonts(|f| f.glyph_width(&font, c));
+        painter.text(Pos2::new(x, pos.y), anchor, c.to_string(), font.clone(), color);
+        x += glyph_w + spacing;
+    }
+    width
+}
+
+/// Width in points of `text` in `font` with no extra spacing.
+#[must_use]
+pub fn text_width(painter: &Painter, font: &FontId, text: &str) -> f32 {
+    painter.fonts(|f| text.chars().map(|c| f.glyph_width(font, c)).sum())
+}
+
+fn spaced_width(painter: &Painter, font: &FontId, text: &str, spacing: f32) -> f32 {
+    let n = text.chars().count();
+    text_width(painter, font, text) + spacing * n.saturating_sub(1) as f32
+}
+
+/// Gap between the options of a segment selector.
+pub const SEGMENT_GAP: f32 = 14.0;
+
+/// Width of a segment selector with these options (for laying out the row around it).
+#[must_use]
+pub fn segment_width(painter: &Painter, options: &[&str], size: f32) -> f32 {
+    let font = font_mono(painter, size);
+    let words: f32 = options.iter().map(|o| spaced_width(painter, &font, o, 1.0)).sum();
+    words + SEGMENT_GAP * options.len().saturating_sub(1) as f32
+}
+
+/// Segment selector: options in a row (`1  2  MOD`), the selected one in orange, the rest grey.
+/// `origin` is the left end of the baseline centre. Returns `Some(index)` when a different option
+/// is clicked.
+pub fn segment(ui: &mut egui::Ui, id_salt: &str, origin: Pos2, options: &[&str], selected: usize, size: f32) -> Option<usize> {
+    let font = font_mono(ui.painter(), size);
+    let pad = 4.0_f32;
+    let mut x = origin.x;
+    let mut picked = None;
+    for (i, &label) in options.iter().enumerate() {
+        let w = spaced_width(ui.painter(), &font, label, 1.0);
+        let hit = Rect::from_min_max(Pos2::new(x - pad, origin.y - size), Pos2::new(x + w + pad, origin.y + size));
+        let resp = ui.interact(hit, ui.id().with(("kit_seg", id_salt, i)), Sense::click());
+        let is_sel = i == selected;
+        let color = if is_sel {
+            theme::ACCENT
+        } else if resp.hovered() {
+            theme::INK
+        } else {
+            theme::INK_SEC
+        };
+        let _ = spaced_label(ui.painter(), Pos2::new(x, origin.y), Align2::LEFT_CENTER, label, size, 1.0, color);
+        if resp.clicked() && !is_sel {
+            picked = Some(i);
+        }
+        x += w + SEGMENT_GAP;
+    }
+    picked
+}
+
+/// Outline capsule toggle. On: ink caption with a dot at the left end. Off: muted caption. Returns
+/// `true` when clicked (the caller flips its own state).
+pub fn toggle(ui: &mut egui::Ui, id_salt: &str, rect: Rect, label: &str, on: bool) -> bool {
+    let resp = ui.interact(rect, ui.id().with(("kit_toggle", id_salt)), Sense::click());
+    let hot = resp.hovered();
+    let painter = ui.painter();
+    let radius = CornerRadius::same((rect.height() * 0.5).round().clamp(0.0, 255.0) as u8);
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0_f32, if hot { theme::INK_SEC } else { theme::HAIRLINE_HI }),
+        StrokeKind::Inside,
+    );
+    let text_x = rect.left() + if on { 16.0 } else { 9.0 };
+    if on {
+        painter.circle_filled(Pos2::new(rect.left() + 8.0, rect.center().y), 2.2, theme::INK);
+    }
+    let color = if on {
+        theme::INK
+    } else if hot {
+        theme::INK_SEC
+    } else {
+        theme::INK_MUTED
+    };
+    let _ = spaced_label(painter, Pos2::new(text_x, rect.center().y), Align2::LEFT_CENTER, label, 7.5, 0.6, color);
+    resp.clicked()
+}
+
+/// Line-graph well: dotted grid, a white 1.5 px polyline and optional draggable nodes.
+///
+/// Points are normalized to the well: `x` 0 (left) to 1 (right), `y` 0 (bottom) to 1 (top).
+/// `nodes` are drawn as white dots (orange while dragged). Returns `Some((index, new_point))` for
+/// the node being dragged this frame, with the point in the same normalized space.
+pub fn line_graph(ui: &mut egui::Ui, id_salt: &str, rect: Rect, line: &[Pos2], nodes: &[Pos2]) -> Option<(usize, Pos2)> {
+    let to_screen = |p: Pos2| {
+        Pos2::new(
+            rect.left() + p.x.clamp(0.0, 1.0) * rect.width(),
+            rect.bottom() - p.y.clamp(0.0, 1.0) * rect.height(),
+        )
+    };
+
+    let mut changed = None;
+    let mut responses: Vec<(Pos2, Response)> = Vec::with_capacity(nodes.len());
+    for (i, &n) in nodes.iter().enumerate() {
+        let sp = to_screen(n);
+        let resp = ui.interact(Rect::from_center_size(sp, Vec2::splat(16.0)), ui.id().with(("kit_node", id_salt, i)), Sense::drag());
+        if resp.dragged()
+            && let Some(ptr) = ui.input(|inp| inp.pointer.interact_pos())
+        {
+            changed = Some((
+                i,
+                Pos2::new(
+                    ((ptr.x - rect.left()) / rect.width()).clamp(0.0, 1.0),
+                    ((rect.bottom() - ptr.y) / rect.height()).clamp(0.0, 1.0),
+                ),
+            ));
+        }
+        responses.push((sp, resp));
+    }
+
+    let painter = ui.painter();
+    for i in 1..8 {
+        for j in 1..4 {
+            let p = Pos2::new(rect.left() + rect.width() * (i as f32 / 8.0), rect.top() + rect.height() * (j as f32 / 4.0));
+            painter.circle_filled(p, 0.6, theme::GRID);
+        }
+    }
+    if line.len() >= 2 {
+        let pts: Vec<Pos2> = line.iter().map(|&p| to_screen(p)).collect();
+        painter.add(Shape::line(pts, Stroke::new(1.5_f32, theme::INK)));
+    }
+    for (sp, resp) in &responses {
+        if resp.dragged() {
+            painter.circle_filled(*sp, 3.2, theme::ACCENT);
+        } else {
+            painter.circle_filled(*sp, 2.4, theme::INK);
+        }
+    }
+
+    changed
+}
+
+/// Minimum width of an attack, decay or release segment, as a fraction of the well.
+const ENV_MIN_SEG: f32 = 0.07;
+/// Width of the sustain plateau, as a fraction of the well (fixed).
+const ENV_HOLD: f32 = 0.14;
+/// Width added per full-scale (127) value on top of the minimum, so that three full segments and
+/// the plateau fill the well exactly.
+const ENV_SCALE: f32 = (1.0 - ENV_HOLD - 3.0 * ENV_MIN_SEG) / 3.0;
+
+/// Width of an attack, decay or release segment for a `0..=127` value.
+fn seg_width(v: u8) -> f32 {
+    ENV_MIN_SEG + ENV_SCALE * f32::from(v.min(127)) / 127.0
+}
+
+/// The `0..=127` value whose segment is `w` wide (the inverse of [`seg_width`], clamped).
+fn seg_value(w: f32) -> u8 {
+    ((w - ENV_MIN_SEG) / ENV_SCALE * 127.0).round().clamp(0.0, 127.0) as u8
+}
+
+/// Node x positions of an envelope in well units: attack top, decay end, plateau end.
+fn env_stops(e: EnvState) -> (f32, f32, f32) {
+    let ax = seg_width(e.attack);
+    let dx = ax + seg_width(e.decay);
+    (ax, dx, dx + ENV_HOLD)
+}
+
+/// Polyline and draggable nodes of an envelope in normalized well coordinates (`x` 0 left to 1
+/// right, `y` 0 bottom to 1 top). Attack, decay and release each take a minimum width plus a share
+/// that grows with the value; the sustain plateau takes a fixed width. The line starts at the
+/// bottom left and, after the release, runs flat along the bottom to the right edge, so it always
+/// spans the whole well. Nodes are attack (top), decay/sustain and release (bottom).
+#[must_use]
+pub fn env_points(e: EnvState) -> (Vec<Pos2>, Vec<Pos2>) {
+    let (ax, dx, hx) = env_stops(e);
+    let rx = hx + seg_width(e.release);
+    let s = f32::from(e.sustain.min(127)) / 127.0;
+    let line = vec![Pos2::ZERO, Pos2::new(ax, 1.0), Pos2::new(dx, s), Pos2::new(hx, s), Pos2::new(rx, 0.0), Pos2::new(1.0, 0.0)];
+    let nodes = vec![Pos2::new(ax, 1.0), Pos2::new(dx, s), Pos2::new(rx, 0.0)];
+    (line, nodes)
+}
+
+/// The envelope after dragging `node` (0 attack, 1 decay and sustain, 2 release) to the normalized
+/// point `p`. Pure, so the mapping can be tested without a UI.
+#[must_use]
+pub fn env_drag(e: EnvState, node: usize, p: Pos2) -> EnvState {
+    let (ax, _, hx) = env_stops(e);
+    let mut out = e;
+    match node {
+        0 => out.attack = seg_value(p.x),
+        1 => {
+            out.decay = seg_value(p.x - ax);
+            out.sustain = (p.y.clamp(0.0, 1.0) * 127.0).round() as u8;
+        }
+        _ => out.release = seg_value(p.x - hx),
+    }
+    out
+}
+
+/// Envelope line graph with draggable nodes. Returns the envelope after a drag this frame (the
+/// caller compares it with `e` and writes the fields that changed).
+pub fn env_graph(ui: &mut egui::Ui, id_salt: &str, rect: Rect, e: EnvState) -> Option<EnvState> {
+    let (line, nodes) = env_points(e);
+    let (node, p) = line_graph(ui, id_salt, rect, &line, &nodes)?;
+    Some(env_drag(e, node, p))
+}
+
+/// Chevron of `size` centred at `c`: `dir` `-1` points left, `1` right, anything else down.
+pub fn draw_chevron(painter: &Painter, c: Pos2, size: f32, dir: i8, color: Color32) {
+    let pts = match dir {
+        -1 => vec![
+            Pos2::new(c.x - size * 0.55, c.y),
+            Pos2::new(c.x + size * 0.45, c.y - size * 0.65),
+            Pos2::new(c.x + size * 0.45, c.y + size * 0.65),
+        ],
+        1 => vec![
+            Pos2::new(c.x + size * 0.55, c.y),
+            Pos2::new(c.x - size * 0.45, c.y - size * 0.65),
+            Pos2::new(c.x - size * 0.45, c.y + size * 0.65),
+        ],
+        _ => vec![
+            Pos2::new(c.x, c.y + size * 0.5),
+            Pos2::new(c.x - size * 0.65, c.y - size * 0.4),
+            Pos2::new(c.x + size * 0.65, c.y - size * 0.4),
+        ],
+    };
+    painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
+}
+
+fn arc_points(center: Pos2, radius: f32, start: f32, end: f32, segments: usize) -> Vec<Pos2> {
+    let n = segments.max(2);
+    (0..=n)
+        .map(|i| {
+            let a = start + (i as f32 / n as f32) * (end - start);
+            Pos2::new(center.x + radius * a.cos(), center.y + radius * a.sin())
+        })
+        .collect()
+}
+
+/// Left x of each label in a justified ("space-between") row: the first starts at `left`, the last
+/// ends at `right`, and the gaps between neighbours are equal. A single label is centred.
+#[must_use]
+fn nav_positions(widths: &[f32], left: f32, right: f32) -> Vec<f32> {
+    match widths {
+        [] => Vec::new(),
+        [only] => vec![left + ((right - left) - only) * 0.5],
+        _ => {
+            let total: f32 = widths.iter().sum();
+            let gap = (right - left - total) / (widths.len() - 1) as f32;
+            let mut x = left;
+            widths
+                .iter()
+                .map(|w| {
+                    let at = x;
+                    x += w + gap;
+                    at
+                })
+                .collect()
+        }
+    }
+}
+
+/// The navigation line: `labels` spread edge to edge inside `margin` on each side, with a hairline
+/// on the top edge of `rect`. The active label is ink with an orange dot above it, the rest grey
+/// (ink while hovered). Returns `Some(index)` when a label other than `active` is clicked.
+///
+/// Each label's click area runs from the midpoint of the gap on its left to the midpoint of the gap
+/// on its right (the row's ends reach `rect`'s edges), so there are no dead zones.
+pub fn nav_line(ui: &mut egui::Ui, id_salt: &str, rect: Rect, labels: &[&str], active: usize, margin: f32) -> Option<usize> {
+    let painter = ui.painter().clone();
+    painter.line_segment([rect.left_top(), rect.right_top()], Stroke::new(1.0_f32, theme::HAIRLINE));
+    let font = font_mono(&painter, 9.0);
+    let widths: Vec<f32> = labels.iter().map(|label| spaced_width(&painter, &font, label, 2.0)).collect();
+    let xs = nav_positions(&widths, rect.left() + margin, rect.right() - margin);
+    let mut picked = None;
+    for (i, label) in labels.iter().enumerate() {
+        let (x, w) = (xs[i], widths[i]);
+        let lo = if i == 0 { rect.left() } else { (xs[i - 1] + widths[i - 1] + x) * 0.5 };
+        let hi = if i + 1 == labels.len() { rect.right() } else { (x + w + xs[i + 1]) * 0.5 };
+        let hit = Rect::from_min_max(Pos2::new(lo, rect.top() + 1.0), Pos2::new(hi, rect.bottom()));
+        let resp = ui.interact(hit, ui.id().with((id_salt, i)), Sense::click());
+        let is_active = i == active;
+        let color = if is_active || resp.hovered() { theme::INK } else { theme::INK_SEC };
+        let _ = spaced_label(&painter, Pos2::new(x, rect.top() + 26.0), Align2::LEFT_CENTER, label, 9.0, 2.0, color);
+        if is_active {
+            painter.circle_filled(Pos2::new(x + w * 0.5, rect.top() + 8.0), 2.5, theme::ACCENT);
+        }
+        if resp.clicked() && !is_active {
+            picked = Some(i);
+        }
+    }
+    picked
+}
+
+/// Patch list columns and rows: 4 × 16 cells per page.
+const PATCH_COLS: usize = 4;
+const PATCH_ROWS: usize = 16;
+/// Gap between one column's name and the next column's number.
+const PATCH_COL_GAP: f32 = 12.0;
+/// Gap between a patch number and its name.
+const PATCH_NUM_GAP: f32 = 8.0;
+
+/// A patch list: `entries` (number label, name) in 4 × 16 cells across `grid`, entry `k` in cell
+/// `k`. A `None` name draws a dash. `loaded` is the entry drawn in ACCENT; a hovered cell lights up
+/// with a faint background. Returns the hovered and the clicked entry index.
+pub fn patch_list(ui: &mut egui::Ui, id_salt: &str, grid: Rect, entries: &[(String, Option<String>)], loaded: Option<usize>) -> (Option<usize>, Option<usize>) {
+    let cell_w = grid.width() / PATCH_COLS as f32;
+    let cell_h = grid.height() / PATCH_ROWS as f32;
+    let painter = ui.painter().clone();
+    let num_font = font_mono(&painter, 11.0);
+    let name_font = theme::font_ui(&painter, 12.0);
+
+    let mut hovered = None;
+    let mut clicked = None;
+    for (k, (number, name)) in entries.iter().enumerate() {
+        let (row, col) = (k / PATCH_COLS, k % PATCH_COLS);
+        let cell = Rect::from_min_size(Pos2::new(grid.left() + col as f32 * cell_w, grid.top() + row as f32 * cell_h), Vec2::new(cell_w, cell_h));
+        let resp = ui.interact(cell, ui.id().with((id_salt, k)), Sense::click());
+        let is_loaded = loaded == Some(k);
+        if resp.hovered() {
+            hovered = Some(k);
+            painter.rect_filled(cell, CornerRadius::same(2), theme::with_alpha(theme::INK, 10));
+        }
+
+        let number_color = if is_loaded { theme::ACCENT } else { theme::INK_SEC };
+        painter.text(Pos2::new(cell.left(), cell.center().y), Align2::LEFT_CENTER, number, num_font.clone(), number_color);
+        let name_x = cell.left() + text_width(&painter, &num_font, number) + PATCH_NUM_GAP;
+        let (text, color) = match name {
+            Some(name) => {
+                let max_w = cell.right() - PATCH_COL_GAP - name_x;
+                let color = if is_loaded {
+                    theme::ACCENT
+                } else if resp.hovered() {
+                    theme::INK
+                } else {
+                    theme::INK_SEC
+                };
+                (ellipsize(&painter, &name_font, name, max_w), color)
+            }
+            None => ("—".to_owned(), theme::INK_MUTED),
+        };
+        painter.text(Pos2::new(name_x, cell.center().y), Align2::LEFT_CENTER, text, name_font.clone(), color);
+
+        if resp.clicked() {
+            clicked = Some(k);
+        }
+    }
+    (hovered, clicked)
+}
+
+/// `text` as it fits in `max_w` in `font`: cut short and ended with "…" when it is too wide.
+#[must_use]
+pub fn ellipsize(painter: &Painter, font: &FontId, text: &str, max_w: f32) -> String {
+    let width = |s: &str| text_width(painter, font, s);
+    if width(text) <= max_w {
+        return text.to_owned();
+    }
+    let mut shown = text.to_owned();
+    while !shown.is_empty() && width(&format!("{shown}…")) > max_w {
+        shown.pop();
+    }
+    format!("{shown}…")
+}
+
+/// The name at the largest size from `max` down to `min` that fits `max_w`; ellipsised if still too
+/// wide. Returns the text and the size.
+#[must_use]
+pub fn fit_name(painter: &Painter, text: &str, max_w: f32, max: f32, min: f32) -> (String, f32) {
+    let width = |s: &str, size: f32| text_width(painter, &font_ui_bold(painter, size), s);
+    let mut shown = text.to_owned();
+    let mut size = max;
+    if width(&shown, size) > max_w {
+        size = (max * max_w / width(&shown, max)).clamp(min, max);
+    }
+    if width(&shown, size) > max_w {
+        while !shown.is_empty() && width(&format!("{shown}…"), size) > max_w {
+            shown.pop();
+        }
+        shown.push('…');
+    }
+    (shown, size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env(a: u8, d: u8, s: u8, r: u8) -> EnvState {
+        EnvState { attack: a, decay: d, sustain: s, release: r }
+    }
+
+    /// The line starts at the bottom left and reaches the right edge at zero, whatever the times.
+    #[test]
+    fn the_envelope_line_spans_the_whole_well() {
+        for e in [env(0, 0, 0, 0), env(127, 127, 127, 127), env(14, 62, 94, 52), env(0, 127, 64, 0)] {
+            let (line, _) = env_points(e);
+            assert_eq!(line.first().copied(), Some(Pos2::ZERO));
+            assert_eq!(line.last().copied(), Some(Pos2::new(1.0, 0.0)), "{e:?}");
+        }
+    }
+
+    /// Short times still get a visible segment: the decay node never sits on the attack node.
+    #[test]
+    fn short_segments_keep_a_minimum_width() {
+        let (_, nodes) = env_points(env(0, 0, 127, 0));
+        assert!(nodes[1].x - nodes[0].x >= ENV_MIN_SEG - 1e-6, "decay node {:?} attack node {:?}", nodes[1], nodes[0]);
+        assert!(nodes[2].x - nodes[1].x >= ENV_HOLD - 1e-6, "release node sits after the plateau");
+    }
+
+    #[test]
+    fn nav_labels_justify_between_the_margins_with_equal_gaps() {
+        let xs = nav_positions(&[30.0, 50.0, 20.0], 24.0, 616.0);
+        assert!((xs[0] - 24.0).abs() < 1e-4, "first label starts at the left margin: {xs:?}");
+        assert!((xs[2] + 20.0 - 616.0).abs() < 1e-4, "last label ends at the right margin: {xs:?}");
+        let gap_a = xs[1] - (xs[0] + 30.0);
+        let gap_b = xs[2] - (xs[1] + 50.0);
+        assert!((gap_a - gap_b).abs() < 1e-4, "gaps differ: {gap_a} vs {gap_b}");
+    }
+
+    #[test]
+    fn a_single_nav_label_is_centred() {
+        let xs = nav_positions(&[40.0], 24.0, 616.0);
+        assert!((xs[0] - 300.0).abs() < 1e-4, "{xs:?}");
+    }
+
+    #[test]
+    fn nav_line_draws_headlessly_on_a_640_wide_rect() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::skin::fonts());
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                let rect = Rect::from_min_size(Pos2::new(0.0, 440.0), Vec2::new(640.0, 40.0));
+                assert_eq!(nav_line(ui, "test_nav", rect, &["HOME", "PATCHES", "OSC"], 0, 24.0), None);
+            });
+        });
+    }
+}

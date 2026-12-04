@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::time::Instant;
 
 use baseview::{
@@ -5,11 +6,14 @@ use baseview::{
     WindowScalePolicy,
 };
 use copypasta::ClipboardProvider;
-use egui::{pos2, vec2, Pos2, Rect, Rgba, ViewportCommand};
+use egui::{pos2, vec2, FullOutput, Pos2, Rect, Rgba, ViewportCommand};
 use keyboard_types::Modifiers;
 use raw_window_handle::HasRawWindowHandle;
 
 use crate::{renderer::Renderer, GraphicsConfig};
+
+/// The most passes a frame runs when a pass asks to be discarded (see `on_frame`).
+const MAX_PASSES: usize = 3;
 
 pub struct Queue<'a> {
     bg_color: &'a mut Rgba,
@@ -86,7 +90,12 @@ where
     viewport_id: egui::ViewportId,
     start_time: Instant,
     egui_input: egui::RawInput,
-    pointer_pos_in_points: Option<egui::Pos2>,
+    /// The pointer in native points (the window's own coordinates, before any zoom), or `None`
+    /// outside the window. Kept unzoomed: egui holds the positions it was given, and those go stale
+    /// when the zoom changes, so they are handed over again in the zoom they are at (see `on_frame`).
+    pointer_pos_logical: Option<Pos2>,
+    /// The zoom the pointer position last given to egui was expressed in.
+    pointer_zoom: f32,
     current_cursor_icon: baseview::MouseCursor,
 
     renderer: Renderer,
@@ -108,6 +117,11 @@ where
     U: FnMut(&egui::Context, &mut Queue, &mut State),
     U: 'static + Send,
 {
+    /// egui's zoom factor: the user code's scale of the whole UI over the display's own.
+    fn zoom(&self) -> f32 {
+        self.egui_ctx.zoom_factor()
+    }
+
     fn new<B>(
         window: &mut baseview::Window<'_>,
         open_settings: OpenSettings,
@@ -126,6 +140,11 @@ where
             panic!("gpu backend failed to initialize: \n {err}")
         });
         let egui_ctx = egui::Context::default();
+        // The pass limit of `on_frame`. egui's default (2) is below `MAX_PASSES`, and with it the
+        // last pass would see `will_discard()` and skip painting.
+        egui_ctx.options_mut(|options| {
+            options.max_passes = NonZeroUsize::new(MAX_PASSES).unwrap_or(NonZeroUsize::MIN);
+        });
 
         // Assume scale for now until there is an event with a new one.
         let pixels_per_point = match open_settings.scale_policy {
@@ -187,7 +206,8 @@ where
             viewport_id,
             start_time,
             egui_input,
-            pointer_pos_in_points: None,
+            pointer_pos_logical: None,
+            pointer_zoom: 1.0,
             current_cursor_icon: baseview::MouseCursor::Default,
 
             renderer,
@@ -275,6 +295,15 @@ where
         )
     }
 
+    /// The pointer in egui points at the current zoom, or `None` outside the window. Records the
+    /// zoom, so the next pass knows whether egui must be given the position again.
+    fn pointer_in_points(&mut self) -> Option<Pos2> {
+        let native = self.pointer_pos_logical?;
+        let zoom = self.zoom();
+        self.pointer_zoom = zoom;
+        Some(points_for(native, zoom))
+    }
+
     /// Update the pressed key modifiers when a mouse event has sent a new set of modifiers.
     fn update_modifiers(&mut self, modifiers: &Modifiers) {
         self.egui_input.modifiers.alt = !(*modifiers & Modifiers::ALT).is_empty();
@@ -295,29 +324,63 @@ where
         };
 
         self.egui_input.time = Some(self.start_time.elapsed().as_secs_f64());
-        self.egui_input.screen_rect = Some(calculate_screen_rect(
-            self.physical_size,
-            self.points_per_pixel,
-        ));
 
-        self.egui_ctx.begin_pass(self.egui_input.take());
+        // Like `egui::Context::run`: a pass whose layout is discarded (`request_discard`, e.g. when
+        // the user code changes the zoom or resizes the window) is run again, up to `MAX_PASSES`,
+        // and the outputs are merged so that only the last pass's shapes are painted. Each pass
+        // takes its screen from the physical size and zoom as they are at its start, so a resize
+        // made in one pass is laid out in the next.
+        let mut full_output = FullOutput::default();
+        for pass in 1..=MAX_PASSES {
+            // As `egui::Context::run` does before each pass (egui 0.31.1, context.rs): the passes
+            // completed so far are written to the viewport, so that `will_discard()` is false on the
+            // last pass allowed, and the requests of the previous pass are cleared.
+            let completed = pass - 1;
+            self.egui_ctx.output_mut(|output| {
+                output.num_completed_passes = completed;
+                output.request_discard_reasons.clear();
+            });
 
-        //let mut repaint_requested = false;
-        let mut queue = Queue::new(
-            &mut self.bg_color,
-            &mut self.close_requested,
-            &mut self.physical_size,
-        );
+            // The screen in points follows egui's zoom factor, as egui-winit's does: the user code
+            // zooms the whole UI with `Context::set_zoom_factor`.
+            // `egui_ctx` alone: `state` borrows `user_state` from `self`.
+            let zoom = self.egui_ctx.zoom_factor();
+            self.egui_input.screen_rect = Some(calculate_screen_rect(
+                self.physical_size,
+                self.points_per_pixel / zoom,
+            ));
 
-        (self.user_update)(&self.egui_ctx, &mut queue, state);
+            // egui keeps the last pointer position it was given, in the zoom it was given in. If the
+            // zoom has changed since, it is given again here, in this pass's points: otherwise a
+            // pointer held still is read at the old zoom and the grip's scale grows every pass.
+            if let Some(native) = self.pointer_pos_logical {
+                if pointer_needs_restating(self.pointer_zoom, zoom) {
+                    self.pointer_zoom = zoom;
+                    self.egui_input.events.push(egui::Event::PointerMoved(points_for(native, zoom)));
+                }
+            }
+
+            self.egui_ctx.begin_pass(self.egui_input.take());
+
+            let mut queue = Queue::new(
+                &mut self.bg_color,
+                &mut self.close_requested,
+                &mut self.physical_size,
+            );
+
+            (self.user_update)(&self.egui_ctx, &mut queue, state);
+
+            let pass_output = self.egui_ctx.end_pass();
+            let discard = pass_output.platform_output.requested_discard() && pass < MAX_PASSES;
+            full_output.append(pass_output);
+            if !discard {
+                break;
+            }
+        }
 
         if self.close_requested {
             window.close();
         }
-
-        // Prevent data from being allocated every frame by storing this
-        // in a member field.
-        let mut full_output = self.egui_ctx.end_pass();
 
         let Some(viewport_output) = full_output.viewport_output.get(&self.viewport_id) else {
             // The main window was closed by egui.
@@ -346,12 +409,13 @@ where
         };
 
         if do_repaint_now {
+            // The pixels per point of the last pass: the one its shapes were laid out at.
             self.renderer.render(
                 #[cfg(feature = "opengl")]
                 window,
                 self.bg_color,
                 self.physical_size,
-                self.pixels_per_point,
+                full_output.pixels_per_point,
                 &mut self.egui_ctx,
                 &mut full_output,
             );
@@ -416,14 +480,15 @@ where
                 } => {
                     self.update_modifiers(modifiers);
 
-                    let pos = pos2(position.x as f32, position.y as f32);
-                    self.pointer_pos_in_points = Some(pos);
-                    self.egui_input.events.push(egui::Event::PointerMoved(pos));
+                    self.pointer_pos_logical = Some(pos2(position.x as f32, position.y as f32));
+                    if let Some(pos) = self.pointer_in_points() {
+                        self.egui_input.events.push(egui::Event::PointerMoved(pos));
+                    }
                 }
                 baseview::MouseEvent::ButtonPressed { button, modifiers } => {
                     self.update_modifiers(modifiers);
 
-                    if let Some(pos) = self.pointer_pos_in_points {
+                    if let Some(pos) = self.pointer_in_points() {
                         if let Some(button) = crate::translate::translate_mouse_button(*button) {
                             self.egui_input.events.push(egui::Event::PointerButton {
                                 pos,
@@ -437,7 +502,7 @@ where
                 baseview::MouseEvent::ButtonReleased { button, modifiers } => {
                     self.update_modifiers(modifiers);
 
-                    if let Some(pos) = self.pointer_pos_in_points {
+                    if let Some(pos) = self.pointer_in_points() {
                         if let Some(button) = crate::translate::translate_mouse_button(*button) {
                             self.egui_input.events.push(egui::Event::PointerButton {
                                 pos,
@@ -462,7 +527,7 @@ where
 
                         baseview::ScrollDelta::Pixels { x, y } => (
                             egui::MouseWheelUnit::Point,
-                            egui::vec2(*x, *y) * self.points_per_pixel,
+                            egui::vec2(*x, *y) * self.points_per_pixel / self.zoom(),
                         ),
                     };
 
@@ -481,7 +546,7 @@ where
                     });
                 }
                 baseview::MouseEvent::CursorLeft => {
-                    self.pointer_pos_in_points = None;
+                    self.pointer_pos_logical = None;
                     self.egui_input.events.push(egui::Event::PointerGone);
                 }
                 _ => {}
@@ -562,8 +627,10 @@ where
 
                     self.physical_size = window_info.physical_size();
 
-                    let screen_rect =
-                        calculate_screen_rect(self.physical_size, self.points_per_pixel);
+                    let screen_rect = calculate_screen_rect(
+                        self.physical_size,
+                        self.points_per_pixel / self.zoom(),
+                    );
 
                     self.egui_input.screen_rect = Some(screen_rect);
 
@@ -637,4 +704,64 @@ fn calculate_screen_rect(physical_size: PhySize, points_per_pixel: f32) -> Rect 
         physical_size.height as f32 * points_per_pixel,
     );
     Rect::from_min_size(Pos2::new(0f32, 0f32), vec2(logical_size.0, logical_size.1))
+}
+
+/// The pointer's position in egui points at `zoom`, from its position in native points.
+fn points_for(native: Pos2, zoom: f32) -> Pos2 {
+    native / zoom
+}
+
+/// Whether a pointer position last given to egui at `reported_zoom` must be given again at `zoom`.
+fn pointer_needs_restating(reported_zoom: f32, zoom: f32) -> bool {
+    (reported_zoom - zoom).abs() > 1e-6
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pointer_is_in_the_points_of_the_zoom_it_is_at() {
+        let native = pos2(800.0, 600.0);
+        assert_eq!(points_for(native, 1.0), native);
+        let at_125 = points_for(native, 1.25);
+        assert!((at_125.x - 640.0).abs() < 1e-4 && (at_125.y - 480.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_pointer_is_given_again_only_when_the_zoom_changed() {
+        assert!(!pointer_needs_restating(1.25, 1.25));
+        assert!(pointer_needs_restating(1.0, 1.25));
+        assert!(pointer_needs_restating(1.25, 1.0));
+    }
+
+    /// The grip's scale for a pointer at `position` (egui points) in a pass at `zoom`: the pointer's
+    /// native position over a design of 640 x 480 (as `window_scale` takes it).
+    fn grip_scale(position: Pos2, zoom: f32) -> f32 {
+        let native = position * zoom;
+        f32::midpoint(native.x / 640.0, native.y / 480.0)
+    }
+
+    #[test]
+    fn a_held_pointer_keeps_the_grip_scale_when_the_zoom_changes() {
+        // The pointer rests at native (800, 600): a 1.25 scale at zoom 1.0.
+        let native = pos2(800.0, 600.0);
+        let stale = points_for(native, 1.0);
+        assert!((grip_scale(stale, 1.0) - 1.25).abs() < 1e-5);
+        // Zoom 1.0 -> 1.25 with the pointer given again: the scale stays 1.25 pass after pass.
+        let mut zoom = 1.0_f32;
+        let mut reported = 1.0_f32;
+        let mut position = stale;
+        for next in [1.25_f32, 1.25, 1.25] {
+            if pointer_needs_restating(reported, next) {
+                position = points_for(native, next);
+                reported = next;
+            }
+            zoom = next;
+            assert!((grip_scale(position, zoom) - 1.25).abs() < 1e-5);
+        }
+        assert!((zoom - 1.25).abs() < 1e-6);
+        // Without the restatement the same held pointer would be read at the old zoom: 1.25 * 1.25.
+        assert!((grip_scale(stale, 1.25) - 1.5625).abs() < 1e-5);
+    }
 }

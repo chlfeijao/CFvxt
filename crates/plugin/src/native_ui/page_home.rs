@@ -1,0 +1,497 @@
+//! `HOME` page: the patch number in big numerals with prev/next, the name and category, the signal
+//! path as hairline nodes (each one opens its page) and the eight E1–E8 controls as value rings.
+//!
+//! E1–E8 edit the same parameters and send the same `SysEx` as the badges 1–8 on the old PLAY page:
+//! E1/E2 and E3/E4 are the first two knobs of OSC 1 and OSC 2, E5/E6 and E7/E8 the two primary
+//! macro parameters of COSM 1 and COSM 2 (see [`ENCODERS`]).
+
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    reason = "HOME layout arithmetic on bounded 592-point content geometry"
+)]
+
+use nih_plug_egui::egui::{self, Align2, Color32, Pos2, Rect, Sense, Shape, Stroke, Vec2};
+use vxt_engine::synth_state::{
+    ANALOG_WAVES, CATEGORIES, CHORUS_TYPES, COSM_TYPES, MFX_TYPES, MOD_TYPES, OscState, REVERB_TYPES, SynthCatalog, addr_cosm,
+    addr_zone, dt1_biased, dt1_nib4_biased, dt1_u7,
+};
+
+use super::kit::{self, RingSize, RingSpec};
+use super::page_filter::TB_RESONANCE_DEFAULT;
+use super::theme::{self, font_mono, font_ui_bold};
+use super::{CosmSel, NativeAction, NativeUiState, OscSel, Page};
+
+/// One of the eight E1–E8 controls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Encoder {
+    /// First knob of an oscillator: TIME for PCM, PW / MOD for analog.
+    OscFirst { osc2: bool },
+    /// Second knob of an oscillator: FORMANT for PCM, FAT for analog.
+    OscSecond { osc2: bool },
+    /// Primary macro parameter `slot` (0 or 1) of a COSM block.
+    Cosm { cosm2: bool, slot: usize },
+}
+
+/// E1..E8 in order: OSC 1 (TIME/PW, FORMANT/FAT), OSC 2, COSM 1 (two), COSM 2 (two).
+pub(crate) const ENCODERS: [Encoder; 8] = [
+    Encoder::OscFirst { osc2: false },
+    Encoder::OscSecond { osc2: false },
+    Encoder::OscFirst { osc2: true },
+    Encoder::OscSecond { osc2: true },
+    Encoder::Cosm { cosm2: false, slot: 0 },
+    Encoder::Cosm { cosm2: false, slot: 1 },
+    Encoder::Cosm { cosm2: true, slot: 0 },
+    Encoder::Cosm { cosm2: true, slot: 1 },
+];
+
+/// What an encoder currently shows: its group, caption, value and range.
+pub(crate) struct EncoderView {
+    pub group: &'static str,
+    pub label: &'static str,
+    pub value: i32,
+    pub min: i32,
+    pub max: i32,
+    pub default: i32,
+    pub signed: bool,
+}
+
+/// Primary 2 macro parameter slots `(idx, label, min, max, default)` for a given COSM type.
+pub(crate) fn cosm_primary_pair(cosm_type: u8) -> [(usize, &'static str, i32, i32, i32); 2] {
+    match cosm_type {
+        // TVF (10): Param 5 (idx 4) = Cutoff, Param 2 (idx 1) = Resonance
+        // TVF (10) / Dynamic TVF (11) / TB Filter (16): cutoff and resonance
+        10 | 11 => [(4, "CUTOFF", 0, 127, 64), (1, "RESO", 0, 127, 0)],
+        16 => [(0, "CUTOFF", 0, 127, 64), (1, "RESO", 0, 127, TB_RESONANCE_DEFAULT)],
+        // Dual Filter (9)
+        9 => [(1, "FILTER 1", 0, 127, 64), (5, "FILTER 2", 0, 127, 64)],
+        // Overdrive / Dist (1)
+        1 => [(0, "DRIVE", 0, 127, 40), (1, "TONE", 0, 127, 64)],
+        // Compressor (12) / Limiter (13)
+        12 | 13 => [(0, "ATTACK", 0, 127, 20), (1, "SUSTAIN", 0, 127, 64)],
+        // Comb / Resonator / SBF / Lo-Fi / Freq Shifter / Amp / Speaker / WaveShape
+        _ => [(0, "PARAM 1", 0, 127, 64), (1, "PARAM 2", 0, 127, 64)],
+    }
+}
+
+fn osc_group(osc2: bool) -> &'static str {
+    if osc2 { "OSC 2" } else { "OSC 1" }
+}
+
+fn cosm_group(cosm2: bool) -> &'static str {
+    if cosm2 { "COSM 2" } else { "COSM 1" }
+}
+
+/// Current label, value and range of an encoder in the active zone.
+pub(crate) fn view(state: &NativeUiState, enc: Encoder) -> EncoderView {
+    let z = &state.local.zones[usize::from(state.active_zone)];
+    match enc {
+        Encoder::OscFirst { osc2 } => {
+            let osc = if osc2 { z.osc2 } else { z.osc1 };
+            let (label, value) = if osc.osc_type == 1 {
+                ("TIME", i32::from(osc.time))
+            } else {
+                ("PW / MOD", i32::from(osc.pw))
+            };
+            EncoderView { group: osc_group(osc2), label, value, min: -63, max: 63, default: 0, signed: true }
+        }
+        Encoder::OscSecond { osc2 } => {
+            let osc = if osc2 { z.osc2 } else { z.osc1 };
+            if osc.osc_type == 1 {
+                EncoderView { group: osc_group(osc2), label: "FORMANT", value: i32::from(osc.formant), min: -63, max: 63, default: 0, signed: true }
+            } else {
+                EncoderView { group: osc_group(osc2), label: "FAT", value: i32::from(osc.fat), min: 0, max: 127, default: 0, signed: false }
+            }
+        }
+        Encoder::Cosm { cosm2, slot } => {
+            let cosm = if cosm2 { z.cosm2 } else { z.cosm1 };
+            let (pidx, label, min, max, default) = cosm_primary_pair(cosm.cosm_type)[slot];
+            EncoderView {
+                group: cosm_group(cosm2),
+                label,
+                value: i32::from(cosm.params[pidx]),
+                min,
+                max,
+                default,
+                signed: min < 0,
+            }
+        }
+    }
+}
+
+/// Write an encoder's new value into the active zone (optimistic local copy) and return the
+/// Roland `SysEx` `DT1` bytes for it.
+pub(crate) fn write(state: &mut NativeUiState, enc: Encoder, v: i32) -> Vec<u8> {
+    let z_idx = state.active_zone;
+    let zi = usize::from(z_idx);
+    match enc {
+        Encoder::OscFirst { osc2 } => {
+            let dd: u8 = if osc2 { 0x34 } else { 0x00 };
+            let osc = if osc2 { &mut state.local.zones[zi].osc2 } else { &mut state.local.zones[zi].osc1 };
+            if osc.osc_type == 1 {
+                osc.time = v as i8;
+                dt1_biased(addr_zone(z_idx, 0x34 + dd), v, 64)
+            } else {
+                osc.pw = v as i8;
+                dt1_biased(addr_zone(z_idx, 0x20 + dd), v, 64)
+            }
+        }
+        Encoder::OscSecond { osc2 } => {
+            let dd: u8 = if osc2 { 0x34 } else { 0x00 };
+            let osc = if osc2 { &mut state.local.zones[zi].osc2 } else { &mut state.local.zones[zi].osc1 };
+            if osc.osc_type == 1 {
+                osc.formant = v as i8;
+                dt1_biased(addr_zone(z_idx, 0x39 + dd), v, 64)
+            } else {
+                osc.fat = v as u8;
+                dt1_u7(addr_zone(z_idx, 0x24 + dd), v as u8)
+            }
+        }
+        Encoder::Cosm { cosm2, slot } => {
+            let cosm_type = if cosm2 { state.local.zones[zi].cosm2.cosm_type } else { state.local.zones[zi].cosm1.cosm_type };
+            let (pidx, ..) = cosm_primary_pair(cosm_type)[slot];
+            let cosm = if cosm2 { &mut state.local.zones[zi].cosm2 } else { &mut state.local.zones[zi].cosm1 };
+            cosm.params[pidx] = v as i16;
+            dt1_nib4_biased(addr_cosm(z_idx, cosm2, 0x02 + (pidx as u8) * 4), v)
+        }
+    }
+}
+
+/// Apply an encoder change: update the local state and emit its `SysEx` (deduplicated by `emit`).
+pub(crate) fn apply(state: &mut NativeUiState, actions: &mut Vec<NativeAction>, enc: Encoder, v: i32) {
+    let bytes = write(state, enc, v);
+    state.emit(actions, bytes);
+}
+
+/// Where a signal-path node leads.
+#[derive(Clone, Copy)]
+enum Hop {
+    Osc(OscSel),
+    Filter(CosmSel),
+    Amp,
+    Fx,
+}
+
+/// Draw the HOME page inside `rect` (the 592 × 416 content area between the status and nav lines).
+#[allow(clippy::too_many_lines, reason = "one screen: number, signal path and E1-E8 rings laid out in order")]
+pub fn draw(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    state: &mut NativeUiState,
+    catalog: Option<&SynthCatalog>,
+    actions: &mut Vec<NativeAction>,
+) {
+    let left = rect.left();
+    let top = rect.top();
+    let right = rect.right();
+
+    // 1. Patch number in big numerals between thin chevrons, the name beside it
+    let num_cy = top + 60.0;
+    let num_text = format!("{:03}", state.local.patch_num + 1);
+    let num_font = font_mono(ui.painter(), 96.0);
+    let num_w = kit::text_width(ui.painter(), &num_font, &num_text);
+    let num_x = left + 40.0;
+    let num_r = Rect::from_min_size(Pos2::new(num_x, num_cy - 52.0), Vec2::new(num_w, 104.0));
+    let prev_r = Rect::from_min_size(Pos2::new(left, num_cy - 24.0), Vec2::new(32.0, 48.0));
+    let next_r = Rect::from_min_size(Pos2::new(num_r.right() + 8.0, num_cy - 24.0), Vec2::new(32.0, 48.0));
+
+    for (r, dir, delta, id) in [(prev_r, -1i8, -1i32, "home_prev"), (next_r, 1i8, 1i32, "home_next")] {
+        let resp = ui.interact(r, ui.id().with(id), Sense::click());
+        let col = if resp.hovered() { theme::INK } else { theme::INK_SEC };
+        draw_thin_chevron(ui.painter(), r.center(), dir, col);
+        if resp.clicked() {
+            step_patch(state, actions, catalog, delta);
+        }
+    }
+
+    ui.painter().text(Pos2::new(num_x, num_cy), Align2::LEFT_CENTER, &num_text, num_font, theme::INK);
+    let num_resp = ui.interact(num_r, ui.id().with("home_num"), Sense::hover());
+
+    // The name column sits on the 8 px grid, right of the largest (3-digit) number and its chevrons.
+    let name_x = left + 272.0;
+    let name_r = Rect::from_min_max(Pos2::new(name_x, top + 24.0), Pos2::new(right, top + 92.0));
+    let name_resp = ui.interact(name_r, ui.id().with("home_name"), Sense::click());
+    let title = if state.local.patch_name.is_empty() { "Init Patch".to_owned() } else { state.local.patch_name.clone() };
+    let painter = ui.painter();
+    // Long names shrink to 18 pt at the least, then end in an ellipsis: never clipped mid-glyph.
+    let (title, name_size) = kit::fit_name(painter, &title, name_r.width(), 28.0, 18.0);
+    painter.text(
+        Pos2::new(name_x, top + 40.0),
+        Align2::LEFT_CENTER,
+        &title,
+        font_ui_bold(painter, name_size),
+        if name_resp.hovered() { theme::INK_SEC } else { theme::INK },
+    );
+    let category = CATEGORIES.get(usize::from(state.local.category)).copied().unwrap_or("Patch").to_uppercase();
+    let _ = kit::spaced_label(painter, Pos2::new(name_x, top + 72.0), Align2::LEFT_CENTER, &category, 8.0, 1.6, theme::INK_SEC);
+
+    if name_resp.clicked() {
+        state.page = Page::Patches;
+        state.picker = None;
+    }
+    if num_resp.hovered() || name_resp.hovered() {
+        let scroll = ui.input_mut(|i| {
+            let s = i.smooth_scroll_delta.y;
+            if s.abs() > 0.01 {
+                i.smooth_scroll_delta.y = 0.0;
+            }
+            s
+        });
+        if scroll.abs() > 0.5 {
+            step_patch(state, actions, catalog, if scroll > 0.0 { 1 } else { -1 });
+        }
+    }
+
+    // 2. Signal path, centred in the band between the header and the E1–E8 rings. Under each node the
+    // module's current type in tiny grey caps (muted when the module is off). OSC 1 and OSC 2 are
+    // stacked in the first column.
+    let divider_y = rect.bottom() - RingSize::Large.slot_height() - 52.0;
+    let band_top = top + 112.0;
+    let band_bot = divider_y - 12.0;
+    let y_c = (band_top + band_bot) * 0.5 - 14.0;
+    let col_w = (right - left) / 6.0;
+    let col_x = |i: usize| left + col_w * (i as f32 + 0.5);
+    let z = state.local.zones[usize::from(state.active_zone)];
+    let fx_on = state.local.mfx_sw || state.local.cho_sw || state.local.rev_sw;
+    ui.painter().line_segment([Pos2::new(col_x(0), y_c), Pos2::new(col_x(5), y_c)], Stroke::new(1.0_f32, theme::HAIRLINE));
+
+    let mut hop: Option<Hop> = None;
+    let osc_cy = [y_c - 26.0, y_c + 26.0];
+    let osc_text_x = col_x(0) + 24.0;
+    let osc_caption_w = col_x(1) - osc_text_x - 6.0;
+    let osc_hit = |cy: f32| Rect::from_min_max(Pos2::new(col_x(0) - 14.0, cy - 14.0), Pos2::new(col_x(0) + 90.0, cy + 16.0));
+    for (i, (id, label, osc, sel)) in [("osc1", "OSC 1", z.osc1, OscSel::One), ("osc2", "OSC 2", z.osc2, OscSel::Two)].into_iter().enumerate() {
+        let cy = osc_cy[i];
+        if path_node(ui, id, Pos2::new(col_x(0), cy), label, Pos2::new(osc_text_x, cy - 6.0), Align2::LEFT_CENTER, osc.sw, osc_hit(cy)) {
+            hop = Some(Hop::Osc(sel));
+        }
+        let text = osc_type_name(&osc, catalog);
+        module_caption(ui.painter(), Pos2::new(osc_text_x, cy + 9.0), Align2::LEFT_CENTER, &text, osc_caption_w, osc.sw);
+    }
+
+    let single = |i: usize| {
+        let c = Pos2::new(col_x(i), y_c);
+        let hit = Rect::from_min_max(Pos2::new(c.x - 40.0, c.y - 16.0), Pos2::new(c.x + 40.0, c.y + 50.0));
+        (c, hit, Pos2::new(c.x, c.y + 25.0), Pos2::new(c.x, c.y + 39.0))
+    };
+    let caption_w = col_w - 8.0;
+    let (c, hit, lp, cp) = single(1);
+    if path_node(ui, "mod", c, "MOD", lp, Align2::CENTER_CENTER, z.mod_sw, hit) {
+        hop = Some(Hop::Osc(OscSel::Mod));
+    }
+    let mod_name = MOD_TYPES.get(usize::from(z.mod_type)).copied().unwrap_or("MOD");
+    module_caption(ui.painter(), cp, Align2::CENTER_CENTER, mod_name, caption_w, z.mod_sw);
+
+    let (c, hit, lp, cp) = single(2);
+    if path_node(ui, "cosm1", c, "COSM 1", lp, Align2::CENTER_CENTER, z.cosm1.sw, hit) {
+        hop = Some(Hop::Filter(CosmSel::One));
+    }
+    module_caption(ui.painter(), cp, Align2::CENTER_CENTER, cosm_name(z.cosm1.cosm_type), caption_w, z.cosm1.sw);
+
+    let (c, hit, lp, cp) = single(3);
+    if path_node(ui, "cosm2", c, "COSM 2", lp, Align2::CENTER_CENTER, z.cosm2.sw, hit) {
+        hop = Some(Hop::Filter(CosmSel::Two));
+    }
+    module_caption(ui.painter(), cp, Align2::CENTER_CENTER, cosm_name(z.cosm2.cosm_type), caption_w, z.cosm2.sw);
+
+    let (c, hit, lp, cp) = single(4);
+    if path_node(ui, "amp", c, "AMP", lp, Align2::CENTER_CENTER, z.tva_sw, hit) {
+        hop = Some(Hop::Amp);
+    }
+    module_caption(ui.painter(), cp, Align2::CENTER_CENTER, "TVA", caption_w, z.tva_sw);
+
+    let (c, hit, lp, cp) = single(5);
+    if path_node(ui, "fx", c, "FX", lp, Align2::CENTER_CENTER, fx_on, hit) {
+        hop = Some(Hop::Fx);
+    }
+    module_caption(ui.painter(), cp, Align2::CENTER_CENTER, &fx_names(&state.local), caption_w, fx_on);
+
+    if let Some(h) = hop {
+        state.picker = None;
+        match h {
+            Hop::Osc(sel) => {
+                state.page = Page::Osc;
+                state.osc_sel = sel;
+            }
+            Hop::Filter(sel) => {
+                state.page = Page::Filter;
+                state.cosm_sel = sel;
+            }
+            Hop::Amp => state.page = Page::Amp,
+            Hop::Fx => state.page = Page::Fx,
+        }
+    }
+
+    // 3. E1–E8 as value rings along the bottom, under a hairline
+    ui.painter().line_segment([Pos2::new(left, divider_y), Pos2::new(right, divider_y)], Stroke::new(1.0_f32, theme::HAIRLINE));
+    let slot_w = (right - left) / 8.0;
+    let ring_top = rect.bottom() - RingSize::Large.slot_height() - 16.0;
+    for (i, &enc) in ENCODERS.iter().enumerate() {
+        let v = view(state, enc);
+        let cx = left + slot_w * (i as f32 + 0.5);
+        let slot = Rect::from_min_size(Pos2::new(left + slot_w * i as f32, ring_top), Vec2::new(slot_w, RingSize::Large.slot_height()));
+        let tag = format!("E{} {}", i + 1, v.group);
+        let _ = kit::spaced_label(ui.painter(), Pos2::new(cx, ring_top - 14.0), Align2::CENTER_CENTER, &tag, 7.5, 1.0, theme::INK_SEC);
+        let spec = RingSpec { label: v.label, value: v.value, min: v.min, max: v.max, default: v.default, signed: v.signed };
+        if let Some(nv) = kit::value_ring(ui, &format!("home_e{}", i + 1), slot, RingSize::Large, &spec) {
+            apply(state, actions, enc, nv);
+        }
+    }
+}
+
+/// Tiny caption size and tracking for the module names under the signal path.
+const CAPTION_SIZE: f32 = 7.0;
+const CAPTION_SPACING: f32 = 0.6;
+
+/// Name of the oscillator's current source: the analog wave, the PCM wave or "EXT IN".
+fn osc_type_name(osc: &OscState, catalog: Option<&SynthCatalog>) -> String {
+    match osc.osc_type {
+        0 => ANALOG_WAVES.get(usize::from(osc.ana_wave)).copied().unwrap_or("SAW").to_owned(),
+        1 if osc.wave_num == 0 => "OFF".to_owned(),
+        1 => catalog
+            .and_then(|c| c.waves.iter().find(|w| w.index == osc.wave_num))
+            .map_or_else(|| format!("WAVE {:03}", osc.wave_num), |w| w.name.clone()),
+        _ => "EXT IN".to_owned(),
+    }
+    .to_uppercase()
+}
+
+fn cosm_name(cosm_type: u8) -> &'static str {
+    COSM_TYPES.get(usize::from(cosm_type)).copied().unwrap_or("THROUGH")
+}
+
+/// Names of the effects that are on, joined by a dot; `OFF` when none is.
+fn fx_names(local: &vxt_engine::synth_state::SynthState) -> String {
+    let mut names: Vec<&str> = Vec::new();
+    if local.mfx_sw {
+        names.push(MFX_TYPES.get(usize::from(local.mfx_type)).copied().unwrap_or("MFX"));
+    }
+    if local.cho_sw {
+        names.push(CHORUS_TYPES.get(usize::from(local.cho_type)).copied().unwrap_or("CHORUS"));
+    }
+    if local.rev_sw {
+        names.push(REVERB_TYPES.get(usize::from(local.rev_type)).copied().unwrap_or("REVERB"));
+    }
+    if names.is_empty() { "OFF".to_owned() } else { names.join(" · ").to_uppercase() }
+}
+
+/// Shrink `text` to fit `max_w` at the caption size, ending in an ellipsis when it still does not.
+fn fit_caps(painter: &egui::Painter, text: &str, max_w: f32) -> String {
+    let font = font_mono(painter, CAPTION_SIZE);
+    let width = |s: &str| kit::text_width(painter, &font, s) + CAPTION_SPACING * s.chars().count().saturating_sub(1) as f32;
+    if width(text) <= max_w {
+        return text.to_owned();
+    }
+    let mut chars: Vec<char> = text.chars().collect();
+    while !chars.is_empty() {
+        chars.pop();
+        let candidate: String = chars.iter().collect::<String>() + "…";
+        if width(&candidate) <= max_w {
+            return candidate;
+        }
+    }
+    "…".to_owned()
+}
+
+/// Tiny grey caption under a signal path node: the module's current type. Muted when it is off.
+fn module_caption(painter: &egui::Painter, pos: Pos2, align: Align2, text: &str, max_w: f32, on: bool) {
+    let shown = fit_caps(painter, &text.to_uppercase(), max_w);
+    let color = if on { theme::INK_SEC } else { theme::INK_MUTED };
+    let _ = kit::spaced_label(painter, pos, align, &shown, CAPTION_SIZE, CAPTION_SPACING, color);
+}
+
+fn step_patch(state: &mut NativeUiState, actions: &mut Vec<NativeAction>, catalog: Option<&SynthCatalog>, delta: i32) {
+    let next = (i32::from(state.local.patch_num) + delta).rem_euclid(512) as u16;
+    state.select_patch(actions, next, catalog);
+}
+
+/// Hairline circle with a label. On: white ring with a dot and white caption. Off: muted.
+/// Returns `true` when clicked.
+#[allow(clippy::too_many_arguments, reason = "explicit node geometry and state")]
+fn path_node(
+    ui: &mut egui::Ui,
+    id: &str,
+    center: Pos2,
+    label: &str,
+    label_pos: Pos2,
+    label_align: Align2,
+    on: bool,
+    hit: Rect,
+) -> bool {
+    let resp = ui.interact(hit, ui.id().with(("home_path", id)), Sense::click());
+    let hot = resp.hovered();
+    let painter = ui.painter();
+    painter.circle_filled(center, 13.0, theme::VOID);
+    let ring: Color32 = if on {
+        theme::INK
+    } else if hot {
+        theme::INK_SEC
+    } else {
+        theme::HAIRLINE_HI
+    };
+    painter.circle_stroke(center, 13.0, Stroke::new(1.0_f32, ring));
+    if on {
+        painter.circle_filled(center, 3.0, theme::INK);
+    }
+    let caption = if on {
+        theme::INK
+    } else if hot {
+        theme::INK_SEC
+    } else {
+        theme::INK_MUTED
+    };
+    let _ = kit::spaced_label(painter, label_pos, label_align, label, 8.0, 1.4, caption);
+    resp.clicked()
+}
+
+/// Thin two-stroke chevron (`dir`: `-1` left, `1` right) centred at `c`.
+fn draw_thin_chevron(painter: &egui::Painter, c: Pos2, dir: i8, color: Color32) {
+    let s = 6.0_f32;
+    let d = if dir < 0 { 1.0 } else { -1.0 };
+    let pts = vec![
+        Pos2::new(c.x + d * s * 0.5, c.y - s),
+        Pos2::new(c.x - d * s * 0.5, c.y),
+        Pos2::new(c.x + d * s * 0.5, c.y + s),
+    ];
+    painter.add(Shape::line(pts, Stroke::new(1.2_f32, color)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each E control writes the same parameter address and value encoding the PLAY page used.
+    #[test]
+    fn e_controls_send_the_same_sysex_as_the_old_play_badges() {
+        let mut st = NativeUiState::default();
+        st.local.zones[0].osc1.osc_type = 1; // PCM: E1 TIME, E2 FORMANT
+        st.local.zones[0].osc2.osc_type = 0; // analog: E3 PW / MOD, E4 FAT
+
+        assert_eq!(write(&mut st, ENCODERS[0], 12), dt1_biased(addr_zone(0, 0x34), 12, 64));
+        assert_eq!(write(&mut st, ENCODERS[1], -5), dt1_biased(addr_zone(0, 0x39), -5, 64));
+        assert_eq!(write(&mut st, ENCODERS[2], 7), dt1_biased(addr_zone(0, 0x20 + 0x34), 7, 64));
+        assert_eq!(write(&mut st, ENCODERS[3], 90), dt1_u7(addr_zone(0, 0x24 + 0x34), 90));
+        assert_eq!(write(&mut st, ENCODERS[4], 33), dt1_nib4_biased(addr_cosm(0, false, 0x02), 33));
+        assert_eq!(write(&mut st, ENCODERS[5], 44), dt1_nib4_biased(addr_cosm(0, false, 0x06), 44));
+        assert_eq!(write(&mut st, ENCODERS[6], 55), dt1_nib4_biased(addr_cosm(0, true, 0x02), 55));
+        assert_eq!(write(&mut st, ENCODERS[7], 66), dt1_nib4_biased(addr_cosm(0, true, 0x06), 66));
+
+        assert_eq!(st.local.zones[0].osc1.time, 12);
+        assert_eq!(st.local.zones[0].osc1.formant, -5);
+        assert_eq!(st.local.zones[0].osc2.pw, 7);
+        assert_eq!(st.local.zones[0].osc2.fat, 90);
+    }
+
+    #[test]
+    fn encoder_views_follow_the_oscillator_type() {
+        let mut st = NativeUiState::default();
+        st.local.zones[0].osc1.osc_type = 1;
+        assert_eq!(view(&st, ENCODERS[0]).label, "TIME");
+        assert_eq!(view(&st, ENCODERS[1]).label, "FORMANT");
+        st.local.zones[0].osc1.osc_type = 0;
+        assert_eq!(view(&st, ENCODERS[0]).label, "PW / MOD");
+        assert_eq!(view(&st, ENCODERS[1]).label, "FAT");
+        assert!(!view(&st, ENCODERS[1]).signed);
+    }
+}

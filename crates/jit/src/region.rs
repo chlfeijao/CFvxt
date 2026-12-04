@@ -25,7 +25,7 @@ use sh4::decode::{Op, decode};
 
 use crate::Key;
 use crate::codegen::{key_after, may_chain_after};
-use crate::discover::{StepInfo, discover};
+use crate::discover::{StepInfo, discover_with_stops};
 use crate::inline::branch_target;
 
 /// Most units in one region.
@@ -116,13 +116,19 @@ impl Region {
     /// The region formed from the block at `pc` under `key`, or `None` when fewer than two units
     /// are reachable (a block already covers that case).
     pub fn form<B: Bus>(bus: &mut B, pc: u32, key: Key) -> Option<Self> {
+        Self::form_with_stops(bus, pc, key, &[])
+    }
+
+    /// Like [`Region::form`], but never inlines a non-entry unit at any PC in `stops` (so control
+    /// always exits to the host dispatcher before entering those PCs).
+    pub fn form_with_stops<B: Bus>(bus: &mut B, pc: u32, key: Key, stops: &[u32]) -> Option<Self> {
         let mut region = Self { units: Vec::new(), index: HashMap::new(), returns: Vec::new() };
         let mut total = 0;
-        region.add(bus, pc, key, &mut total)?;
+        region.add(bus, pc, key, stops, &mut total)?;
         let mut next = 0;
         while next < region.units.len() {
             for (succ_pc, succ_key) in region.successors(next) {
-                region.add(bus, succ_pc, succ_key, &mut total);
+                region.add(bus, succ_pc, succ_key, stops, &mut total);
             }
             next += 1;
         }
@@ -173,14 +179,17 @@ impl Region {
 
     /// Add the unit at `pc` under `key` if it is new and fits the bounds. Returns its index, or
     /// `None` when it is not in the region.
-    fn add<B: Bus>(&mut self, bus: &mut B, pc: u32, key: Key, total: &mut usize) -> Option<usize> {
+    fn add<B: Bus>(&mut self, bus: &mut B, pc: u32, key: Key, stops: &[u32], total: &mut usize) -> Option<usize> {
+        if !self.units.is_empty() && stops.contains(&pc) {
+            return None;
+        }
         if let Some(&u) = self.index.get(&(pc, key)) {
             return Some(u);
         }
         if self.units.len() >= MAX_REGION_UNITS {
             return None;
         }
-        let steps = discover(bus, pc, key);
+        let steps = discover_with_stops(bus, pc, key, stops);
         if steps.is_empty() || *total + steps.len() > MAX_REGION_STEPS {
             return None;
         }

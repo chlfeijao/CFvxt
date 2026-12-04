@@ -35,16 +35,24 @@ pub const SAMPLE_RATE: u64 = 44_100;
 // * core 0 stores its outputs at 0x90..0x9e and 0xa0..0xae (even).
 // Writing the inputs anywhere in 0xf0..0xfe overwrites core 1's returns, which removes the
 // effects: an earlier layout did that and produced mono, effect-free output.
-/// GRAM outputs read each frame, in DMA slot order (slot `j` of the ch0 window is `OUTPUT_TAPS[j]`):
-/// core 0's output stores at the even offsets 0xa0..0xae.
+/// GRAM outputs read each frame for the stereo DAC capture (`0xa0` = Main L, `0xa2` = Main R):
+/// core 0's output stores at the even offsets `0xa0..0xae`.
 pub const OUTPUT_TAPS: [u8; 8] = [0xa0, 0xa2, 0xa4, 0xa6, 0xa8, 0xaa, 0xac, 0xae];
+/// GRAM outputs read each frame for the DMA ch0 return bus back to the SH-4 (used for external
+/// audio input routing to `ExtIn`, sampling, and VC-2 Vocal Designer): core 0 stores these at
+/// `0x90..0x9e`.
+pub const DMA_RETURN_TAPS: [u8; 8] = [0x90, 0x92, 0x94, 0x96, 0x98, 0x9a, 0x9c, 0x9e];
 /// GRAM input offset written for each DMA slot of an input frame (slot `j` -> `INPUT_OFFSETS[j]`):
-/// the gate-array input words core 0 reads at 0x21..0x2f.
+/// the gate-array input words core 0 reads at `0x21..0x2f`.
 pub const INPUT_OFFSETS: [u8; 8] = [0x20, 0x22, 0x24, 0x26, 0x28, 0x2a, 0x2c, 0x2e];
+/// GRAM input offsets for external stereo Analog Line/Mic Audio In (L, R), read by Core 0 at
+/// `0x11` and `0x13` in both V-Synth XT OS and VC-2 Vocal Designer.
+pub const EXT_INPUT_OFFSETS: [u8; 2] = [0x10, 0x12];
 /// Output taps that form the stereo capture (left, right): GRAM `0xa0` and `0xa2`. With the
 /// inputs at 0x20..0x2e these two carry the effected signal and are decorrelated (correlation
 /// about 0.99 on patch 1, not 1.0); 0xa8/0xaa repeat them, 0xa4/0xa6 and 0x90..0x9e are silent
-/// with the patches tried. Which DAC outputs they drive on the real board is not established.
+/// with the patches tried (0x90..0x9e feed the ch0 DMA return; switching ch0 between them and the
+/// DAC taps leaves patch 1's audio bit-identical). Which DAC outputs they drive on the real board is not established.
 pub const STEREO_TAPS: (usize, usize) = (0, 1);
 /// Words kept in each FIFO; the oldest are dropped beyond this.
 const FIFO_LIMIT: usize = 1 << 16;
@@ -67,11 +75,20 @@ enum Chip {
 }
 
 impl Chip {
-    /// A chip in power-on state, in `engine`.
+    /// A chip in power-on state, in `engine`, with the board's 44.1 kHz external clock present
+    /// (required by VC-1 D-50, which leaves ESP internal clock bit `cfg[2].7` clear).
     fn power_on(engine: DspEngine) -> Self {
         match engine {
-            DspEngine::Interpreter => Self::Interpreter(Box::new(Esp19::new())),
-            DspEngine::Native => Self::Native(Box::new(native_chip())),
+            DspEngine::Interpreter => {
+                let mut c = Box::new(Esp19::new());
+                c.set_external_clock(true);
+                Self::Interpreter(c)
+            }
+            DspEngine::Native => {
+                let mut c = Box::new(native_chip());
+                c.set_external_clock(true);
+                Self::Native(c)
+            }
         }
     }
 
@@ -79,7 +96,15 @@ impl Chip {
     fn from_image(engine: DspEngine, image: &[u8]) -> Self {
         let mut chip = Self::power_on(engine);
         chip.import(image);
+        chip.set_external_clock(true);
         chip
+    }
+
+    fn set_external_clock(&mut self, present: bool) {
+        match self {
+            Self::Interpreter(c) => c.set_external_clock(present),
+            Self::Native(c) => c.set_external_clock(present),
+        }
     }
 
     fn engine(&self) -> DspEngine {
@@ -174,6 +199,9 @@ fn native_chip() -> NativeEsp {
     NativeEsp::new(19, NativeKernels::Native, Compile::Synchronous).expect("ERAM 2^19 is a supported size")
 }
 
+/// Most external audio input frames held at once. Older frames are dropped beyond this.
+const EXT_FIFO_LIMIT: usize = 8192;
+
 /// The DSP chip, its frame count and the audio FIFOs between the board's DMA and the chip.
 pub struct Dsp {
     chip: Chip,
@@ -181,6 +209,12 @@ pub struct Dsp {
     frames: u64,
     /// Input words from the DMA (slot order), consumed 8 per frame.
     in_words: VecDeque<i32>,
+    /// External stereo audio input frames (`[left, right]`, 24-bit left-justified in `i32`),
+    /// written to ESP GRAM `0x10`/`0x12` (Analog In L/R) before each frame sync. Transient.
+    ext_in_frames: VecDeque<[i32; 2]>,
+    /// Set once external audio has been pushed (cleared by [`Dsp::clear_ext_audio`]). Until then
+    /// GRAM `0x10`/`0x12` are left to the program, as before external input existed. Transient.
+    ext_active: bool,
     /// Output words for the ch0 window, produced 8 per frame.
     out_words: VecDeque<i32>,
     /// Stereo capture (left, right) per frame, while `capture_limit` allows. Transient.
@@ -225,6 +259,8 @@ impl Dsp {
             chip,
             frames,
             in_words,
+            ext_in_frames: VecDeque::with_capacity(EXT_FIFO_LIMIT),
+            ext_active: false,
             out_words,
             capture: Vec::new(),
             capture_limit: 0,
@@ -277,6 +313,37 @@ impl Dsp {
             self.in_words.pop_front();
         }
         self.in_words.push_back(word);
+    }
+
+    /// Queue one external stereo audio input frame (`[left, right]`, 24-bit left-justified `i32`,
+    /// same scaling as capture output: full scale `2^31`). Consumed 1 frame per DSP pass at 44.1 kHz.
+    pub fn push_ext_audio(&mut self, frame: [i32; 2]) {
+        if self.ext_in_frames.len() >= EXT_FIFO_LIMIT {
+            self.ext_in_frames.pop_front();
+        }
+        self.ext_in_frames.push_back(frame);
+        self.ext_active = true;
+    }
+
+    /// Number of external audio input frames queued and not yet consumed by the DSP.
+    #[must_use]
+    pub fn ext_audio_backlog(&self) -> usize {
+        self.ext_in_frames.len()
+    }
+
+    /// Drop the oldest queued external audio input frames until at most `keep` remain. Used by the
+    /// worker so the input backlog (and so the input latency) stays bounded when the host has sent
+    /// more input than the DSP consumed. Never allocates.
+    pub fn trim_ext_audio(&mut self, keep: usize) {
+        while self.ext_in_frames.len() > keep {
+            self.ext_in_frames.pop_front();
+        }
+    }
+
+    /// Clear any queued external audio input frames.
+    pub fn clear_ext_audio(&mut self) {
+        self.ext_in_frames.clear();
+        self.ext_active = false;
     }
 
     /// Cycle at which the next DSP frame is due: frame `k` runs at `ceil(k * CPU_HZ / SAMPLE_RATE)`,
@@ -345,24 +412,28 @@ impl Dsp {
 
     /// One frame with the input and output FIFOs only (no DMA between the phases).
     fn run_frame(&mut self) {
-        let outs = self.frame_program();
+        let (outs, dma_outs) = self.frame_program();
         self.frame_inputs();
-        self.frame_outputs(outs);
+        self.frame_outputs(outs, dma_outs);
     }
 
     /// First phase of a frame, in the reference order (gearmulator `MultiAsic::runForCycles`):
-    /// the program pass, then the read of the eight outputs. The DMA may run between the phases.
-    pub(crate) fn frame_program(&mut self) -> [i32; 8] {
+    /// the program pass, then the read of the eight DAC outputs (`0xa0..0xae`) and eight DMA ch0
+    /// return outputs (`0x90..0x9e`). The DMA may run between the phases.
+    pub(crate) fn frame_program(&mut self) -> ([i32; 8], [i32; 8]) {
         let start = std::time::Instant::now();
         self.chip.run_program();
         self.run_time += start.elapsed();
         // The chip's 24-bit samples are left-justified in the 32-bit DMA word, as the DMA reads them.
-        OUTPUT_TAPS.map(|o| self.chip.read_gram(o) << 8)
+        let dac_outs = OUTPUT_TAPS.map(|o| self.chip.read_gram(o) << 8);
+        let dma_outs = DMA_RETURN_TAPS.map(|o| self.chip.read_gram(o) << 8);
+        (dac_outs, dma_outs)
     }
 
     /// Second phase: the inputs of the next frame are written from one whole frame of the input
-    /// FIFO (8 words, oldest first). With fewer than 8 queued the frame runs on zeros and counts as
-    /// an underrun; the FIFO is left alone, so a frame is never split. Then the frame boundary.
+    /// FIFO (8 words, oldest first) plus the stereo external audio input (`GRAM[0x10], GRAM[0x12]`).
+    /// With fewer than 8 DMA words queued the frame runs on zeros and counts as an underrun; the
+    /// FIFO is left alone, so a frame is never split. Then the frame boundary.
     pub(crate) fn frame_inputs(&mut self) {
         let whole = self.in_words.len() >= INPUT_OFFSETS.len();
         if !whole {
@@ -373,14 +444,21 @@ impl Dsp {
             // The DMA word carries the 24-bit sample above a 8-bit tail (the output is shifted back).
             self.chip.write_gram(v >> 8, k);
         }
+        // Only once external audio is connected: an underrun then reads as silence (0), not as a
+        // held sample.
+        if self.ext_active {
+            let ext = self.ext_in_frames.pop_front().unwrap_or([0, 0]);
+            self.chip.write_gram(ext[0] >> 8, EXT_INPUT_OFFSETS[0]);
+            self.chip.write_gram(ext[1] >> 8, EXT_INPUT_OFFSETS[1]);
+        }
         self.chip.sync();
         self.frames += 1;
     }
 
-    /// Third phase: the eight outputs of the frame go to the ch0 FIFO, the capture and taps, and the
-    /// DINT edges of the frame are counted.
-    pub(crate) fn frame_outputs(&mut self, outs: [i32; 8]) {
-        for &w in &outs {
+    /// Third phase: the eight DMA return outputs (`0x90..0x9e`) go to the ch0 FIFO, the DAC
+    /// outputs (`0xa0..0xae`) go to the stereo capture and taps, and the DINT edges are counted.
+    pub(crate) fn frame_outputs(&mut self, outs: [i32; 8], dma_outs: [i32; 8]) {
+        for &w in &dma_outs {
             if self.out_words.len() >= FIFO_LIMIT {
                 self.out_words.pop_front();
             }
@@ -426,9 +504,11 @@ impl Dsp {
     }
 
     /// Rebuild the chip after a snapshot load: the chip is put in the default engine, from its
-    /// state image (which rebuilds the decoded program and the caches).
+    /// state image (which rebuilds the decoded program and the caches), with the board's external
+    /// 44.1 kHz clock enabled.
     pub fn after_load(&mut self) {
         self.set_engine(DspEngine::default());
+        self.chip.set_external_clock(true);
     }
 
     /// An independent copy with the same state and engine (a serialise/deserialise round trip).
@@ -598,6 +678,21 @@ mod tests {
         assert_eq!(d.frames(), 1);
         d.catch_up(CPU_HZ);
         assert_eq!(d.frames(), SAMPLE_RATE);
+    }
+
+    #[test]
+    fn trim_ext_audio_keeps_the_newest_frames_and_never_grows_the_fifo() {
+        let mut d = Dsp::default();
+        for i in 0..100 {
+            d.push_ext_audio([i, -i]);
+        }
+        d.trim_ext_audio(10);
+        assert_eq!(d.ext_audio_backlog(), 10);
+        assert_eq!(d.ext_in_frames.front(), Some(&[90, -90]));
+        assert_eq!(d.ext_in_frames.back(), Some(&[99, -99]));
+        // Trimming to a larger bound than the backlog changes nothing.
+        d.trim_ext_audio(64);
+        assert_eq!(d.ext_audio_backlog(), 10);
     }
 
     #[test]

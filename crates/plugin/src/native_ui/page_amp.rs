@@ -1,0 +1,510 @@
+//! AMP page: the TVA envelope as a full-width line graph with draggable nodes, A D S R as mono
+//! numerals under it, LEVEL and PAN rings, the zone sends and the TVA LFO as a quiet row.
+//!
+//! The helpers at the top are shared with FILTER (the COSM envelope and LFO) and FX (numerals and
+//! drag). They send the same `SysEx` the old TVA and COSM cards sent: envelopes at `0x9C…0xA1`
+//! (TVA), `0x68…` (COSM 1) and `0x82…` (COSM 2); LFOs at `0x20`, `0x10` and `0x18`.
+
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    reason = "envelope and drag maths on bounded 0..=127 values and small screen coordinates"
+)]
+
+use nih_plug_egui::egui::{self, Align2, Pos2, Rect, Sense, Vec2};
+use vxt_engine::synth_state::{
+    EnvState, LFO_WAVES, LfoState, SynthCatalog, addr_env, addr_lfo, addr_zone, dt1_biased, dt1_nib2, dt1_u7,
+};
+
+use super::kit::{self, RingSize, RingSpec};
+use super::theme::{self, font_mono};
+use super::{NativeAction, NativeUiState};
+
+/// Which envelope an edit targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EnvSrc {
+    Tva,
+    Cosm { cosm2: bool },
+}
+
+impl EnvSrc {
+    /// Base offset of the envelope's four parameters (attack; decay is +2, sustain +4, release +5).
+    const fn base(self) -> u8 {
+        match self {
+            Self::Tva => 0x9C,
+            Self::Cosm { cosm2: false } => 0x68,
+            Self::Cosm { cosm2: true } => 0x82,
+        }
+    }
+}
+
+/// One of the four ADSR parameters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EnvField {
+    Attack,
+    Decay,
+    Sustain,
+    Release,
+}
+
+/// Which LFO an edit targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LfoSrc {
+    Tva,
+    Cosm { cosm2: bool },
+}
+
+impl LfoSrc {
+    const fn base(self) -> u8 {
+        match self {
+            Self::Tva => 0x20,
+            Self::Cosm { cosm2: false } => 0x10,
+            Self::Cosm { cosm2: true } => 0x18,
+        }
+    }
+}
+
+/// One LFO parameter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LfoField {
+    Wave,
+    Rate,
+    Delay,
+    KeySync,
+}
+
+/// Result of a drag or scroll on a numeric control: the new value, if it changed, and whether the
+/// control is being dragged (orange) or hovered (ink).
+pub(super) struct Drag {
+    pub value: Option<i32>,
+    pub dragging: bool,
+    pub hovered: bool,
+}
+
+pub(super) fn env_of(state: &NativeUiState, src: EnvSrc) -> EnvState {
+    let zs = &state.local.zones[usize::from(state.active_zone)];
+    match src {
+        EnvSrc::Tva => zs.tva_env,
+        EnvSrc::Cosm { cosm2: false } => zs.cosm1.env,
+        EnvSrc::Cosm { cosm2: true } => zs.cosm2.env,
+    }
+}
+
+fn env_mut(state: &mut NativeUiState, src: EnvSrc) -> &mut EnvState {
+    let zs = &mut state.local.zones[usize::from(state.active_zone)];
+    match src {
+        EnvSrc::Tva => &mut zs.tva_env,
+        EnvSrc::Cosm { cosm2: false } => &mut zs.cosm1.env,
+        EnvSrc::Cosm { cosm2: true } => &mut zs.cosm2.env,
+    }
+}
+
+/// Write one ADSR field into the active zone and return its `SysEx` `DT1` bytes.
+pub(super) fn write_env(state: &mut NativeUiState, src: EnvSrc, field: EnvField, v: i32) -> Vec<u8> {
+    let z = state.active_zone;
+    let base = src.base();
+    let env = env_mut(state, src);
+    match field {
+        EnvField::Attack => {
+            env.attack = v as u8;
+            dt1_nib2(addr_env(z, base), v as u8)
+        }
+        EnvField::Decay => {
+            env.decay = v as u8;
+            dt1_nib2(addr_env(z, base + 2), v as u8)
+        }
+        EnvField::Sustain => {
+            env.sustain = v as u8;
+            dt1_u7(addr_env(z, base + 4), v as u8)
+        }
+        EnvField::Release => {
+            env.release = v as u8;
+            dt1_nib2(addr_env(z, base + 5), v as u8)
+        }
+    }
+}
+
+fn lfo_of(state: &NativeUiState, src: LfoSrc) -> LfoState {
+    let zs = &state.local.zones[usize::from(state.active_zone)];
+    match src {
+        LfoSrc::Tva => zs.tva_lfo,
+        LfoSrc::Cosm { cosm2: false } => zs.cosm1.lfo,
+        LfoSrc::Cosm { cosm2: true } => zs.cosm2.lfo,
+    }
+}
+
+fn lfo_mut(state: &mut NativeUiState, src: LfoSrc) -> &mut LfoState {
+    let zs = &mut state.local.zones[usize::from(state.active_zone)];
+    match src {
+        LfoSrc::Tva => &mut zs.tva_lfo,
+        LfoSrc::Cosm { cosm2: false } => &mut zs.cosm1.lfo,
+        LfoSrc::Cosm { cosm2: true } => &mut zs.cosm2.lfo,
+    }
+}
+
+/// Write one LFO field into the active zone and return its `SysEx` `DT1` bytes.
+pub(super) fn write_lfo(state: &mut NativeUiState, src: LfoSrc, field: LfoField, v: i32) -> Vec<u8> {
+    let z = state.active_zone;
+    let base = src.base();
+    let lfo = lfo_mut(state, src);
+    match field {
+        LfoField::Wave => {
+            lfo.wave = v as u8;
+            dt1_u7(addr_lfo(z, base), v as u8)
+        }
+        LfoField::Rate => {
+            lfo.rate = v as u8;
+            dt1_nib2(addr_lfo(z, base + 1), v as u8)
+        }
+        LfoField::Delay => {
+            lfo.delay = v as u8;
+            dt1_u7(addr_lfo(z, base + 4), v as u8)
+        }
+        LfoField::KeySync => {
+            lfo.key_sync = v != 0;
+            dt1_u7(addr_lfo(z, base + 7), u8::from(v != 0))
+        }
+    }
+}
+
+/// Envelope well with draggable nodes (the shared layout of [`kit::env_graph`]). Writes every field
+/// the drag changed.
+pub(super) fn env_well(ui: &mut egui::Ui, id: &str, rect: Rect, state: &mut NativeUiState, actions: &mut Vec<NativeAction>, src: EnvSrc) {
+    let env = env_of(state, src);
+    let Some(new) = kit::env_graph(ui, id, rect, env) else {
+        return;
+    };
+    let changes = [
+        (EnvField::Attack, env.attack, new.attack),
+        (EnvField::Decay, env.decay, new.decay),
+        (EnvField::Sustain, env.sustain, new.sustain),
+        (EnvField::Release, env.release, new.release),
+    ];
+    for (field, old, next) in changes {
+        if old != next {
+            let bytes = write_env(state, src, field, i32::from(next));
+            state.emit(actions, bytes);
+        }
+    }
+}
+
+/// Drag up/down (or left/right) and scroll change a numeric value over `rect`; double-click resets
+/// it. Drags are accumulated in egui memory so small moves add up. Shift makes the drag finer.
+pub(super) fn drag_value(ui: &egui::Ui, id_salt: &str, rect: Rect, value: i32, min: i32, max: i32, default: i32) -> Drag {
+    let resp = ui.interact(rect, ui.id().with(("drag_value", id_salt)), Sense::click_and_drag());
+    let acc_id = resp.id.with("acc");
+    let mut next = None;
+    if resp.double_clicked() {
+        let reset = default.clamp(min, max);
+        if reset != value {
+            next = Some(reset);
+        }
+    } else {
+        if resp.drag_started() {
+            ui.ctx().data_mut(|m| m.insert_temp(acc_id, value as f32));
+        }
+        if resp.dragged() {
+            let d = resp.drag_delta();
+            let fine = ui.input(|i| i.modifiers.shift);
+            let span = (max - min).max(1) as f32;
+            let full = if fine { 520.0 } else { 130.0 };
+            let dv = (d.x * 0.5 - d.y) * span / full;
+            let acc: f32 = ui.ctx().data_mut(|m| m.get_temp(acc_id).unwrap_or(value as f32));
+            let acc = (acc + dv).clamp(min as f32, max as f32);
+            ui.ctx().data_mut(|m| m.insert_temp(acc_id, acc));
+            let rounded = acc.round() as i32;
+            if rounded != value {
+                next = Some(rounded);
+            }
+        }
+        if resp.hovered() {
+            let scroll = ui.input_mut(|i| {
+                let s = i.smooth_scroll_delta.y;
+                if s.abs() > 0.01 {
+                    i.smooth_scroll_delta.y = 0.0;
+                }
+                s
+            });
+            if scroll.abs() > 0.5 {
+                let stepped = (value + if scroll > 0.0 { 1 } else { -1 }).clamp(min, max);
+                if stepped != value {
+                    next = Some(stepped);
+                }
+            }
+        }
+    }
+    Drag { value: next, dragging: resp.dragged(), hovered: resp.hovered() }
+}
+
+/// Tiny spaced caption over a big mono numeral. `origin` is the caption's left-centre point; the
+/// numeral of `size` points sits under it and is the drag target. Returns the drag result.
+#[allow(clippy::too_many_arguments, reason = "one numeral: caption, value range and size")]
+pub(super) fn big_value(
+    ui: &mut egui::Ui,
+    id: &str,
+    origin: Pos2,
+    width: f32,
+    label: &str,
+    value: i32,
+    range: (i32, i32),
+    default: i32,
+    size: f32,
+) -> Option<i32> {
+    let painter = ui.painter();
+    let _ = kit::spaced_label(painter, origin, Align2::LEFT_CENTER, label, 7.5, 1.2, theme::INK_SEC);
+    let numeral_y = origin.y + 12.0 + size * 0.55;
+    let hit = Rect::from_min_max(Pos2::new(origin.x, origin.y + 8.0), Pos2::new(origin.x + width, numeral_y + size * 0.5));
+    let d = drag_value(ui, id, hit, value, range.0, range.1, default);
+    let shown = d.value.unwrap_or(value);
+    let color = if d.dragging {
+        theme::ACCENT
+    } else if d.hovered {
+        theme::INK_SEC
+    } else {
+        theme::INK
+    };
+    let text = if range.0 < 0 && shown > 0 { format!("+{shown}") } else { shown.to_string() };
+    let painter = ui.painter();
+    let _ = kit::big_numeral(painter, Pos2::new(origin.x, numeral_y), Align2::LEFT_CENTER, &text, size, color);
+    d.value
+}
+
+/// Quiet readout: a tiny caption, and under it a mono numeral that drags or scrolls.
+#[allow(clippy::too_many_arguments, reason = "one readout: caption, value range and sign")]
+pub(super) fn readout(
+    ui: &mut egui::Ui,
+    id: &str,
+    origin: Pos2,
+    label: &str,
+    value: i32,
+    range: (i32, i32),
+    default: i32,
+    signed: bool,
+) -> Option<i32> {
+    let painter = ui.painter();
+    let _ = kit::spaced_label(painter, origin, Align2::LEFT_CENTER, label, 7.5, 1.2, theme::INK_SEC);
+    let hit = Rect::from_min_size(Pos2::new(origin.x, origin.y + 7.0), Vec2::new(64.0, 24.0));
+    let d = drag_value(ui, id, hit, value, range.0, range.1, default);
+    let shown = d.value.unwrap_or(value);
+    let color = if d.dragging {
+        theme::ACCENT
+    } else if d.hovered {
+        theme::INK_SEC
+    } else {
+        theme::INK
+    };
+    let text = if signed && shown > 0 { format!("+{shown}") } else { shown.to_string() };
+    let painter = ui.painter();
+    painter.text(Pos2::new(origin.x, origin.y + 19.0), Align2::LEFT_CENTER, text, font_mono(painter, 15.0), color);
+    d.value
+}
+
+/// LFO wave as a row of words (`TRI SIN …`); the active one is orange.
+pub(super) fn lfo_wave_row(
+    ui: &mut egui::Ui,
+    id: &str,
+    origin: Pos2,
+    size: f32,
+    state: &mut NativeUiState,
+    actions: &mut Vec<NativeAction>,
+    src: LfoSrc,
+) {
+    let wave = usize::from(lfo_of(state, src).wave).min(LFO_WAVES.len() - 1);
+    if let Some(i) = kit::segment(ui, id, origin, LFO_WAVES, wave, size) {
+        let bytes = write_lfo(state, src, LfoField::Wave, i as i32);
+        state.emit(actions, bytes);
+    }
+}
+
+/// Current LFO snapshot, for pages that lay out their own LFO row.
+pub(super) fn lfo_snapshot(state: &NativeUiState, src: LfoSrc) -> LfoState {
+    lfo_of(state, src)
+}
+
+
+/// Draw the AMP page inside `rect` (592 × 400 content area, below the page top padding).
+///
+/// Rhythm, relative to the top: the switch row (0), the envelope well (32–160), its A D S R numerals
+/// (176), the LEVEL and PAN rings (256–336), a hairline at 348 and the TVA LFO row (360–386).
+pub fn draw(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, _catalog: Option<&SynthCatalog>, actions: &mut Vec<NativeAction>) {
+    let z = state.active_zone;
+    let zi = usize::from(z);
+    let zs = state.local.zones[zi];
+    let left = rect.left();
+    let right = rect.right();
+    let top = rect.top();
+
+    // 1. Header: the TVA switch and the caption of the hero
+    let tog = Rect::from_min_size(Pos2::new(left, top), Vec2::new(88.0, 20.0));
+    if kit::toggle(ui, "amp_tva", tog, if zs.tva_sw { "TVA ON" } else { "TVA OFF" }, zs.tva_sw) {
+        let next = !zs.tva_sw;
+        state.local.zones[zi].tva_sw = next;
+        state.emit(actions, dt1_u7(addr_zone(z, 0x06), u8::from(next)));
+    }
+    let _ = kit::spaced_label(ui.painter(), Pos2::new(left + 104.0, top + 10.0), Align2::LEFT_CENTER, "TVA ENVELOPE", 8.0, 1.6, theme::INK_SEC);
+
+    // 2. Hero: the TVA envelope across the full width, draggable nodes
+    let well = Rect::from_min_max(Pos2::new(left, top + 32.0), Pos2::new(right, top + 160.0));
+    env_well(ui, "amp_env", well, state, actions, EnvSrc::Tva);
+
+    // 3. A D S R as big numerals under the graph
+    let env = env_of(state, EnvSrc::Tva);
+    let slot_w = rect.width() / 4.0;
+    let fields = [
+        ("ATTACK", EnvField::Attack, i32::from(env.attack), 0),
+        ("DECAY", EnvField::Decay, i32::from(env.decay), 1),
+        ("SUSTAIN", EnvField::Sustain, i32::from(env.sustain), 2),
+        ("RELEASE", EnvField::Release, i32::from(env.release), 3),
+    ];
+    for (label, field, value, i) in fields {
+        let origin = Pos2::new(left + slot_w * i as f32, top + 176.0);
+        let id = format!("amp_env_{i}");
+        if let Some(v) = big_value(ui, &id, origin, slot_w - 16.0, label, value, (0, 127), 0, 56.0) {
+            let bytes = write_env(state, EnvSrc::Tva, field, v);
+            state.emit(actions, bytes);
+        }
+    }
+
+    // 4. LEVEL and PAN as rings, the zone sends as small rings
+    let ring_top = top + 256.0;
+    let ring_w = rect.width() / 5.0;
+    // Large rings start at the row top; small ones are centred on the same axis.
+    let slot = |i: usize, size: RingSize| {
+        let top = if size == RingSize::Large { ring_top } else { ring_top + 10.0 };
+        Rect::from_min_size(Pos2::new(left + ring_w * i as f32, top), Vec2::new(ring_w, size.slot_height()))
+    };
+
+    let level = RingSpec { label: "LEVEL", value: i32::from(zs.tva_level), min: 0, max: 127, default: 127, signed: false };
+    if let Some(v) = kit::value_ring(ui, "amp_level", slot(0, RingSize::Large), RingSize::Large, &level) {
+        state.local.zones[zi].tva_level = v as u8;
+        state.emit(actions, dt1_u7(addr_zone(z, 0x07), v as u8));
+    }
+    let pan = RingSpec { label: "PAN", value: i32::from(zs.tva_pan), min: 0, max: 127, default: 64, signed: false };
+    if let Some(v) = kit::value_ring(ui, "amp_pan", slot(1, RingSize::Large), RingSize::Large, &pan) {
+        state.local.zones[zi].tva_pan = v as u8;
+        state.emit(actions, dt1_u7(addr_zone(z, 0x0A), v as u8));
+    }
+    let sends = [
+        ("amp_mfx", "MFX SEND", i32::from(zs.mfx_send), 127, 0x0D_u8),
+        ("amp_cho", "CHO SEND", i32::from(zs.cho_send), 64, 0x0E),
+        ("amp_rev", "REV SEND", i32::from(zs.rev_send), 64, 0x0F),
+    ];
+    for (i, (id, label, value, default, dd)) in sends.into_iter().enumerate() {
+        let spec = RingSpec { label, value, min: 0, max: 127, default, signed: false };
+        if let Some(v) = kit::value_ring(ui, id, slot(i + 2, RingSize::Small), RingSize::Small, &spec) {
+            set_zone_send(state, dd, v);
+            state.emit(actions, dt1_u7(addr_zone(z, dd), v as u8));
+        }
+    }
+
+    // 5. TVA LFO as a quiet row at the bottom
+    let sep_y = top + 348.0;
+    ui.painter().line_segment([Pos2::new(left, sep_y), Pos2::new(right, sep_y)], egui::Stroke::new(1.0_f32, theme::HAIRLINE));
+    let _ = kit::spaced_label(ui.painter(), Pos2::new(left, top + 360.0), Align2::LEFT_CENTER, "TVA LFO", 7.5, 1.2, theme::INK_SEC);
+    lfo_wave_row(ui, "amp_lfo_wave", Pos2::new(left, top + 378.0), 8.0, state, actions, LfoSrc::Tva);
+
+    let lfo = lfo_snapshot(state, LfoSrc::Tva);
+    let rate_at = Pos2::new(left + 300.0, top + 360.0);
+    if let Some(v) = readout(ui, "amp_lfo_rate", rate_at, "RATE", i32::from(lfo.rate), (0, 127), 64, false) {
+        let bytes = write_lfo(state, LfoSrc::Tva, LfoField::Rate, v);
+        state.emit(actions, bytes);
+    }
+    let delay_at = Pos2::new(left + 372.0, top + 360.0);
+    if let Some(v) = readout(ui, "amp_lfo_delay", delay_at, "DELAY", i32::from(lfo.delay), (0, 127), 0, false) {
+        let bytes = write_lfo(state, LfoSrc::Tva, LfoField::Delay, v);
+        state.emit(actions, bytes);
+    }
+    let depth_at = Pos2::new(left + 444.0, top + 360.0);
+    if let Some(v) = readout(ui, "amp_lfo_depth", depth_at, "LVL DEPTH", i32::from(zs.tva_lvl_lfo), (-63, 63), 0, true) {
+        state.local.zones[zi].tva_lvl_lfo = v as i8;
+        state.emit(actions, dt1_biased(addr_zone(z, 0x09), v, 64));
+    }
+    let sync = Rect::from_min_size(Pos2::new(right - 72.0, top + 368.0), Vec2::new(72.0, 20.0));
+    if kit::toggle(ui, "amp_lfo_sync", sync, "KEY SYNC", lfo.key_sync) {
+        let bytes = write_lfo(state, LfoSrc::Tva, LfoField::KeySync, i32::from(!lfo.key_sync));
+        state.emit(actions, bytes);
+    }
+}
+
+/// Store a zone send (`0x0D` MFX, `0x0E` chorus, `0x0F` reverb) in the active zone.
+fn set_zone_send(state: &mut NativeUiState, dd: u8, v: i32) {
+    let zs = &mut state.local.zones[usize::from(state.active_zone)];
+    match dd {
+        0x0D => zs.mfx_send = v as u8,
+        0x0E => zs.cho_send = v as u8,
+        _ => zs.rev_send = v as u8,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env(a: u8, d: u8, s: u8, r: u8) -> EnvState {
+        EnvState { attack: a, decay: d, sustain: s, release: r }
+    }
+
+    /// Normalised point where a node of the envelope sits for a given value, as `env_points` draws it.
+    fn node_at(e: EnvState, node: usize) -> Pos2 {
+        kit::env_points(e).1[node]
+    }
+
+    /// Dragging the attack node to where attack 64 sits sends the same bytes as the old attack
+    /// fader or ADSR graph for attack 64.
+    #[test]
+    fn attack_node_drag_sends_the_same_sysex_as_the_old_envelope_control() {
+        let mut st = NativeUiState::default();
+        let start = env(10, 40, 90, 30);
+        st.local.zones[0].tva_env = start;
+        let p = Pos2::new(node_at(env(64, 0, 0, 0), 0).x, 1.0);
+        let new = kit::env_drag(start, 0, p);
+        assert_eq!(new.attack, 64);
+        assert_eq!(write_env(&mut st, EnvSrc::Tva, EnvField::Attack, 64), dt1_nib2(addr_env(0, 0x9C), 64));
+        assert_eq!(st.local.zones[0].tva_env.attack, 64);
+    }
+
+    /// Dragging the decay/sustain node sends decay at 0x9E and sustain at 0xA0, as the old knobs did.
+    #[test]
+    fn decay_sustain_node_drag_sends_the_same_sysex_as_the_old_envelope_control() {
+        let start = env(20, 0, 127, 10);
+        let target = env(20, 50, 77, 10);
+        let p = node_at(target, 1);
+        let new = kit::env_drag(start, 1, p);
+        assert_eq!(new.decay, 50);
+        assert_eq!(new.sustain, 77);
+        let mut st = NativeUiState::default();
+        assert_eq!(write_env(&mut st, EnvSrc::Tva, EnvField::Decay, 50), dt1_nib2(addr_env(0, 0x9E), 50));
+        assert_eq!(write_env(&mut st, EnvSrc::Tva, EnvField::Sustain, 77), dt1_u7(addr_env(0, 0xA0), 77));
+    }
+
+    /// Dragging the release node sends release at 0xA1.
+    #[test]
+    fn release_node_drag_sends_the_same_sysex_as_the_old_envelope_control() {
+        let start = env(20, 30, 100, 0);
+        let target = env(20, 30, 100, 90);
+        let new = kit::env_drag(start, 2, node_at(target, 2));
+        assert_eq!(new.release, 90);
+        let mut st = NativeUiState::default();
+        assert_eq!(write_env(&mut st, EnvSrc::Tva, EnvField::Release, 90), dt1_nib2(addr_env(0, 0xA1), 90));
+    }
+
+    /// Cosm envelopes use the COSM offsets (0x68 / 0x82).
+    #[test]
+    fn cosm_envelope_writes_use_the_cosm_offsets() {
+        let mut st = NativeUiState::default();
+        assert_eq!(write_env(&mut st, EnvSrc::Cosm { cosm2: false }, EnvField::Attack, 5), dt1_nib2(addr_env(0, 0x68), 5));
+        assert_eq!(write_env(&mut st, EnvSrc::Cosm { cosm2: true }, EnvField::Sustain, 9), dt1_u7(addr_env(0, 0x82 + 4), 9));
+        assert_eq!(st.local.zones[0].cosm2.env.sustain, 9);
+    }
+
+    /// The LFO rate of the TVA sits at 0x21 and the key sync at 0x27.
+    #[test]
+    fn tva_lfo_writes_use_the_tva_lfo_offsets() {
+        let mut st = NativeUiState::default();
+        assert_eq!(write_lfo(&mut st, LfoSrc::Tva, LfoField::Rate, 42), dt1_nib2(addr_lfo(0, 0x21), 42));
+        assert_eq!(write_lfo(&mut st, LfoSrc::Tva, LfoField::KeySync, 1), dt1_u7(addr_lfo(0, 0x27), 1));
+        assert!(st.local.zones[0].tva_lfo.key_sync);
+    }
+}

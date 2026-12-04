@@ -5,20 +5,22 @@ use std::collections::VecDeque;
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use machine::Machine;
 use machine::dsp::{CPU_HZ, SAMPLE_RATE};
 
+use crate::card_sysex::{self, CardImage, Model, PatchNames, SysexOutbox, SysexParser};
 use crate::cache;
-use crate::engine::{Config, Options, PanelInput, Status};
+use crate::engine::{CardMode, Config, Options, PanelInput, Status};
 use crate::framebuffer::Framebuffer;
 use crate::port::TimedMidi;
 use crate::setup;
 use crate::shared::Shared;
 use crate::state::{self, RestoreReport, StateQueue, StateRequest};
+use crate::synth_state::{self, SynthState};
 
 /// Full scale of a DSP output word: the chip's 24-bit sample sits in the top 24 bits of the
 /// 32-bit word (`GRAM << 8`), so full scale is 2^31. (2^28 is the scale of the pre-DSP voice
@@ -26,12 +28,29 @@ use crate::state::{self, RestoreReport, StateQueue, StateRequest};
 const FULL_SCALE: f32 = 2_147_483_648.0;
 /// Cycles per boot step; the stop flag is checked between steps.
 const BOOT_STEP_CYCLES: u64 = 100_000_000;
+/// Settle time after a forwarded Program Change before the card is asked for its patch: 100 ms.
+const PATCH_SETTLE_CYCLES: u64 = CPU_HZ / 10;
+/// How often a VC card's temporary area is read again while nothing else is queued, so the image
+/// follows patch changes from the host's MIDI and edits made on the firmware's own screen.
+const CARD_REFRESH_CYCLES: u64 = CPU_HZ * 3 / 2;
 /// Sleep when the ring is full.
 const IDLE_SLEEP: Duration = Duration::from_micros(500);
-/// Framebuffer publishing interval.
-const FB_INTERVAL: Duration = Duration::from_millis(33);
+/// Framebuffer publishing interval (~60 Hz for snappy HD & LCD responsiveness).
+const FB_INTERVAL: Duration = Duration::from_millis(16);
 /// How often the native DSP's counters are published.
 const DSP_INTERVAL: Duration = Duration::from_millis(250);
+/// Time the firmware gets to answer the last `SysEx` sent, after it has been sent: 100 ms.
+const REPLY_CYCLES: u64 = CPU_HZ / 10;
+/// How long, from the card's start, the worker keeps giving the machine time while stored patch
+/// names are still missing: 10 s. The firmware answers the 64 name requests more slowly than they
+/// are sent, so its replies trail the last request by about a second.
+const NAMES_CYCLES: u64 = CPU_HZ * 10;
+/// How long the ring must have stayed full before the host is taken to have stopped pulling audio.
+/// While the host is stopped, queued card work still needs machine time, so the worker runs it.
+const HOST_IDLE_AFTER: Duration = Duration::from_millis(250);
+
+/// Extra external input frames kept beyond one chunk's worth, so a chunk never runs short of input.
+const EXT_INPUT_MARGIN_FRAMES: usize = 256;
 
 /// A MIDI message with the machine cycle at which it takes effect.
 struct Scheduled {
@@ -41,6 +60,7 @@ struct Scheduled {
 
 /// What the audio side and the editor send to the worker.
 pub(crate) struct Inputs<'a> {
+    pub in_frames: &'a mut rtrb::Consumer<[f32; 2]>,
     pub midi: &'a mut rtrb::Consumer<TimedMidi>,
     pub panel: &'a mpsc::Receiver<PanelInput>,
     pub state: &'a mpsc::Receiver<StateRequest>,
@@ -49,7 +69,7 @@ pub(crate) struct Inputs<'a> {
 /// Worker entry point. Errors become `Status::Failed`.
 pub(crate) fn run(
     config: &Config,
-    shared: &Shared,
+    shared: &Arc<Shared>,
     stop: &AtomicBool,
     frames: &mut rtrb::Producer<[f32; 2]>,
     inputs: &mut Inputs<'_>,
@@ -61,13 +81,14 @@ pub(crate) fn run(
             .with_context(|| format!("hashing {}", config.package.display()))?;
         fs::create_dir_all(&config.cache_dir)
             .with_context(|| format!("creating {}", config.cache_dir.display()))?;
-        let snap = cache::snapshot_path(&config.cache_dir, &hash);
+        let base_snap = cache::snapshot_path_for(&config.cache_dir, &hash, CardMode::VSynth);
+        let snap = cache::snapshot_path_for(&config.cache_dir, &hash, config.card);
         // A saved state is rebuilt on the cached boot snapshot (booted first if the cache has none).
         // When it cannot be used, the engine starts as it would without one, and says why.
         let restored = match config.restore.as_deref() {
             None => None,
             Some(delta) => {
-                if !snap.is_file() && boot(config, shared, stop, &snap)?.is_none() {
+                if !snap.is_file() && boot_card(config, shared, stop, &base_snap, &snap)?.is_none() {
                     return Ok(());
                 }
                 Some(state::restore(delta, &hash, &snap))
@@ -88,7 +109,7 @@ pub(crate) fn run(
                 };
                 match cached {
                     Some(m) => (m, true, report),
-                    None => match boot(config, shared, stop, &snap)? {
+                    None => match boot_card(config, shared, stop, &base_snap, &snap)? {
                         Some(m) => (m, false, report),
                         None => return Ok(()),
                     },
@@ -101,7 +122,17 @@ pub(crate) fn run(
         } else {
             prepare(&mut m, &config.options)?;
         }
-        crate::warm::warm_up(&mut m, &config.options, &config.cache_dir, &hash, stop);
+        // Only run V-Synth warm-up script for V-Synth 2.0 (VC-1 and VC-2 have distinct firmware code).
+        if config.card == CardMode::VSynth {
+            crate::warm::warm_up(&mut m, &config.options, &config.cache_dir, &hash, stop);
+        }
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        // Publish static catalog (512 patches + PCM waveforms), initial live synth state, and an
+        // initial 320×240 LCD frame before reporting Ready so frame 1 is instantaneous in both skins.
+        let mut synth_sync = SynthSync::init(&m, shared, &config.framebuffer);
+        let mut card = CardSync::new(config.card);
         let origin = m.cycles;
         shared.set_restore(report);
         shared.set_status(Status::Ready { from_cache, elapsed: started.elapsed() });
@@ -112,13 +143,138 @@ pub(crate) fn run(
             max_target: config.options.max_fill_frames.max(config.options.target_fill_frames),
         };
         let state_queue = StateQueue { rx: inputs.state, package: hash.clone(), snap: snap.clone() };
-        let queues = Queues { frames, midi: &mut *inputs.midi, panel: inputs.panel, state: state_queue };
-        play(&mut m, origin, config, shared, stop, queues, ring);
+        let queues = Queues {
+            frames,
+            in_frames: &mut *inputs.in_frames,
+            midi: &mut *inputs.midi,
+            panel: inputs.panel,
+            state: state_queue,
+        };
+        play(&mut m, origin, config, shared, stop, queues, ring, &mut synth_sync, &mut card);
         Ok(())
     })();
     if let Err(e) = outcome {
         shared.set_status(Status::Failed(format!("{e:#}")));
     }
+}
+
+/// Boot the requested card (`VSynth`, `Vc1`, or `Vc2`) and cache its snapshot atomically.
+///
+/// For `Vc1` (D-50) and `Vc2` (Vocal Designer), starts from the cached V-Synth 2.0 boot snapshot
+/// (booting V-Synth first if not cached), opens the Live Switching screen via `Switch::Transform`,
+/// touches the selected card tile, runs until the card's play screen settles, and caches the result.
+fn boot_card(
+    config: &Config,
+    shared: &Shared,
+    stop: &AtomicBool,
+    base_snap: &Path,
+    target_snap: &Path,
+) -> Result<Option<Machine>> {
+    if config.card == CardMode::VSynth {
+        return boot(config, shared, stop, target_snap);
+    }
+    let mut m = if base_snap.is_file() {
+        shared.set_status(Status::LoadingSnapshot);
+        match Machine::load_state(base_snap) {
+            Ok(m) => m,
+            Err(_) => match boot(config, shared, stop, base_snap)? {
+                Some(m) => m,
+                None => return Ok(None),
+            },
+        }
+    } else {
+        match boot(config, shared, stop, base_snap)? {
+            Some(m) => m,
+            None => return Ok(None),
+        }
+    };
+    prepare(&mut m, &config.options)?;
+    if m.board.model != machine::Model::VSynthXt {
+        anyhow::bail!("VC-1 and VC-2 cards are only built into V-Synth XT OS packages");
+    }
+
+    // Step 1: Tap TRANSFORM to open the Live Switching screen.
+    m.tap_switch(machine::panel::Switch::Transform);
+    let t_menu = m.cycles + 80_000_000;
+    m.run_cycles(t_menu);
+    m.board.dsp.take_capture();
+    if stop.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+
+    // Step 2: Touch the target V-Card tile on the Live Switching screen.
+    let (tx, ty) = match config.card {
+        CardMode::Vc1 => (160.0, 135.0),
+        CardMode::Vc2 => (263.0, 135.0),
+        CardMode::VSynth => unreachable!(),
+    };
+    m.set_touch(tx, ty, true);
+    let t_rel = m.cycles + 25_000_000;
+    m.run_cycles(t_rel);
+    m.set_touch(tx, ty, false);
+    m.board.dsp.take_capture();
+
+    // Step 3: Run until the card boots to its stable play screen (~3.2B-3.6B cycles).
+    let switch_start = m.cycles;
+    let vc_boot_cycles: u64 = match config.card {
+        CardMode::Vc1 => 3_800_000_000,
+        CardMode::Vc2 => 3_600_000_000,
+        CardMode::VSynth => unreachable!(),
+    };
+    let step: u64 = 100_000_000;
+    let mut last_vram = m.board.video.writes;
+    let mut last_dma1 = m.board.soc.dmac.stats[1].completed;
+    let mut quiet = 0u32;
+
+    while m.cycles - switch_start < vc_boot_cycles {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let next = (m.cycles + step).min(switch_start + vc_boot_cycles);
+        m.run_cycles(next);
+        m.board.dsp.take_capture();
+
+        let elapsed = m.cycles - switch_start;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss, reason = "a percentage")]
+        let percent = (elapsed as f64 / vc_boot_cycles as f64 * 100.0).min(99.0) as f32;
+        shared.set_status(Status::Booting { percent });
+
+        // For VC-2 we can finish slightly early once DMA audio is steady and VRAM has settled.
+        if config.card == CardMode::Vc2 && elapsed >= 2_400_000_000 {
+            let vw = m.board.video.writes;
+            let d1 = m.board.soc.dmac.stats[1].completed;
+            let app_state = m.board.ram_value(0x080F_21B4, 4).unwrap_or(0);
+            if app_state == 2 && d1.saturating_sub(last_dma1) > 50 && vw == last_vram {
+                quiet += 1;
+                if quiet >= 3 {
+                    break;
+                }
+            } else {
+                quiet = 0;
+            }
+            last_vram = vw;
+            last_dma1 = d1;
+        }
+    }
+
+    // The card is only booted if its OS replaced V-Synth. A missed touch or shifted timing leaves the
+    // V-Synth OS (or a half-switched machine) running, which must never be cached under the card name.
+    if crate::synth_state::is_vsynth_os_active(&m) {
+        let card = match config.card {
+            CardMode::Vc1 => "VC-1",
+            CardMode::Vc2 => "VC-2",
+            CardMode::VSynth => unreachable!(),
+        };
+        anyhow::bail!(
+            "{card} did not start: the V-Synth OS is still running after the card switch \
+             (the Live Switching tap may have missed)"
+        );
+    }
+
+    let tmp = target_snap.with_extension("snap.tmp");
+    m.save_state(&tmp).with_context(|| format!("writing {}", tmp.display()))?;
+    fs::rename(&tmp, target_snap).with_context(|| format!("renaming snapshot to {}", target_snap.display()))?;
+    Ok(Some(m))
 }
 
 /// Boot the package to the play screen and save the snapshot atomically (temp file, then rename).
@@ -172,9 +328,10 @@ fn prepare(m: &mut Machine, opts: &Options) -> Result<()> {
     Ok(())
 }
 
-/// The two queues the worker talks through.
+/// The queues the worker talks through.
 struct Queues<'a> {
     frames: &'a mut rtrb::Producer<[f32; 2]>,
+    in_frames: &'a mut rtrb::Consumer<[f32; 2]>,
     midi: &'a mut rtrb::Consumer<TimedMidi>,
     panel: &'a mpsc::Receiver<PanelInput>,
     state: StateQueue<'a>,
@@ -199,36 +356,111 @@ const FILL_GROW_INTERVAL: Duration = Duration::from_millis(250);
 /// The margin shrinks back by one step after this long without an underrun.
 const FILL_DECAY_AFTER: Duration = Duration::from_secs(15);
 
+/// Live synth state & LCD publisher owned by the worker thread.
+///
+/// Reads bit-packed synth parameters directly from `m.board.xt_ram` (~50 µs, zero firmware GUI
+/// hooks, zero JIT stop PCs) and only renders the `320×240` VRAM framebuffer when the LCD skin is
+/// active or a non-V-Synth OS (such as VC-1 or VC-2) is running.
+struct SynthSync {
+    last_state: Option<SynthState>,
+    generation: u64,
+    was_hd: bool,
+}
+
+impl SynthSync {
+    fn init(m: &Machine, shared: &Shared, fb: &Framebuffer) -> Self {
+        let catalog = Arc::new(synth_state::read_catalog(m));
+        if let Ok(mut cat) = shared.synth_catalog.lock() {
+            *cat = Some(catalog);
+        }
+        // Seed initial 320×240 VRAM frame so switching to LCD skin (or VC cards) shows immediately.
+        if let Ok(mut buf) = shared.framebuffer.lock() {
+            buf.resize(fb.pixels(), 0);
+            m.board.video.render(&mut buf, fb.width, fb.height, fb.base, fb.stride);
+        }
+        let mut sync = Self {
+            last_state: None,
+            generation: 0,
+            was_hd: shared.hd_enabled.load(Ordering::Relaxed),
+        };
+        sync.publish_synth(m, shared);
+        sync
+    }
+
+    fn publish_synth(&mut self, m: &Machine, shared: &Shared) -> bool {
+        match SynthState::read_from_machine(m) {
+            Some(mut current) => {
+                let changed = self.last_state.as_ref().is_none_or(|prev| !prev.same_params(&current));
+                if changed {
+                    self.generation = self.generation.wrapping_add(1).max(1);
+                    current.generation = self.generation;
+                    if let Ok(mut slot) = shared.synth_state.lock() {
+                        *slot = Some(current.clone());
+                    }
+                    self.last_state = Some(current);
+                }
+                true
+            }
+            None => {
+                if self.last_state.take().is_some()
+                    && let Ok(mut slot) = shared.synth_state.lock()
+                {
+                    *slot = None;
+                }
+                false
+            }
+        }
+    }
+}
+
 /// Keep the ring filled until stopped. Produces whole chunks until the ring reaches the target
 /// fill, then sleeps briefly; the audio side drains it at the sample rate.
+#[allow(clippy::too_many_arguments, reason = "internal worker loop state")]
 fn play(
     m: &mut Machine,
-    origin: u64,
+    mut origin: u64,
     config: &Config,
-    shared: &Shared,
+    shared: &Arc<Shared>,
     stop: &AtomicBool,
     queues: Queues<'_>,
     ring: Ring,
+    synth_sync: &mut SynthSync,
+    card: &mut CardSync,
 ) {
-    let Queues { frames, midi, panel, state } = queues;
+    let Queues { frames, in_frames, midi, panel, state } = queues;
     let opts = &config.options;
     let mut pending: VecDeque<Scheduled> = VecDeque::new();
     let mut last_fb: Option<Instant> = None;
     let mut last_dsp: Option<Instant> = None;
     let mut prerolled = false;
+    // When the ring last became full without the worker having to make audio. `None` while the
+    // worker is producing audio.
+    let mut full_since: Option<Instant> = None;
     // The fill the worker keeps. It grows after each underrun (the host is then short of frames
     // and a longer margin absorbs the next slow chunk) and shrinks back when the audio is quiet.
     let mut target = ring.target;
     let mut seen_underruns = shared.underrun_frames.load(Ordering::Relaxed);
     let mut last_grow = Instant::now();
     let mut quiet_since = Instant::now();
+    // External input kept queued in the machine: one chunk's frames plus a margin. Host input beyond
+    // that is the stale backlog (the host sends a frame for every host frame, but underrun gaps use
+    // no engine frame), so it is dropped to keep the input latency from growing.
+    let ext_keep = (opts.chunk_cycles * SAMPLE_RATE / CPU_HZ) as usize + EXT_INPUT_MARGIN_FRAMES;
+    card.start(m);
     while !stop.load(Ordering::Relaxed) {
+        let hd_on = shared.hd_enabled.load(Ordering::Relaxed);
+        if hd_on != synth_sync.was_hd {
+            synth_sync.was_hd = hd_on;
+            last_fb = None;
+        }
+        feed_ext_audio(m, in_frames, ext_keep);
         while let Ok(msg) = midi.pop() {
             schedule(&mut pending, origin, msg);
         }
         while let Ok(input) = panel.try_recv() {
-            apply_panel(m, input);
+            apply_panel(m, input, card);
         }
+        card.pump(m, shared);
         state::serve(m, &state);
         let underruns = shared.underrun_frames.load(Ordering::Relaxed);
         if prerolled && underruns > seen_underruns && last_grow.elapsed() >= FILL_GROW_INTERVAL {
@@ -251,16 +483,36 @@ fn play(
                 prerolled = true;
                 shared.ready.store(true, Ordering::Release);
             }
-            publish_framebuffer(m, shared, &config.framebuffer, &mut last_fb);
+            let since = *full_since.get_or_insert_with(Instant::now);
+            if prerolled && since.elapsed() >= HOST_IDLE_AFTER && card.wants_time(m.cycles) {
+                // The host has stopped pulling audio, so the ring stays full and no audio is
+                // queued. Card work (paced SysEx and its replies) still needs machine cycles, so run
+                // one chunk here instead of sleeping. Its audio is discarded, and the MIDI origin is
+                // moved past those cycles, since the host never hears them.
+                let start = m.cycles;
+                feed_ext_audio(m, in_frames, ext_keep);
+                run_chunk(m, start + opts.chunk_cycles, &mut pending, false);
+                let _ = m.board.dsp.take_capture();
+                origin += m.cycles - start;
+                state::serve(m, &state);
+                card.pump(m, shared);
+                shared.cycles.store(m.cycles, Ordering::Relaxed);
+                publish_display(m, shared, &config.framebuffer, synth_sync, &mut last_fb);
+                continue;
+            }
+            publish_display(m, shared, &config.framebuffer, synth_sync, &mut last_fb);
             std::thread::sleep(IDLE_SLEEP);
             continue;
         }
         while ring.capacity - frames.slots() < goal && !stop.load(Ordering::Relaxed) {
+            full_since = None;
+            feed_ext_audio(m, in_frames, ext_keep);
             let end = m.cycles + opts.chunk_cycles;
             let busy = Instant::now();
             run_chunk(m, end, &mut pending, !prerolled);
             Shared::add(&shared.busy_nanos, busy.elapsed().as_nanos() as u64);
             state::serve(m, &state);
+            card.pump(m, shared);
             let mut produced = 0u64;
             for [l, r] in m.board.dsp.take_capture() {
                 if frames.push([to_f32(l), to_f32(r)]).is_ok() {
@@ -278,16 +530,23 @@ fn play(
             }
             shared.skipped_cycles.store(m.skipped_cycles, Ordering::Relaxed);
             publish_dsp(m, shared, &mut last_dsp);
-            // Also publish while catching up: a consumer that keeps the ring from filling must
-            // still see the display (publishing is rate-limited to FB_INTERVAL).
-            publish_framebuffer(m, shared, &config.framebuffer, &mut last_fb);
+            publish_display(m, shared, &config.framebuffer, synth_sync, &mut last_fb);
         }
-        publish_framebuffer(m, shared, &config.framebuffer, &mut last_fb);
+        publish_display(m, shared, &config.framebuffer, synth_sync, &mut last_fb);
     }
 }
 
-/// Apply one front-panel input. The panel's reports go to the host over SCIF channel 2.
-fn apply_panel(m: &mut Machine, input: PanelInput) {
+/// Move the host's external audio input into the machine, then trim the machine's backlog to `keep`
+/// frames, dropping the oldest. Allocation-free: the machine's FIFO is preallocated.
+fn feed_ext_audio(m: &mut Machine, in_frames: &mut rtrb::Consumer<[f32; 2]>, keep: usize) {
+    while let Ok([l, r]) = in_frames.pop() {
+        m.board.dsp.push_ext_audio([from_f32(l), from_f32(r)]);
+    }
+    m.board.dsp.trim_ext_audio(keep);
+}
+
+/// Apply one front-panel input or raw MIDI/SysEx message.
+fn apply_panel(m: &mut Machine, input: PanelInput, card: &mut CardSync) {
     match input {
         PanelInput::Analog { ch, value } => {
             let report = m.board.panel.set_analog(ch, value);
@@ -300,6 +559,139 @@ fn apply_panel(m: &mut Machine, input: PanelInput) {
         PanelInput::Tap { switch } => m.tap_switch(switch),
         PanelInput::Dial { steps } => m.turn_dial(steps),
         PanelInput::Knob { knob, value } => m.set_knob(knob, value),
+        PanelInput::MidiRaw(bytes) => card.midi_raw(m, bytes),
+    }
+}
+
+/// Card readback and paced `SysEx` output, owned by the worker. Host `SysEx` (parameter writes and dump
+/// requests) goes out one message at a time through `outbox`, on every model. On a VC card the
+/// firmware's MIDI OUT is parsed into `readback`, and the card is read again whenever the outbox has
+/// been idle for [`CARD_REFRESH_CYCLES`]; on V-Synth 2.0 MIDI OUT is left alone.
+struct CardSync {
+    outbox: SysexOutbox,
+    readback: Option<Readback>,
+    /// The machine cycle of the next idle refresh of the card image.
+    refresh_at: u64,
+    /// The machine cycle until which the firmware is still expected to answer the last `SysEx` sent.
+    reply_until: u64,
+    /// The machine cycle until which missing stored patch names are still waited for.
+    names_until: u64,
+}
+
+struct Readback {
+    model: Model,
+    parser: SysexParser,
+    image: CardImage,
+    names: PatchNames,
+}
+
+impl CardSync {
+    fn new(card: CardMode) -> Self {
+        let readback = Model::from_card(card).map(|model| Readback {
+            model,
+            parser: SysexParser::default(),
+            image: CardImage::new(model),
+            names: PatchNames::new(model),
+        });
+        Self { outbox: SysexOutbox::default(), readback, refresh_at: 0, reply_until: 0, names_until: 0 }
+    }
+
+    /// Whether the card needs machine time at `now`: `SysEx` is still queued, the last message's
+    /// reply is still expected, or stored patch names requested at start are still missing (until
+    /// [`NAMES_CYCLES`] after the start). Machine time only advances while the worker runs the
+    /// machine, so while the host is not pulling audio this is what keeps the paced queue moving.
+    /// Applies to every model, since host `SysEx` goes through the same outbox.
+    fn wants_time(&self, now: u64) -> bool {
+        let names_missing = now < self.names_until && self.readback.as_ref().is_some_and(|rb| !rb.names.is_complete());
+        !self.outbox.is_empty() || now < self.reply_until || names_missing
+    }
+
+    /// Called when the machine reaches the play screen (booted or from a snapshot): start with an
+    /// empty MIDI OUT, ask the card for its temporary area, and ask once for its stored patch names.
+    fn start(&mut self, m: &mut Machine) {
+        if let Some(model) = self.readback.as_ref().map(|rb| rb.model) {
+            m.board.soc.sci_out.clear();
+            self.request_dump(model);
+            for req in card_sysex::name_requests(model) {
+                self.outbox.push(req);
+            }
+            self.refresh_at = m.cycles + CARD_REFRESH_CYCLES;
+            self.names_until = m.cycles + NAMES_CYCLES;
+        }
+    }
+
+    fn request_dump(&mut self, model: Model) {
+        for req in card_sysex::dump_requests(model) {
+            self.outbox.push(req);
+        }
+    }
+
+    /// Parse the MIDI OUT bytes produced since the last call into the card image, publishing the
+    /// image when a byte changed, then send the next `SysEx` if it is due.
+    fn pump(&mut self, m: &mut Machine, shared: &Shared) {
+        if let Some(rb) = self.readback.as_mut() {
+            let bytes = std::mem::take(&mut m.board.soc.sci_out);
+            let mut changed = false;
+            let mut names_changed = false;
+            for dt1 in rb.parser.push(&bytes) {
+                changed |= rb.image.apply(&dt1);
+                names_changed |= rb.names.apply(&dt1);
+            }
+            if changed
+                && let Ok(mut slot) = shared.card_image.lock()
+            {
+                *slot = Some(rb.image.clone());
+            }
+            if names_changed
+                && let Ok(mut slot) = shared.card_names.lock()
+            {
+                *slot = Some(rb.names.clone());
+            }
+        }
+        if let Some(model) = self.readback.as_ref().map(|rb| rb.model) {
+            if !self.outbox.is_empty() {
+                self.refresh_at = m.cycles + CARD_REFRESH_CYCLES;
+            } else if m.cycles >= self.refresh_at {
+                self.request_dump(model);
+                self.refresh_at = m.cycles + CARD_REFRESH_CYCLES;
+            }
+        }
+        if let Some(msg) = self.outbox.due(m.cycles) {
+            self.reply_until = m.cycles + card_sysex::send_cycles(msg.len()) + REPLY_CYCLES;
+            m.board.soc.serial_rx_push(1, &msg);
+            if msg[0] != 0xF0 {
+                self.after_non_sysex(m, &msg);
+            }
+        }
+    }
+
+    /// A `MidiRaw` input. `SysEx` is queued and paced. Other bytes reach MIDI IN at once when no `SysEx`
+    /// is waiting; otherwise they queue behind it, so a Program Change cannot overtake a parameter write
+    /// sent before it. A Program Change on a card schedules a dump after the patch has had time to load.
+    fn midi_raw(&mut self, m: &mut Machine, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
+        if bytes[0] == 0xF0 {
+            self.outbox.push(bytes);
+            return;
+        }
+        if !self.outbox.is_empty() {
+            self.outbox.push_non_sysex(bytes);
+            return;
+        }
+        m.board.soc.serial_rx_push(1, &bytes);
+        self.after_non_sysex(m, &bytes);
+    }
+
+    /// After a non-`SysEx` message reached MIDI IN: a Program Change on a card holds the next message
+    /// for the patch to load, then asks for a dump.
+    fn after_non_sysex(&mut self, m: &mut Machine, bytes: &[u8]) {
+        let program_change = bytes.iter().any(|&b| (b & 0xF0) == 0xC0);
+        if program_change && let Some(model) = self.readback.as_ref().map(|rb| rb.model) {
+            self.outbox.hold_until(m.cycles + PATCH_SETTLE_CYCLES);
+            self.request_dump(model);
+        }
     }
 }
 
@@ -340,6 +732,11 @@ fn to_f32(word: i32) -> f32 {
     (word as f32 / FULL_SCALE).clamp(-1.0, 1.0)
 }
 
+#[allow(clippy::cast_possible_truncation, reason = "clamped to [-1.0, 1.0] before scaling to 32-bit signed")]
+fn from_f32(sample: f32) -> i32 {
+    (sample.clamp(-1.0, 1.0) * 2_147_483_520.0) as i32
+}
+
 /// Publish the native DSP's counters and gate decision, at most every [`DSP_INTERVAL`] (the gate
 /// report is a string copy).
 fn publish_dsp(m: &Machine, shared: &Shared, last: &mut Option<Instant>) {
@@ -363,7 +760,13 @@ fn publish_dsp(m: &Machine, shared: &Shared, last: &mut Option<Instant>) {
     }
 }
 
-fn publish_framebuffer(m: &Machine, shared: &Shared, fb: &Framebuffer, last: &mut Option<Instant>) {
+fn publish_display(
+    m: &Machine,
+    shared: &Shared,
+    fb: &Framebuffer,
+    synth_sync: &mut SynthSync,
+    last: &mut Option<Instant>,
+) {
     if !shared.framebuffer_enabled.load(Ordering::Relaxed) {
         return;
     }
@@ -372,7 +775,13 @@ fn publish_framebuffer(m: &Machine, shared: &Shared, fb: &Framebuffer, last: &mu
         return;
     }
     *last = Some(now);
-    if let Ok(mut buf) = shared.framebuffer.lock() {
+    let hd_on = shared.hd_enabled.load(Ordering::Relaxed);
+    let has_synth = synth_sync.publish_synth(m, shared);
+    // Only rasterize the 320×240 VRAM LCD when in LCD skin OR when no native synth state is active
+    // (e.g., VC-1 D-50 or VC-2 Vocal Designer mode). In Native HD V-Synth mode, zero VRAM cost!
+    if (!hd_on || !has_synth)
+        && let Ok(mut buf) = shared.framebuffer.lock()
+    {
         buf.resize(fb.pixels(), 0);
         m.board.video.render(&mut buf, fb.width, fb.height, fb.base, fb.stride);
     }

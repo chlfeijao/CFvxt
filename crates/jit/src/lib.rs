@@ -236,10 +236,16 @@ pub struct Jit {
     region_hot: u64,
     /// Regions count their units and edges (set by `SH4_JIT_PROFILE`).
     profile: bool,
-    /// Loop-stop bitmap read by compiled code (see [`runtime::BlockCtx::stops`]).
+    /// Loop-stop + hook-stop bitmap read by compiled code (see [`runtime::BlockCtx::stops`]).
     stops: Box<[u8]>,
+    /// Persistent portion of `stops` (`loop_stops` + `extra_stops`), used to clear `temp_stops` in O(1).
+    base_stops: Box<[u8]>,
     /// Whether the loop heads of compiled blocks are in `stops` (see [`Jit::set_loop_stops`]).
     loop_stops: bool,
+    /// Fixed host hook PCs that always break blocks/regions and return to the host dispatcher.
+    extra_stops: Vec<u32>,
+    /// Up to two transient return-PC stops (set/cleared in O(1) without flushing).
+    temp_stops: [Option<u32>; 2],
     /// Executions a block needs before it is compiled; below that the host interprets its steps.
     /// 1 compiles on first use (the default).
     hot_after: u32,
@@ -306,7 +312,10 @@ impl Jit {
             region_hot,
             profile: std::env::var_os("SH4_JIT_PROFILE").is_some(),
             stops: vec![0; runtime::STOP_BYTES].into_boxed_slice(),
+            base_stops: vec![0; runtime::STOP_BYTES].into_boxed_slice(),
             loop_stops: false,
+            extra_stops: Vec::new(),
+            temp_stops: [None, None],
             hot_after: 1,
             cold: HashMap::new(),
             worker: None,
@@ -344,13 +353,58 @@ impl Jit {
             return;
         }
         self.loop_stops = on;
-        self.stops.fill(0);
-        if on {
+        self.rebuild_stops();
+    }
+
+    /// Set fixed host hook PCs that must always leave compiled code and return to the dispatcher
+    /// (e.g. HD graphics draw-call entry points). Flushes compiled code only when adding new PCs
+    /// so no previously compiled block/region can jump past them.
+    pub fn set_extra_stops(&mut self, pcs: &[u32]) {
+        if self.extra_stops == pcs {
+            return;
+        }
+        let had = !self.extra_stops.is_empty();
+        self.extra_stops.clear();
+        self.extra_stops.extend_from_slice(pcs);
+        if !pcs.is_empty() || had {
+            if !pcs.is_empty() && (self.live > 0 || !self.pending.is_empty()) {
+                self.flush();
+            }
+            self.rebuild_stops();
+        }
+    }
+
+    /// Set up to two transient stop PCs (such as active function return addresses) in O(1) time
+    /// without flushing or recompiling.
+    pub fn set_temp_stops(&mut self, a: Option<u32>, b: Option<u32>) {
+        if self.temp_stops == [a, b] {
+            return;
+        }
+        for old in self.temp_stops.into_iter().flatten() {
+            let byte = stop_byte(old);
+            self.stops[byte] = self.base_stops[byte];
+        }
+        self.temp_stops = [a, b];
+        for pc in self.temp_stops.into_iter().flatten() {
+            set_stop(&mut self.stops, pc);
+        }
+    }
+
+    fn rebuild_stops(&mut self) {
+        self.base_stops.fill(0);
+        if self.loop_stops {
             for entry in self.entries.iter().flatten() {
                 for pc in codegen::loop_heads(&entry.steps) {
-                    set_stop(&mut self.stops, pc);
+                    set_stop(&mut self.base_stops, pc);
                 }
             }
+        }
+        for &pc in &self.extra_stops {
+            set_stop(&mut self.base_stops, pc);
+        }
+        self.stops.copy_from_slice(&self.base_stops);
+        for pc in self.temp_stops.into_iter().flatten() {
+            set_stop(&mut self.stops, pc);
         }
     }
 
@@ -481,7 +535,7 @@ impl Jit {
         if self.failed.contains(&(pc, key)) || !self.tier_up(pc, key) {
             return;
         }
-        let steps = discover::discover(bus, pc, key);
+        let steps = discover::discover_with_stops(bus, pc, key, &self.extra_stops);
         if steps.is_empty() {
             return;
         }
@@ -630,7 +684,7 @@ impl Jit {
 
     /// Compile the block at `pc` under `key` (a region of one unit).
     fn compile<B: Bus>(&mut self, bus: &mut B, pc: u32, key: Key) -> Option<u32> {
-        let steps = discover::discover(bus, pc, key);
+        let steps = discover::discover_with_stops(bus, pc, key, &self.extra_stops);
         if steps.is_empty() {
             return None;
         }
@@ -646,7 +700,7 @@ impl Jit {
         if self.live >= MAX_LIVE {
             return None;
         }
-        let region = Region::form(bus, pc, key)?;
+        let region = Region::form_with_stops(bus, pc, key, &self.extra_stops)?;
         let id = self.define(bus, &region, true);
         if id.is_none() {
             self.stats.region_failures += 1;
@@ -692,6 +746,7 @@ impl Jit {
         let steps: Vec<StepInfo> = region.units.iter().flat_map(|u| u.steps.iter().copied()).collect();
         if self.loop_stops {
             for pc in codegen::loop_heads(&steps) {
+                set_stop(&mut self.base_stops, pc);
                 set_stop(&mut self.stops, pc);
             }
         }
@@ -928,6 +983,12 @@ impl Drop for Jit {
 /// Front-cache slot for a block key.
 fn direct_slot(pc: u32, key: Key) -> usize {
     ((pc >> 1) ^ (pc >> 13) ^ u32::from(key.0)) as usize & (DIRECT_SLOTS - 1)
+}
+
+/// Byte offset of `pc` in the stop bitmap.
+fn stop_byte(pc: u32) -> usize {
+    let bit = (pc >> 1) as usize & (runtime::STOP_BITS - 1);
+    bit >> 3
 }
 
 /// Mark `pc` in the loop-stop bitmap (see [`runtime::BlockCtx::stops`]).

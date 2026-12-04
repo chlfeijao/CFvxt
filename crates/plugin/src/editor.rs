@@ -1,17 +1,19 @@
-//! The editor: the V-Synth XT front panel, drawn from the handoff's sprites (see `skin`) and wired
-//! to the engine.
+//! The editor: the host window for the plugin's two skins, wired to the engine.
+//!
+//! The skin is chosen in SETUP and saved with the plugin state:
+//! - the HD screen, drawn in `crate::panels::hd`, which fills the whole window;
+//! - the hardware-copy panel, drawn in `crate::panels::xt` over its own faceplate
+//!   (`skin::xt_chassis`), with the original 320 x 240 LCD in its screen.
+//!
+//! This module holds the state both skins read and write, and the helpers they share: the screen
+//! (loading view, native synth UI or firmware LCD, with pen touch), the switch, dial and knob
+//! input, the readouts, and the SETUP and BANK popovers.
 //!
 //! The LCD shows the framebuffer the engine publishes while the editor is open and takes touch. Until
 //! the engine is ready and its first picture has arrived, the LCD shows a loading screen instead.
-//! Keys send switch presses (press on mouse down, release on mouse up). The VALUE wheel sends dial
-//! detents, encoders 1 to 8 send edit knobs. SETUP opens the package, backlight and engine numbers.
-//!
-//! Key map, panel rows left to right:
-//! - MODE, MENU, FUNC, TRANSFORM (backlit; lit while held, the panel LED packets are not decoded)
-//! - EXIT, ENTER, UP, DOWN
-//! - LEFT, PANIC (all notes off), RIGHT, BANK (opens the BANK popover: BANK down and up, NUM 1 to 10)
-//! - DEC, INC, and SETUP (the small key by the status strip).
-//! - Encoders 1 to 4 (top row) and 5 to 8 (bottom row), above the MODE row.
+//! Switches send presses (press on mouse down, release on mouse up). The LCD skin's VALUE wheel sends
+//! dial detents; its edit knobs send their values. The HD face has no value wheel: its editor drives
+//! every value from its own on-screen UI. SETUP opens the package, backlight and engine numbers.
 
 use std::any::Any;
 use std::future::Future;
@@ -25,19 +27,21 @@ use nih_plug::prelude::{Editor, GuiContext, ParamSetter, ParentWindowHandle};
 use nih_plug_egui::egui::{
     self, Align2, Color32, ColorImage, Pos2, Rect, RichText, Sense, TextureHandle, TextureOptions, Vec2,
 };
-use vxt_engine::{PanelInput, Stats, Status, Switch, ENGINE_RATE};
+use vxt_engine::{CardMode, PanelInput, Stats, Status, Switch, SynthCatalog, ENGINE_RATE};
 
 use crate::hub::{Hub, Snapshot};
-use crate::skin::layout::{self, Area, Backlight, Key, KeyState, Kind, Scene, ENCODER_SIZE, SCREEN};
-use crate::skin::{self, Led, Readouts, Sheet};
+use crate::native_ui::card::CardUiState;
+use crate::native_ui::{self, kit, theme, NativeAction, NativeUiState};
+use crate::skin::layout::{self, Area, Backlight, SkinMode};
+use crate::skin::{self, Readouts};
 use crate::VxtParams;
 
 /// LCD size in pixels, as the engine's default framebuffer.
 pub const LCD_WIDTH: usize = 320;
 pub const LCD_HEIGHT: usize = 240;
 /// The last LCD column and row, as the float bounds the pen position is clamped to.
-const LCD_MAX_X: f32 = 319.0;
-const LCD_MAX_Y: f32 = 239.0;
+pub(crate) const LCD_MAX_X: f32 = 319.0;
+pub(crate) const LCD_MAX_Y: f32 = 239.0;
 
 /// The analog channels of the front-panel model (`machine::panel::ANALOG_CHANNELS`).
 const ADC_CHANNELS: usize = 32;
@@ -50,20 +54,20 @@ const ADC_RESET: u16 = 0x200;
 const ADC_MAX: u16 = 0x3FF;
 
 /// The edit knobs the engine takes, numbered 0..8 (the panel's encoders 1 to 8).
-const KNOB_COUNT: usize = 8;
+pub(crate) const KNOB_COUNT: usize = 8;
 /// Largest knob value (7 bits).
-const KNOB_MAX: u8 = 127;
+pub(crate) const KNOB_MAX: u8 = 127;
 /// Value a knob starts at. Nothing is sent until a knob is turned.
 const KNOB_START: u8 = 64;
 /// Pixels of drag (or points of scroll) per knob step.
 const KNOB_STEP: f32 = 2.0;
 /// Pixels of drag, or points of scroll, per value step of the dial.
-const DIAL_STEP: f32 = 8.0;
+pub(crate) const DIAL_STEP: f32 = 8.0;
 /// Most dial steps one frame may send, so a fast fling cannot queue seconds of taps.
 const DIAL_STEPS_PER_FRAME: f32 = 16.0;
 
 /// The switches of the BANK popover's NUM keys, 1 to 10.
-const NUM_SWITCHES: [Switch; 10] = [
+pub(crate) const NUM_SWITCHES: [Switch; 10] = [
     Switch::Num1,
     Switch::Num2,
     Switch::Num3,
@@ -78,12 +82,6 @@ const NUM_SWITCHES: [Switch; 10] = [
 
 const BG: Color32 = Color32::from_rgb(0x17, 0x19, 0x1d);
 const PANEL: Color32 = Color32::from_rgb(0x22, 0x25, 0x2b);
-const TEXT: Color32 = Color32::from_rgb(0xd8, 0xdb, 0xe0);
-const MUTED: Color32 = Color32::from_rgb(0x80, 0x86, 0x90);
-const PILL_READY: Color32 = Color32::from_rgb(0x2e, 0x6e, 0x4a);
-const PILL_BUSY: Color32 = Color32::from_rgb(0x8a, 0x5f, 0x1a);
-const PILL_ERROR: Color32 = Color32::from_rgb(0x8c, 0x2c, 0x2c);
-const PILL_IDLE: Color32 = Color32::from_rgb(0x3a, 0x3f, 0x47);
 
 /// The package file dialog's future. `Send` so the editor state can cross threads.
 type PickFuture = Pin<Box<dyn Future<Output = Option<rfd::FileHandle>> + Send>>;
@@ -91,43 +89,51 @@ type PickFuture = Pin<Box<dyn Future<Output = Option<rfd::FileHandle>> + Send>>;
 /// Editor state. Kept by the plugin's editor for as long as the plugin lives, so the controls
 /// keep their values between openings.
 pub struct State {
-    hub: Arc<Hub>,
-    params: Arc<VxtParams>,
-    /// The panel's sprites as textures. Uploaded by [`build`] when the editor opens.
-    sheet: Option<Sheet>,
+    pub(crate) hub: Arc<Hub>,
+    pub(crate) params: Arc<VxtParams>,
     /// The backlight colour, saved in the plugin state.
-    backlight: Backlight,
+    pub(crate) backlight: Backlight,
+    /// Visual skin mode (`Hd` native studio synth UI or `Lcd` original 320×240 LCD), saved in plugin state.
+    pub(crate) skin: SkinMode,
+    /// Active V-Card OS (`V-Synth 2.0`, `VC-1 D-50`, or `VC-2 Vocal Designer`), saved in plugin state.
+    pub(crate) card: CardMode,
     /// Whether the SETUP and BANK popovers are open.
-    setup_open: bool,
-    bank_open: bool,
-    /// The LCD texture of the current window. Recreated by [`build`].
-    lcd: Option<TextureHandle>,
+    pub(crate) setup_open: bool,
+    pub(crate) bank_open: bool,
+    /// The original 320×240 LCD texture of the current window. Recreated by [`build`].
+    pub(crate) lcd: Option<TextureHandle>,
     /// The framebuffer last uploaded to `lcd`.
-    lcd_shown: Vec<u32>,
+    pub(crate) lcd_shown: Vec<u32>,
+    /// Native interactive studio synth UI state (used in `SkinMode::Hd` on V-Synth 2.0).
+    pub(crate) native_ui: NativeUiState,
+    /// The VC-1 / VC-2 native editors' state (the card image and their pages).
+    pub(crate) card_ui: CardUiState,
+    /// Static 512-patch + PCM waveform catalog from the running engine.
+    pub(crate) catalog: Option<Arc<SynthCatalog>>,
     /// Analog channel values the sliders show.
-    adc: [u16; ADC_CHANNELS],
+    pub(crate) adc: [u16; ADC_CHANNELS],
     /// Engine generation the panel state was last sent to.
-    adc_generation: u64,
+    pub(crate) adc_generation: u64,
     /// The pen on the LCD: whether a press started there, and the pixel last sent.
-    pen_active: bool,
-    pen: Option<(u16, u16)>,
+    pub(crate) pen_active: bool,
+    pub(crate) pen: Option<(u16, u16)>,
     /// The switch whose button is held down, if any.
-    held_switch: Option<Switch>,
+    pub(crate) held_switch: Option<Switch>,
     /// Dial drag or scroll not yet turned into steps, and the dial's net steps (for the dimple).
-    dial_drag: f32,
-    dial_turn: i32,
+    pub(crate) dial_drag: f32,
+    pub(crate) dial_turn: i32,
     /// The edit knobs' values (0..=127, shown on the encoder pointers), and each knob's drag or
     /// scroll not yet turned into steps.
-    knobs: [u8; KNOB_COUNT],
-    knob_drag: [f32; KNOB_COUNT],
+    pub(crate) knobs: [u8; KNOB_COUNT],
+    pub(crate) knob_drag: [f32; KNOB_COUNT],
     /// Stats at the last rate sample, and the rates derived from the two.
-    last_stats: Option<(Instant, Stats)>,
-    speed: Option<f64>,
-    cpu_load: Option<f64>,
+    pub(crate) last_stats: Option<(Instant, Stats)>,
+    pub(crate) speed: Option<f64>,
+    pub(crate) cpu_load: Option<f64>,
     /// The package file dialog while it is open. Polled once per frame, never blocked on.
-    pending_pick: Mutex<Option<PickFuture>>,
+    pub(crate) pending_pick: Mutex<Option<PickFuture>>,
     /// The package path typed or pasted into the SETUP popover.
-    package_text: String,
+    pub(crate) package_text: String,
 }
 
 impl State {
@@ -136,21 +142,21 @@ impl State {
     pub fn new(hub: Arc<Hub>, params: Arc<VxtParams>) -> Self {
         let mut adc = [ADC_RESET; ADC_CHANNELS];
         adc[ADC_BOOT_CHANNEL] = 0;
-        let backlight = params
-            .backlight
-            .lock()
-            .ok()
-            .and_then(|name| Backlight::from_name(&name))
-            .unwrap_or_default();
+        let Saved { backlight, skin, card } = Saved::read(&params, &hub);
+        hub.set_hd_wanted(skin == SkinMode::Hd);
         Self {
             hub,
             params,
-            sheet: None,
             backlight,
+            skin,
+            card,
             setup_open: false,
             bank_open: false,
             lcd: None,
             lcd_shown: Vec::new(),
+            native_ui: NativeUiState::default(),
+            card_ui: CardUiState::default(),
+            catalog: None,
             adc,
             adc_generation: 0,
             pen_active: false,
@@ -182,24 +188,61 @@ impl State {
     }
 }
 
-/// Window construction, run each time the editor opens. Sets the theme and the fonts, uploads the
-/// panel's sprites and creates the LCD texture.
+/// The settings the plugin state carries for the editor: backlight, skin and card.
+struct Saved {
+    backlight: Backlight,
+    skin: SkinMode,
+    card: CardMode,
+}
+
+impl Saved {
+    /// Read them from `params`, with the defaults (and the engine's card) for missing ones.
+    fn read(params: &VxtParams, hub: &Hub) -> Self {
+        let backlight = params
+            .backlight
+            .lock()
+            .ok()
+            .and_then(|name| Backlight::from_name(&name))
+            .unwrap_or_default();
+        let skin = params
+            .skin
+            .lock()
+            .ok()
+            .and_then(|name| SkinMode::from_name(&name))
+            .unwrap_or_default();
+        let card = params
+            .card
+            .lock()
+            .ok()
+            .and_then(|name| CardMode::from_name(&name))
+            .unwrap_or_else(|| hub.card());
+        Self { backlight, skin, card }
+    }
+}
+
+/// Window construction, run each time the editor opens. Takes the saved settings, sets the theme
+/// and the fonts and creates the LCD texture.
 pub fn build(ctx: &egui::Context, state: &mut State) {
+    // The host may have loaded a saved state since the editor was made (the editor is made with
+    // the plugin, before the host restores a project), and the window was sized for that state's
+    // skin: take the saved settings again, so the skin drawn is the one the window is sized for.
+    let Saved { backlight, skin, card } = Saved::read(&state.params, &state.hub);
+    state.backlight = backlight;
+    state.skin = skin;
+    state.card = card;
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = BG;
     visuals.window_fill = PANEL;
     ctx.set_visuals(visuals);
     ctx.set_fonts(skin::fonts());
-    state.sheet = match Sheet::load(ctx) {
-        Ok(sheet) => Some(sheet),
-        Err(e) => {
-            log::error!("panel skin did not load: {e}");
-            None
-        }
-    };
+    crate::window_scale::configure(ctx);
     let black = ColorImage::new([LCD_WIDTH, LCD_HEIGHT], Color32::BLACK);
     state.lcd = Some(ctx.load_texture("vxt-lcd", black, TextureOptions::NEAREST));
     state.lcd_shown.clear();
+    state.native_ui.reset();
+    state.card_ui.reset();
+    state.catalog = None;
+    state.hub.set_hd_wanted(state.skin == SkinMode::Hd);
 }
 
 /// Per-frame update: the host's repaint loop calls this with the window's context.
@@ -214,8 +257,17 @@ pub fn draw(ctx: &egui::Context, state: &mut State) {
     refresh_lcd(ctx, state);
     sample_rates(state);
     let snap = state.hub.snapshot();
+    crate::window_scale::apply_zoom(ctx, &state.params.editor_state, state.skin);
 
-    egui::CentralPanel::default().frame(egui::Frame::NONE.fill(BG)).show(ctx, |ui| panel(ui, state, &snap));
+    egui::CentralPanel::default().frame(egui::Frame::NONE.fill(BG)).show(ctx, |ui| {
+        // The panel at its design size, centred: the whole window unless the host left the window
+        // another shape (a refused resize), when the spare space stays background.
+        let area = crate::window_scale::panel_rect(ui.max_rect(), crate::editor_size(state.skin));
+        let mut panel_ui = ui.new_child(egui::UiBuilder::new().max_rect(area));
+        panel_ui.set_clip_rect(area);
+        panel(&mut panel_ui, state, &snap);
+        crate::window_scale::resize_grip(ui, &state.params.editor_state, state.skin);
+    });
     setup_window(ctx, state, &snap);
     bank_window(ctx, state);
 }
@@ -230,6 +282,9 @@ fn resend_panel_state(state: &mut State) {
     state.adc_generation = generation;
     // The new engine's picture is not the old one: the loading screen shows until it arrives.
     state.lcd_shown.clear();
+    state.native_ui.reset();
+    state.card_ui.reset();
+    state.catalog = None;
     for (ch, &value) in state.adc.iter().enumerate() {
         if ch != ADC_BOOT_CHANNEL {
             send_analog(&state.hub, ch, value);
@@ -244,20 +299,52 @@ fn send_analog(hub: &Hub, ch: usize, value: u16) {
     }
 }
 
-/// Upload the engine's latest framebuffer when it changed.
+/// Sync live native synth state + 512-patch catalog, and upload the original 320×240 VRAM LCD
+/// texture whenever the LCD skin or a V-Card (VC-1 / VC-2) is active.
 fn refresh_lcd(ctx: &egui::Context, state: &mut State) {
-    let Some(framebuffer) = state.hub.framebuffer() else {
-        return;
-    };
-    if framebuffer == state.lcd_shown {
+    adopt_hub_card(state);
+    if state.catalog.is_none() {
+        state.catalog = state.hub.synth_catalog();
+    }
+    let incoming = state.hub.synth_state(state.native_ui.engine_generation);
+    let pointer_down = ctx.input(|i| i.pointer.any_down());
+    state.native_ui.sync_from_engine(incoming, pointer_down);
+    if state.card != CardMode::VSynth {
+        let image = state.hub.card_image(state.card_ui.engine_generation).filter(|image| image.card() == state.card);
+        state.card_ui.sync_from_engine(image, pointer_down);
+        if let Some(names) = state.hub.card_patch_names(state.card_ui.names_generation).filter(|n| n.card() == state.card) {
+            state.card_ui.names_generation = names.generation;
+            state.card_ui.names = Some(names);
+        }
+    }
+
+    if !shows_native_ui(state) {
+        let Some(framebuffer) = state.hub.framebuffer() else {
+            return;
+        };
+        if framebuffer == state.lcd_shown {
+            return;
+        }
+        let image = State::lcd_image(&framebuffer);
+        match state.lcd.as_mut() {
+            Some(texture) => texture.set(image, TextureOptions::NEAREST),
+            None => state.lcd = Some(ctx.load_texture("vxt-lcd", image, TextureOptions::NEAREST)),
+        }
+        state.lcd_shown = framebuffer;
+    }
+}
+
+/// Adopt the hub's V-Card when it changed under the editor, as when a project with another card is
+/// loaded. The V-Card selector sets the hub first, so for it this finds nothing to do.
+fn adopt_hub_card(state: &mut State) {
+    let card = state.hub.card();
+    if card == state.card {
         return;
     }
-    let image = State::lcd_image(&framebuffer);
-    match state.lcd.as_mut() {
-        Some(texture) => texture.set(image, TextureOptions::NEAREST),
-        None => state.lcd = Some(ctx.load_texture("vxt-lcd", image, TextureOptions::NEAREST)),
-    }
-    state.lcd_shown = framebuffer;
+    state.card = card;
+    state.native_ui.reset();
+    state.card_ui.reset();
+    state.lcd_shown.clear();
 }
 
 /// Speed and CPU load, sampled from the engine's counters about twice a second.
@@ -285,134 +372,163 @@ fn sample_rates(state: &mut State) {
     }
 }
 
-/// The status pill's text and fill for a snapshot (shown in the SETUP popover).
+/// Width of the SETUP popover's content, and of the BANK popover's five key columns.
+const POPOVER_WIDTH: f32 = 420.0;
+/// Where the SETUP popover's top edge sits below the top of the window, and the space its frame
+/// margins, header and rule take above the body.
+const SETUP_TOP: f32 = 48.0;
+const SETUP_CHROME: f32 = 36.0 + 22.0 + 24.0;
+const BANK_WIDTH: f32 = 5.0 * 56.0 + 4.0 * 8.0;
+/// The label column of a SETUP row, the gap after it, and the control column that is left.
+const LABEL_WIDTH: f32 = 96.0;
+const ROW_GAP: f32 = 14.0;
+const CONTROL_WIDTH: f32 = POPOVER_WIDTH - LABEL_WIDTH - ROW_GAP;
+/// Status dot colours: ready, busy and error. With no package the dot is muted.
+const DOT_READY: Color32 = Color32::from_rgb(0x5A, 0xA4, 0x2F);
+const DOT_BUSY: Color32 = Color32::from_rgb(0xE0, 0x9A, 0x2A);
+const DOT_ERROR: Color32 = Color32::from_rgb(0xE0, 0x36, 0x2A);
+
+/// The status text and dot colour for a snapshot (shown in the SETUP popover).
 fn status_pill(snap: &Snapshot) -> (String, Color32) {
     if let Some(error) = &snap.error {
-        return (format!("Error: {error}"), PILL_ERROR);
+        return (format!("Error: {error}"), DOT_ERROR);
     }
     match &snap.status {
-        None if snap.package.is_none() => ("No package".into(), PILL_IDLE),
-        None | Some(Status::Starting) => ("Starting".into(), PILL_BUSY),
-        Some(Status::LoadingSnapshot) => ("Loading snapshot".into(), PILL_BUSY),
-        Some(Status::Booting { percent }) => (format!("Booting {percent:.0}%"), PILL_BUSY),
-        Some(Status::Ready { .. }) => ("Ready".into(), PILL_READY),
-        Some(Status::Failed(message)) => (format!("Error: {message}"), PILL_ERROR),
+        None if snap.package.is_none() => ("No package".into(), theme::INK_MUTED),
+        None | Some(Status::Starting) => ("Starting".into(), DOT_BUSY),
+        Some(Status::LoadingSnapshot) => ("Loading snapshot".into(), DOT_BUSY),
+        Some(Status::Booting { percent }) => (format!("Booting {percent:.0}%"), DOT_BUSY),
+        Some(Status::Ready { .. }) => ("Ready".into(), DOT_READY),
+        Some(Status::Failed(message)) => (format!("Error: {message}"), DOT_ERROR),
     }
 }
 
-fn pill(ui: &mut egui::Ui, text: &str, fill: Color32) {
-    let shown: String = text.chars().take(90).collect();
-    let response = egui::Frame::NONE
-        .fill(fill)
-        .corner_radius(12)
-        .inner_margin(egui::Margin::symmetric(10, 4))
-        .show(ui, |ui| ui.label(RichText::new(shown).small().color(Color32::WHITE)))
-        .response;
-    if text.chars().count() > 90 {
+/// The status row: a dot in the state's colour, then the status text. Text too long for the row is
+/// cut short, and the full text shows on hover.
+fn status_line(ui: &mut egui::Ui, text: &str, dot: Color32) {
+    let font = theme::font_ui(ui.painter(), 12.0);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 16.0), Sense::hover());
+    let painter = ui.painter();
+    painter.circle_filled(Pos2::new(rect.left() + 3.0, rect.center().y), 3.0, dot);
+    let shown = kit::ellipsize(painter, &font, text, rect.width() - 14.0);
+    painter.text(Pos2::new(rect.left() + 14.0, rect.center().y), Align2::LEFT_CENTER, &shown, font, theme::INK);
+    if shown != text {
         response.on_hover_text(text);
     }
 }
 
-/// The panel's screen area, in the window's coordinates.
-fn screen_rect(origin: Pos2) -> Rect {
-    area_rect(origin, SCREEN)
-}
-
-fn area_rect(origin: Pos2, area: Area) -> Rect {
+pub(crate) fn area_rect(origin: Pos2, area: Area) -> Rect {
     Rect::from_min_size(origin + Vec2::new(area.x, area.y), Vec2::new(area.w, area.h))
 }
 
 /// An interaction over `area` of the panel, with an id made from `salt`.
-fn hit(ui: &mut egui::Ui, origin: Pos2, area: Area, salt: impl std::hash::Hash) -> egui::Response {
+pub(crate) fn hit(ui: &mut egui::Ui, origin: Pos2, area: Area, salt: impl std::hash::Hash) -> egui::Response {
     let id = ui.id().with(salt);
     ui.interact(area_rect(origin, area), id, Sense::click_and_drag())
 }
 
-/// The whole panel: its keys, encoders, value wheel, LCD and status strip, in one fixed window.
-/// Input comes first, then the scene is painted from the states it produced.
+/// The whole panel for the current skin. Each skin owns its layout, painting and input in
+/// `crate::panels`; they share the screen, switch, dial and knob helpers in this module.
 fn panel(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
-    let ctx = ui.ctx().clone();
-    let pixels_per_point = ctx.pixels_per_point();
-    let origin = ui.max_rect().min;
-    let mut scene = Scene { backlight: state.backlight, ..Scene::default() };
+    match state.skin {
+        SkinMode::Hd => crate::panels::hd::panel(ui, state, snap),
+        SkinMode::Lcd => crate::panels::xt::panel(ui, state, snap),
+    }
+}
 
-    for key in Key::ALL {
-        let response = hit(ui, origin, key.area(), ("key", key as u8));
-        let down = response.is_pointer_button_down_on();
-        scene.keys[key as usize] = KeyState {
-            hover: response.hovered(),
-            pressed: down,
-            lit: key.kind() == Kind::Page && down,
-        };
-        if let Some(switch) = key_switch(key) {
-            sync_switch(state, switch, down);
+/// Whether `rect` shows a native HD editor this frame: the HD skin, and live state in for the card
+/// that runs (the V-Synth editor, or the VC-1 / VC-2 editor once the card's image is complete).
+pub(crate) fn shows_native_ui(state: &State) -> bool {
+    state.skin == SkinMode::Hd
+        && match state.card {
+            CardMode::VSynth => state.native_ui.has_state,
+            card => state.card_ui.has_state && state.card_ui.model().map(vxt_engine::card_sysex::Model::card) == Some(card),
         }
-        match key {
-            Key::Setup if response.clicked() => state.setup_open = !state.setup_open,
-            Key::Bank if response.clicked() => state.bank_open = !state.bank_open,
-            Key::Panic if response.clicked() => state.hub.request_all_notes_off(),
-            Key::Dec if response.clicked() => state.dial_turn -= 1,
-            Key::Inc if response.clicked() => state.dial_turn += 1,
-            _ => {}
-        }
-        response.on_hover_text(key_hint(key));
+}
+
+/// The screen inside `rect`, for any skin: the loading view until the engine's first picture is
+/// in, then the native HD synth UI ([`shows_native_ui`]) or the firmware's 320×240 LCD scaled to
+/// `rect` with pen touch and scroll-to-dial. Dispatches the native UI's actions.
+pub(crate) fn screen_area(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot, rect: Rect) {
+    let use_native_hd = shows_native_ui(state);
+    let has_picture = use_native_hd || !state.lcd_shown.is_empty();
+    let loading = skin::loading_of(snap, has_picture);
+
+    // The pen goes to the firmware only while its LCD is visible.
+    if !use_native_hd && loading.is_none() {
+        let lcd = ui.interact(rect, ui.id().with("lcd"), Sense::click_and_drag());
+        update_pen(ui, state, &lcd, rect);
     }
 
-    for knob in 0..layout::ENCODER_COUNT {
-        let (x, y) = layout::ENCODERS[knob];
-        let response = hit(ui, origin, Area::new(x, y, ENCODER_SIZE, ENCODER_SIZE), ("encoder", knob));
-        turn_knob(ui, state, knob, &response);
-        scene.encoder_degrees[knob] = layout::encoder_degrees(state.knobs[knob]);
-        response.on_hover_text(format!("Edit knob {}: drag up or right, or scroll up, to turn it up.", knob + 1));
+    if use_native_hd {
+        let engine = engine_info(state, snap);
+        state.native_ui.engine = engine.clone();
+        state.card_ui.engine = engine;
     }
 
-    let value = hit(ui, origin, layout::VALUE_BODY, "value");
-    turn_dial(ui, state, &value);
-    value.on_hover_text(
-        "VALUE dial: drag up or right, or scroll up, to step the patch number up; down or left to step it down.",
-    );
-    scene.dimple_degrees = dimple_degrees(state.dial_turn);
+    let mut native_actions = Vec::new();
+    match &loading {
+        Some(view) => skin::draw_loading(ui.painter(), rect, view, state.backlight),
+        None if use_native_hd && state.card == CardMode::VSynth => {
+            native_actions = native_ui::draw(ui, rect, &mut state.native_ui, state.catalog.as_deref());
+        }
+        None if use_native_hd => native_actions = native_ui::card::draw(ui, rect, &mut state.card_ui),
+        None => draw_lcd(ui.painter(), state, rect),
+    }
 
-    let (led, word) = skin::state_of(snap);
-    scene.status_busy = led == Led::Busy;
-    // The loading screen replaces the LCD until the engine is ready and its first picture is in.
-    let loading = skin::loading_of(snap, !state.lcd_shown.is_empty());
+    dispatch(state, native_actions);
+}
 
-    // The LCD takes touch. Its input is handled before the painting below borrows the state.
-    let lcd = hit(ui, origin, SCREEN, "lcd");
-    update_pen(ui, state, &lcd, screen_rect(origin));
-
-    let mut blits = Vec::new();
-    scene.blits(&mut blits);
-    let painter = ui.painter();
-    match state.sheet.as_ref() {
-        Some(sheet) => {
-            for (i, blit) in blits.iter().enumerate() {
-                skin::paint_blit(painter, sheet, pixels_per_point, origin, blit);
-                if i == 0 {
-                    match &loading {
-                        Some(view) => skin::draw_loading(painter, screen_rect(origin), view, state.backlight),
-                        None => draw_lcd(painter, state, origin),
-                    }
-                }
+/// Carry out the native editors' actions: MIDI to the engine, the LCD skin, the setup window and
+/// all notes off.
+pub(crate) fn dispatch(state: &mut State, actions: Vec<NativeAction>) {
+    for action in actions {
+        match action {
+            NativeAction::MidiRaw(bytes) => {
+                state.hub.send_midi_raw(bytes);
             }
-        }
-        None => {
-            painter.text(
-                origin + Vec2::new(40.0, 40.0),
-                egui::Align2::LEFT_TOP,
-                "The panel skin did not load. See the log; the SETUP popover still works.",
-                egui::FontId::proportional(14.0),
-                TEXT,
-            );
+            NativeAction::SwitchToLcd => set_skin_mode(state, SkinMode::Lcd),
+            NativeAction::ToggleSetup => state.setup_open = !state.setup_open,
+            NativeAction::Panic => state.hub.request_all_notes_off(),
         }
     }
-    let readouts = readouts(state, snap, word);
-    skin::draw_status(painter, origin, led, &readouts, state.backlight);
+}
+
+/// The engine's light and readouts for the screen's SETUP key.
+pub(crate) fn engine_info(state: &State, snap: &Snapshot) -> native_ui::EngineInfo {
+    let (led, word) = skin::state_of(snap);
+    let r = readouts(state, snap, word);
+    let light = match led {
+        skin::Led::Idle => native_ui::EngineLight::Idle,
+        skin::Led::Busy => native_ui::EngineLight::Busy,
+        skin::Led::Ready => native_ui::EngineLight::Ready,
+        skin::Led::Warn => native_ui::EngineLight::Warn,
+    };
+    native_ui::EngineInfo {
+        light,
+        summary: format!("{}  ·  speed {}  ·  drop-outs {}  ·  latency {}", r.state, r.speed, r.dropouts, r.latency),
+    }
+}
+
+pub(crate) fn set_skin_mode(state: &mut State, mode: SkinMode) {
+    if state.skin == mode {
+        return;
+    }
+    // The new skin opens at the scale the window has now.
+    let scale = crate::window_scale::current_scale(&state.params.editor_state, state.skin);
+    state.skin = mode;
+    if let Ok(mut saved) = state.params.skin.lock() {
+        mode.name().clone_into(&mut saved);
+    }
+    state.hub.set_hd_wanted(mode == SkinMode::Hd);
+    if mode == SkinMode::Lcd {
+        state.lcd_shown.clear();
+    }
+    state.params.editor_state.set_requested_size(crate::window_scale::scaled_size(crate::editor_size(mode), scale));
 }
 
 /// The status strip's readouts for a snapshot.
-fn readouts(state: &State, snap: &Snapshot, word: &'static str) -> Readouts {
+pub(crate) fn readouts(state: &State, snap: &Snapshot, word: &'static str) -> Readouts {
     let ready = matches!(snap.status, Some(Status::Ready { .. }));
     let speed = match state.speed.filter(|_| ready) {
         Some(s) => format!("{s:.1}\u{00D7}"),
@@ -427,27 +543,52 @@ fn readouts(state: &State, snap: &Snapshot, word: &'static str) -> Readouts {
     }
 }
 
-/// The LCD texture on the screen area.
-fn draw_lcd(painter: &egui::Painter, state: &State, origin: Pos2) {
-    if let Some(texture) = &state.lcd {
+/// The original 320×240 VRAM LCD texture on the screen area (used in `SkinMode::Lcd` and when a
+/// V-Card such as VC-1 D-50 or VC-2 Vocal Designer is booted).
+pub(crate) fn draw_lcd(painter: &egui::Painter, state: &State, rect: Rect) {
+    if let Some(texture) = state.lcd.as_ref() {
         painter.image(
             texture.id(),
-            screen_rect(origin),
+            rect,
             Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
             Color32::WHITE,
         );
+        if state.skin == SkinMode::Lcd {
+            skin::draw_lcd_glass_overlay(painter, rect);
+        }
     }
 }
 
-/// The LCD pixel under a screen offset `offset` (logical points, 2 per pixel), clamped to the LCD.
+/// The LCD pixel under a screen offset `offset` (logical points) on a screen `extent` points long
+/// showing `pixels` LCD pixels, clamped to the LCD.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped to 0..size before the cast")]
-fn lcd_pixel(offset: f32, max: f32) -> u16 {
-    (offset / 2.0).floor().clamp(0.0, max) as u16
+fn lcd_pixel(offset: f32, extent: f32, pixels: usize, max: f32) -> u16 {
+    #[allow(clippy::cast_precision_loss, reason = "the LCD is 320 x 240")]
+    let per_point = pixels as f32 / extent.max(1.0);
+    (offset * per_point).floor().clamp(0.0, max) as u16
 }
 
 /// Send the pen to the engine: down at the pixel under the pointer while the press started on the
-/// LCD, moved as the pointer moves, and lifted on release. Only changes are sent.
-fn update_pen(ui: &egui::Ui, state: &mut State, response: &egui::Response, lcd_rect: Rect) {
+/// LCD, moved as the pointer moves, and lifted on release. Also forwards mouse-wheel scrolling
+/// while hovering the LCD to the VALUE dial so any selected onscreen knob or slider can be adjusted
+/// directly under the cursor. Only changes are sent.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "dial steps are clamped to +-DIAL_STEPS_PER_FRAME before the cast"
+)]
+pub(crate) fn update_pen(ui: &egui::Ui, state: &mut State, response: &egui::Response, lcd_rect: Rect) {
+    if response.hovered() {
+        let scroll = ui.input_mut(|i| std::mem::replace(&mut i.smooth_scroll_delta, Vec2::ZERO));
+        if scroll.y != 0.0 {
+            state.dial_drag += scroll.y;
+            let steps = (state.dial_drag / DIAL_STEP).trunc().clamp(-DIAL_STEPS_PER_FRAME, DIAL_STEPS_PER_FRAME);
+            if steps != 0.0 {
+                state.dial_drag -= steps * DIAL_STEP;
+                state.hub.panel_input(PanelInput::Dial { steps: steps as i8 });
+                state.dial_turn += steps as i32;
+            }
+        }
+    }
     let (held, pointer) = ui.input(|i| (i.pointer.primary_down(), i.pointer.interact_pos()));
     if !held {
         if state.pen_active {
@@ -464,57 +605,17 @@ fn update_pen(ui: &egui::Ui, state: &mut State, response: &egui::Response, lcd_r
         return;
     };
     state.pen_active = true;
-    let x = lcd_pixel(pos.x - lcd_rect.left(), LCD_MAX_X);
-    let y = lcd_pixel(pos.y - lcd_rect.top(), LCD_MAX_Y);
+    let x = lcd_pixel(pos.x - lcd_rect.left(), lcd_rect.width(), LCD_WIDTH, LCD_MAX_X);
+    let y = lcd_pixel(pos.y - lcd_rect.top(), lcd_rect.height(), LCD_HEIGHT, LCD_MAX_Y);
     if state.pen != Some((x, y)) {
         state.pen = Some((x, y));
         state.hub.panel_input(PanelInput::Touch { x, y, down: true });
     }
 }
 
-/// The engine switch a key sends, if it is a switch. PANIC, BANK and SETUP are not switches.
-fn key_switch(key: Key) -> Option<Switch> {
-    match key {
-        Key::Mode => Some(Switch::Mode),
-        Key::Menu => Some(Switch::Menu),
-        Key::Func => Some(Switch::KeyFunc),
-        Key::Transform => Some(Switch::Transform),
-        Key::Exit => Some(Switch::Exit),
-        Key::Enter => Some(Switch::Enter),
-        Key::Up => Some(Switch::Up),
-        Key::Down => Some(Switch::Down),
-        Key::Left => Some(Switch::Left),
-        Key::Right => Some(Switch::Right),
-        Key::Dec => Some(Switch::Dec),
-        Key::Inc => Some(Switch::Inc),
-        Key::Panic | Key::Bank | Key::Setup => None,
-    }
-}
-
-/// The hover text of a key.
-fn key_hint(key: Key) -> &'static str {
-    match key {
-        Key::Mode => "MODE: opens the MODE menu. EXIT closes it.",
-        Key::Menu => "MENU: opens the menu page. Press again, or EXIT, to close it.",
-        Key::Func => "FUNC (KEY FUNC): toggles the NUMERIC and PALETTE pages.",
-        Key::Transform => "TRANSFORM (TRANSFRM): firmware name TRANSFRM, opens the Live Switching screen.",
-        Key::Exit => "EXIT: closes the PATCH List and the menus.",
-        Key::Enter => "ENTER: opens the PATCH List; in the List, selects the cursor patch.",
-        Key::Up => "UP: the PATCH List cursor; repeats while held.",
-        Key::Down => "DOWN: the PATCH List cursor; repeats while held.",
-        Key::Left => "LEFT: the PATCH List column; repeats while held.",
-        Key::Right => "RIGHT: the PATCH List column; repeats while held.",
-        Key::Panic => "PANIC: all notes off, releases every held note.",
-        Key::Bank => "BANK: opens the bank popover (BANK down and up, NUM 1 to 10).",
-        Key::Dec => "DEC: one step down on the patch number; repeats while held.",
-        Key::Inc => "INC: one step up on the patch number; repeats while held.",
-        Key::Setup => "SETUP: package, backlight colour and the engine's numbers.",
-    }
-}
-
 /// Press or release a switch on the engine. Only one switch is held at a time: pressing another
 /// releases the first. Repeat keys keep repeating while held.
-fn sync_switch(state: &mut State, switch: Switch, down: bool) {
+pub(crate) fn sync_switch(state: &mut State, switch: Switch, down: bool) {
     if down {
         if state.held_switch != Some(switch) {
             if let Some(previous) = state.held_switch.take() {
@@ -531,7 +632,7 @@ fn sync_switch(state: &mut State, switch: Switch, down: bool) {
 
 /// The dimple's angle: one wheel step is [`layout::DEGREES_PER_STEP`].
 #[allow(clippy::cast_precision_loss, reason = "the turn is a few detents; far below 2^24")]
-fn dimple_degrees(turn: i32) -> f32 {
+pub(crate) fn dimple_degrees(turn: i32) -> f32 {
     turn as f32 * layout::DEGREES_PER_STEP
 }
 
@@ -539,7 +640,7 @@ fn dimple_degrees(turn: i32) -> f32 {
 /// or points; dragging left or down, or scrolling down, turns it the other way. Each detent is one
 /// encoder packet, so the patch number moves by one per detent.
 #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss, reason = "the step count is clamped to +-DIAL_STEPS_PER_FRAME before the cast; the turn is small")]
-fn turn_dial(ui: &mut egui::Ui, state: &mut State, response: &egui::Response) {
+pub(crate) fn turn_dial(ui: &mut egui::Ui, state: &mut State, response: &egui::Response) {
     if response.dragged() {
         let d = response.drag_delta();
         state.dial_drag += d.x - d.y;
@@ -562,7 +663,7 @@ fn turn_dial(ui: &mut egui::Ui, state: &mut State, response: &egui::Response) {
 /// Edit knob `knob` (0..8, the panel's knob `knob + 1`). Dragging up or right, or scrolling up, turns
 /// it up; the value is 0..=127 and a packet is sent only when it changes.
 #[allow(clippy::cast_possible_truncation, reason = "the knob index is below KNOB_COUNT, which fits in u8")]
-fn turn_knob(ui: &mut egui::Ui, state: &mut State, knob: usize, response: &egui::Response) {
+pub(crate) fn turn_knob(ui: &mut egui::Ui, state: &mut State, knob: usize, response: &egui::Response) {
     if response.dragged() {
         let d = response.drag_delta();
         state.knob_drag[knob] += d.x - d.y;
@@ -591,73 +692,215 @@ fn knob_after(value: u8, steps: i32) -> u8 {
     (i32::from(value) + steps).clamp(0, i32::from(KNOB_MAX)) as u8
 }
 
-/// The SETUP popover: the package, the backlight colour, the engine's numbers and the analog
-/// channels.
+/// The frame of the SETUP and BANK popovers: an elevated panel with a hairline edge and a shadow.
+fn popover_frame() -> egui::Frame {
+    egui::Frame::NONE
+        .fill(theme::ELEVATED)
+        .stroke(egui::Stroke::new(1.0_f32, theme::HAIRLINE_HI))
+        .corner_radius(6)
+        .inner_margin(18)
+        .shadow(egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(160) })
+}
+
+/// The popovers' look, set on their own Ui so the rest of the editor keeps its style.
+fn popover_style(ui: &mut egui::Ui) {
+    let body = theme::font_ui(ui.painter(), 12.0);
+    let button = theme::font_ui(ui.painter(), 11.0);
+    let small = theme::font_ui(ui.painter(), 10.0);
+    let style = ui.style_mut();
+    style.text_styles.insert(egui::TextStyle::Body, body);
+    style.text_styles.insert(egui::TextStyle::Button, button);
+    style.text_styles.insert(egui::TextStyle::Small, small);
+    let visuals = &mut style.visuals;
+    visuals.extreme_bg_color = theme::VOID;
+    visuals.selection.bg_fill = theme::ACCENT;
+    visuals.selection.stroke = egui::Stroke::new(1.0_f32, theme::INK);
+    visuals.text_cursor.stroke = egui::Stroke::new(1.5_f32, theme::ACCENT);
+    visuals.slider_trailing_fill = true;
+    visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, theme::INK);
+    let rest = &mut visuals.widgets.inactive;
+    rest.bg_fill = theme::TRACK;
+    rest.weak_bg_fill = theme::TRACK;
+    rest.bg_stroke = egui::Stroke::new(1.0_f32, theme::HAIRLINE_HI);
+    rest.fg_stroke = egui::Stroke::new(1.0_f32, theme::INK_SEC);
+    rest.corner_radius = egui::CornerRadius::same(4);
+    let hot = &mut visuals.widgets.hovered;
+    hot.bg_fill = theme::HOVER;
+    hot.weak_bg_fill = theme::HOVER;
+    hot.bg_stroke = egui::Stroke::new(1.0_f32, theme::INK_SEC);
+    hot.fg_stroke = egui::Stroke::new(1.0_f32, theme::INK);
+    hot.corner_radius = egui::CornerRadius::same(4);
+    let pressed = &mut visuals.widgets.active;
+    pressed.bg_fill = theme::HOVER;
+    pressed.weak_bg_fill = theme::HOVER;
+    pressed.bg_stroke = egui::Stroke::new(1.0_f32, theme::INK_SEC);
+    pressed.fg_stroke = egui::Stroke::new(1.0_f32, theme::INK);
+    pressed.corner_radius = egui::CornerRadius::same(4);
+}
+
+/// A popover header: the title in spaced caps at the left and a close cross at the right. Returns
+/// `true` when the cross is clicked.
+fn popover_header(ui: &mut egui::Ui, title: &str) -> bool {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::hover());
+    let close = Rect::from_center_size(Pos2::new(rect.right() - 8.0, rect.center().y), Vec2::splat(20.0));
+    let response = ui.interact(close, ui.id().with(("popover_close", title)), Sense::click());
+    let painter = ui.painter();
+    let _ = kit::spaced_label(painter, Pos2::new(rect.left(), rect.center().y), Align2::LEFT_CENTER, title, 11.0, 1.5, theme::INK);
+    let color = if response.hovered() { theme::INK } else { theme::INK_SEC };
+    let c = close.center();
+    let r = 4.5;
+    painter.line_segment([c + Vec2::new(-r, -r), c + Vec2::new(r, r)], egui::Stroke::new(1.2_f32, color));
+    painter.line_segment([c + Vec2::new(r, -r), c + Vec2::new(-r, r)], egui::Stroke::new(1.2_f32, color));
+    response.clicked()
+}
+
+/// A 1 px hairline across the popover, with 12 pt above and below.
+fn rule(ui: &mut egui::Ui) {
+    ui.add_space(12.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().rect_filled(rect, 0.0, theme::HAIRLINE);
+    ui.add_space(12.0);
+}
+
+/// A SETUP row: the section name in spaced caps in the label column, the controls to its right.
+fn row(ui: &mut egui::Ui, name: &str, controls: impl FnOnce(&mut egui::Ui)) {
+    let top = ui.cursor().top();
+    let left = ui.cursor().left();
+    ui.horizontal_top(|ui| {
+        ui.add_space(LABEL_WIDTH + ROW_GAP - ui.spacing().item_spacing.x);
+        ui.vertical(|ui| {
+            ui.set_width(CONTROL_WIDTH);
+            controls(ui);
+        });
+    });
+    let _ = kit::spaced_label(ui.painter(), Pos2::new(left, top + 5.0), Align2::LEFT_TOP, name, 9.0, 1.2, theme::INK_MUTED);
+}
+
+/// Width of an outline button for `label`: its spaced caps caption and the padding round it.
+#[allow(clippy::cast_precision_loss, reason = "a caption is a few dozen characters at most")]
+fn outline_width(painter: &egui::Painter, label: &str) -> f32 {
+    let font = skin::geist_mono(painter, 9.0);
+    kit::text_width(painter, &font, label) + label.chars().count().saturating_sub(1) as f32 + 24.0
+}
+
+/// An outline capsule button with a spaced caps caption. Returns `true` when clicked.
+fn outline_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
+    let size = Vec2::new(outline_width(ui.painter(), label), 20.0);
+    let (rect, response) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
+    let hot = enabled && response.hovered();
+    let painter = ui.painter();
+    let stroke = if hot { theme::INK_SEC } else { theme::HAIRLINE_HI };
+    painter.rect_stroke(rect, egui::CornerRadius::same(10), egui::Stroke::new(1.0_f32, stroke), egui::StrokeKind::Inside);
+    let color = if !enabled {
+        theme::INK_MUTED
+    } else if hot {
+        theme::INK
+    } else {
+        theme::INK_SEC
+    };
+    let _ = kit::spaced_label(painter, rect.center(), Align2::CENTER_CENTER, label, 9.0, 1.0, color);
+    enabled && response.clicked()
+}
+
+/// A segment selector in the control column. Returns the index of an option newly picked.
+fn segment_row(ui: &mut egui::Ui, id_salt: &str, labels: &[String], selected: usize) -> Option<usize> {
+    let options: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let size = if kit::segment_width(ui.painter(), &options, 10.0) <= CONTROL_WIDTH { 10.0 } else { 9.0 };
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(CONTROL_WIDTH, 20.0), Sense::hover());
+    kit::segment(ui, id_salt, rect.left_center(), &options, selected, size)
+}
+
+/// One engine readout: a spaced caption above the value. The hover text, if any, shows on the value.
+fn readout(ui: &mut egui::Ui, caption: &str, value: &str, hover: Option<String>) {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::hover());
+    let painter = ui.painter();
+    let _ = kit::spaced_label(painter, rect.left_top(), Align2::LEFT_TOP, caption, 8.0, 1.2, theme::INK_MUTED);
+    painter.text(rect.left_top() + Vec2::new(0.0, 13.0), Align2::LEFT_TOP, value, skin::geist_mono(painter, 13.0), theme::INK);
+    if let Some(hover) = hover {
+        response.on_hover_text(hover);
+    }
+}
+
+/// The SETUP popover: the package, the V-Card, skin and backlight, the engine's numbers and the
+/// analog channels.
 fn setup_window(ctx: &egui::Context, state: &mut State, snap: &Snapshot) {
     let mut open = state.setup_open;
     egui::Window::new("Setup")
+        .title_bar(false)
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
-        .anchor(Align2::LEFT_TOP, Vec2::new(60.0, 60.0))
-        .show(ctx, |ui| setup_contents(ui, state, snap));
-    state.setup_open = open;
+        .frame(popover_frame())
+        .constrain_to(ctx.screen_rect())
+        .default_height(ctx.screen_rect().height() - SETUP_TOP)
+        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, SETUP_TOP))
+        .show(ctx, |ui| {
+            popover_style(ui);
+            ui.set_width(POPOVER_WIDTH);
+            setup_contents(ui, state, snap);
+        });
+    state.setup_open = state.setup_open && open;
 }
 
-fn setup_contents(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
-    ui.label(RichText::new("VXT Emulator").size(16.0).strong().color(TEXT));
-    if let Some(note) = state.hub.restore_note() {
-        ui.label(RichText::new(note).small().color(TEXT));
-    }
-    let (text, fill) = status_pill(snap);
-    pill(ui, &text, fill);
-    ui.separator();
-
-    ui.horizontal(|ui| {
-        let name = snap.package.as_deref().and_then(Path::file_name).map_or_else(
-            || "No package chosen".to_owned(),
-            |n| n.to_string_lossy().into_owned(),
-        );
-        let label = ui.label(RichText::new(name).color(TEXT));
-        if let Some(path) = &snap.package {
-            label.on_hover_text(path.display().to_string());
-        }
-        let picking = lock_pick(state).is_some();
-        let label = if picking { "Choosing\u{2026}" } else { "Choose package\u{2026}" };
-        if ui.add_enabled(!picking, egui::Button::new(label)).clicked() {
-            start_choose_package(state);
-        }
+/// The PACKAGE row: the file name and CHOOSE, and the path field with USE PATH under it.
+fn package_section(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
+    row(ui, "PACKAGE", |ui| {
+        ui.allocate_ui_with_layout(Vec2::new(CONTROL_WIDTH, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            let picking = lock_pick(state).is_some();
+            let label = if picking { "CHOOSING\u{2026}" } else { "CHOOSE\u{2026}" };
+            let name = snap.package.as_deref().and_then(Path::file_name).map_or_else(
+                || "No package chosen".to_owned(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            let font = theme::font_ui(ui.painter(), 12.0);
+            let room = CONTROL_WIDTH - outline_width(ui.painter(), label) - 10.0;
+            let shown = kit::ellipsize(ui.painter(), &font, &name, room);
+            let width = kit::text_width(ui.painter(), &font, &shown);
+            let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 20.0), Sense::hover());
+            ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, &shown, font, theme::INK);
+            if let Some(path) = &snap.package {
+                response.on_hover_text(path.display().to_string());
+            }
+            ui.add_space(10.0);
+            if outline_button(ui, label, !picking) {
+                start_choose_package(state);
+            }
+        });
     });
-    ui.horizontal(|ui| {
-        let field = egui::TextEdit::singleline(&mut state.package_text)
-            .hint_text("or paste the path to the package ZIP")
-            .desired_width(360.0);
-        ui.add(field);
-        if ui.button("Use path").clicked() {
+    ui.add_space(6.0);
+    ui.allocate_ui_with_layout(Vec2::new(POPOVER_WIDTH, 26.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        if outline_button(ui, "USE PATH", true) {
             let typed = state.package_text.trim().trim_matches(['"', '\'']).to_owned();
             if !typed.is_empty() {
                 apply_package(state, Path::new(&typed));
             }
         }
+        let field_id = ui.id().with("package_path");
+        let focused = ui.memory(|m| m.has_focus(field_id));
+        let stroke = if focused { theme::ACCENT } else { theme::HAIRLINE };
+        egui::Frame::NONE
+            .fill(theme::VOID)
+            .stroke(egui::Stroke::new(1.0_f32, stroke))
+            .corner_radius(4)
+            .inner_margin(egui::Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                let width = ui.available_width();
+                let font = skin::geist_mono(ui.painter(), 11.0);
+                let hint = RichText::new("or paste the path to the package ZIP").color(theme::INK_MUTED);
+                let edit = egui::TextEdit::singleline(&mut state.package_text)
+                    .id(field_id)
+                    .frame(false)
+                    .font(font)
+                    .text_color(theme::INK)
+                    .hint_text(hint)
+                    .desired_width(width);
+                ui.add(edit);
+            });
     });
-    ui.separator();
+}
 
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Backlight").color(TEXT));
-        let before = state.backlight;
-        egui::ComboBox::from_id_salt("backlight").selected_text(state.backlight.name()).show_ui(ui, |ui| {
-            for colour in [Backlight::Red, Backlight::Amber, Backlight::Green] {
-                ui.selectable_value(&mut state.backlight, colour, colour.name());
-            }
-        });
-        if state.backlight != before
-            && let Ok(mut saved) = state.params.backlight.lock()
-        {
-            state.backlight.name().clone_into(&mut saved);
-        }
-    });
-    ui.separator();
-
+/// The ENGINE row: speed, CPU load, dropouts and latency.
+fn engine_section(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
     let ready = matches!(snap.status, Some(Status::Ready { .. }));
     let speed = match state.speed.filter(|_| ready) {
         Some(s) => format!("{s:.2}\u{00D7}"),
@@ -668,28 +911,114 @@ fn setup_contents(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
         None => "\u{2013}".into(),
     };
     let (dropouts, frames) = snap.stats.map_or((0, 0), |s| (s.underrun_calls, s.underrun_frames));
-    ui.label(RichText::new(format!("Speed {speed}")).small().color(MUTED));
-    ui.label(RichText::new(format!("Engine CPU {load}")).small().color(MUTED));
-    ui.label(RichText::new(format!("Dropouts {dropouts} ({frames} frames)")).small().color(MUTED));
-    ui.label(RichText::new(format!("Latency {:.1} ms", state.hub.latency_ms())).small().color(MUTED));
-    ui.separator();
-    adc_section(ui, state);
+    let latency = format!("{:.1} ms", state.hub.latency_ms());
+    row(ui, "ENGINE", |ui| {
+        ui.columns(4, |cols| {
+            readout(&mut cols[0], "SPEED", &speed, None);
+            readout(&mut cols[1], "CPU", &load, None);
+            readout(&mut cols[2], "DROPOUTS", &dropouts.to_string(), Some(format!("{frames} frames")));
+            readout(&mut cols[3], "LATENCY", &latency, None);
+        });
+    });
+}
+
+fn setup_contents(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
+    if popover_header(ui, "SETUP") {
+        state.setup_open = false;
+    }
+    rule(ui);
+    // The body fills the window below its header and scrolls when it is taller (the analog
+    // channels open): the window's top edge sits at `SETUP_TOP`, and the frame, header and rule take
+    // `SETUP_CHROME` more.
+    let body_max = (ui.ctx().screen_rect().height() - SETUP_TOP - SETUP_CHROME).max(120.0);
+    egui::ScrollArea::vertical().id_salt("setup_scroll").max_height(body_max).show(ui, |ui| {
+        ui.set_width(POPOVER_WIDTH);
+        let (text, dot) = status_pill(snap);
+        status_line(ui, &text, dot);
+        if let Some(note) = state.hub.restore_note() {
+            ui.add_space(6.0);
+            ui.label(RichText::new(note).font(theme::font_ui(ui.painter(), 11.0)).color(theme::INK_SEC));
+        }
+        rule(ui);
+
+        package_section(ui, state, snap);
+        rule(ui);
+
+        row(ui, "V-CARD", |ui| {
+            let before = state.card;
+            let labels: Vec<String> = CardMode::ALL.iter().map(|card| card.label().to_uppercase()).collect();
+            let selected = CardMode::ALL.iter().position(|&card| card == state.card).unwrap_or(0);
+            if let Some(i) = segment_row(ui, "card", &labels, selected) {
+                state.card = CardMode::ALL[i];
+            }
+            if state.card != before {
+                if let Ok(mut saved) = state.params.card.lock() {
+                    state.card.name().clone_into(&mut saved);
+                }
+                state.native_ui.reset();
+                state.card_ui.reset();
+                state.lcd_shown.clear();
+                state.hub.set_card(state.card);
+            }
+        });
+        ui.add_space(10.0);
+
+        row(ui, "SKIN", |ui| {
+            let labels: Vec<String> = SkinMode::ALL.iter().map(|mode| mode.label().to_uppercase()).collect();
+            let selected = SkinMode::ALL.iter().position(|&mode| mode == state.skin).unwrap_or(0);
+            if let Some(i) = segment_row(ui, "skin", &labels, selected) {
+                set_skin_mode(state, SkinMode::ALL[i]);
+            }
+        });
+        ui.add_space(10.0);
+
+        row(ui, "BACKLIGHT", |ui| {
+            const COLOURS: [Backlight; 3] = [Backlight::Red, Backlight::Amber, Backlight::Green];
+            let before = state.backlight;
+            let labels: Vec<String> = COLOURS.iter().map(|colour| colour.name().to_uppercase()).collect();
+            let selected = COLOURS.iter().position(|&colour| colour == state.backlight).unwrap_or(0);
+            if let Some(i) = segment_row(ui, "backlight", &labels, selected) {
+                state.backlight = COLOURS[i];
+            }
+            if state.backlight != before
+                && let Ok(mut saved) = state.params.backlight.lock()
+            {
+                state.backlight.name().clone_into(&mut saved);
+            }
+        });
+        rule(ui);
+
+        engine_section(ui, state, snap);
+        rule(ui);
+        adc_section(ui, state);
+    });
 }
 
 /// The BANK popover: BANK down and up, and NUM 1 to 10 (the palette keys).
 fn bank_window(ctx: &egui::Context, state: &mut State) {
     let mut open = state.bank_open;
     egui::Window::new("Bank")
+        .title_bar(false)
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
+        .frame(popover_frame())
         .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-20.0, -20.0))
         .show(ctx, |ui| {
+            popover_style(ui);
+            ui.set_width(BANK_WIDTH);
+            if popover_header(ui, "BANK") {
+                state.bank_open = false;
+            }
+            ui.add_space(10.0);
             ui.horizontal(|ui| {
                 popover_switch(ui, state, "BANK \u{25BC}", Switch::BankDown, "BANK down: bank down by 10 patches.");
                 popover_switch(ui, state, "BANK \u{25B2}", Switch::BankUp, "BANK up: bank up by 10 patches.");
             });
-            ui.label(RichText::new("NUM 1 to 10 (PALETTE page)").small().color(MUTED));
+            ui.add_space(8.0);
+            let caption = RichText::new("NUM 1 TO 10 (PALETTE PAGE)").font(theme::font_ui(ui.painter(), 10.0)).color(theme::INK_SEC);
+            ui.label(caption);
+            ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 for (i, switch) in NUM_SWITCHES.into_iter().enumerate() {
                     let label = if i == 9 { "0".to_owned() } else { (i + 1).to_string() };
@@ -697,7 +1026,7 @@ fn bank_window(ctx: &egui::Context, state: &mut State) {
                 }
             });
         });
-    state.bank_open = open;
+    state.bank_open = state.bank_open && open;
 }
 
 /// A popover key that sends a switch while it is held.
@@ -707,32 +1036,82 @@ fn popover_switch(ui: &mut egui::Ui, state: &mut State, label: &str, switch: Swi
     response.on_hover_text(hint);
 }
 
-/// The analog channels, collapsed by default. Each slider sends its value to the panel model.
+/// The open flag of the analog channels. It lives in the egui context, so it is kept between frames
+/// and the preview can open the section.
+const ADC_OPEN_ID: &str = "setup_adc_open";
+
+/// The analog channels, collapsed by default. A heading row opens and closes them; each slider sends
+/// its value to the panel model.
 fn adc_section(ui: &mut egui::Ui, state: &mut State) {
-    egui::CollapsingHeader::new("Analog channels (raw 10-bit ADC)").default_open(false).show(ui, |ui| {
-        ui.label(
-            RichText::new("Values the panel model reports to the system OS. The function of each channel is not mapped yet.")
-                .small()
-                .color(MUTED),
-        );
-        egui::Grid::new("adc-grid").num_columns(4).spacing([14.0, 4.0]).show(ui, |ui| {
-            for ch in 0..ADC_CHANNELS {
-                let boot = ch == ADC_BOOT_CHANNEL;
-                let slider = egui::Slider::new(&mut state.adc[ch], 0..=ADC_MAX).text(format!("ch {ch:02}"));
-                let response = ui.add_enabled(!boot, slider);
-                let response = if boot {
-                    response.on_disabled_hover_text("Boot channel: the system OS waits for it, so it stays at 0.")
-                } else {
-                    response
-                };
-                if response.changed() {
-                    send_analog(&state.hub, ch, state.adc[ch]);
+    let open_id = egui::Id::new(ADC_OPEN_ID);
+    let was_open = ui.ctx().data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(POPOVER_WIDTH, 22.0), Sense::click());
+    let open = was_open != response.clicked();
+    ui.ctx().data_mut(|d| d.insert_temp(open_id, open));
+    if open && !was_open {
+        // Opening the section brings it into view in the scrolling body.
+        ui.scroll_to_rect(rect, Some(egui::Align::TOP));
+    }
+
+    let painter = ui.painter().clone();
+    let color = if response.hovered() { theme::INK } else { theme::INK_SEC };
+    let _ = kit::spaced_label(
+        &painter,
+        Pos2::new(rect.left(), rect.center().y),
+        Align2::LEFT_CENTER,
+        "ANALOG CHANNELS (RAW 10-BIT ADC)",
+        9.0,
+        1.2,
+        color,
+    );
+    let dir = i8::from(!open);
+    kit::draw_chevron(&painter, Pos2::new(rect.right() - 8.0, rect.center().y), 6.0, dir, color);
+    if !open {
+        return;
+    }
+
+    ui.add_space(8.0);
+    let note = "Values the panel model reports to the system OS. The function of each channel is not mapped yet.";
+    ui.label(RichText::new(note).font(theme::font_ui(ui.painter(), 10.0)).color(theme::INK_SEC));
+    ui.add_space(8.0);
+    egui::Grid::new("adc-grid").num_columns(4).spacing([10.0, 6.0]).show(ui, |ui| {
+        for ch in 0..ADC_CHANNELS {
+            let boot = ch == ADC_BOOT_CHANNEL;
+            let caption = format!("ch {ch:02} {:>4}", state.adc[ch]);
+            let caption = RichText::new(caption).font(skin::geist_mono(ui.painter(), 9.0)).color(theme::INK_SEC);
+            let slider = egui::Slider::new(&mut state.adc[ch], 0..=ADC_MAX).text(caption).show_value(false);
+            let response = ui.scope(|ui| {
+                // The handle's radius is a fraction of the slider's height, and the height is at least
+                // the Body text row, so the Body style shrinks too. Nothing else in this scope uses Body.
+                let body = theme::font_ui(ui.painter(), 8.0);
+                ui.spacing_mut().slider_width = 32.0;
+                ui.spacing_mut().slider_rail_height = 3.0;
+                ui.spacing_mut().interact_size.y = 12.0;
+                let style = ui.style_mut();
+                style.text_styles.insert(egui::TextStyle::Body, body);
+                let visuals = &mut style.visuals;
+                visuals.handle_shape = egui::style::HandleShape::Circle;
+                // The rail and an idle handle share the inactive fill, so both take the ink colour.
+                let ink = if boot { theme::INK_MUTED } else { theme::INK };
+                for w in [&mut visuals.widgets.inactive, &mut visuals.widgets.hovered, &mut visuals.widgets.active] {
+                    w.bg_fill = ink;
+                    w.fg_stroke = egui::Stroke::NONE;
                 }
-                if ch % 4 == 3 {
-                    ui.end_row();
-                }
+                ui.add_enabled(!boot, slider)
+            });
+            let response = response.inner;
+            let response = if boot {
+                response.on_disabled_hover_text("Boot channel: the system OS waits for it, so it stays at 0.")
+            } else {
+                response
+            };
+            if response.changed() {
+                send_analog(&state.hub, ch, state.adc[ch]);
             }
-        });
+            if ch % 4 == 3 {
+                ui.end_row();
+            }
+        }
     });
 }
 
@@ -784,32 +1163,38 @@ fn apply_package(state: &mut State, path: &Path) {
 }
 
 /// Wraps the egui editor so the engine publishes its framebuffer only while a window is open, and
-/// pins the window to the panel's fixed size.
+/// pins the window to the persisted skin's panel size.
 pub struct Monitor {
     inner: Box<dyn Editor>,
     hub: Arc<Hub>,
-    editor_state: Arc<nih_plug_egui::EguiState>,
+    params: Arc<VxtParams>,
 }
 
 impl Monitor {
     #[must_use]
-    pub fn new(inner: Box<dyn Editor>, hub: Arc<Hub>, editor_state: Arc<nih_plug_egui::EguiState>) -> Self {
-        Self { inner, hub, editor_state }
+    pub fn new(inner: Box<dyn Editor>, hub: Arc<Hub>, params: Arc<VxtParams>) -> Self {
+        Self { inner, hub, params }
     }
 }
 
 impl Editor for Monitor {
     fn spawn(&self, parent: ParentWindowHandle, context: Arc<dyn GuiContext>) -> Box<dyn Any + Send> {
         // The window opens at the size the inner editor reads from its state, so pin that first.
-        crate::pin_editor_size(&self.editor_state);
+        crate::pin_editor_size(&self.params.editor_state, crate::persisted_skin(&self.params));
         let window = self.inner.spawn(parent, context);
         self.hub.set_framebuffer_wanted(true);
         Box::new(OpenWindow { _window: window, hub: Arc::clone(&self.hub) })
     }
 
-    /// Always the panel's fixed size, in logical points: the host is never told another one.
+    /// The panel's size for the current skin, in logical points: the requested size while the host
+    /// is being asked to resize, the pinned size otherwise. A host asks for it before `spawn`, so
+    /// the persisted size is pinned here too (as `spawn` does), unless the window is open: then
+    /// the size is the open window's, and is left alone.
     fn size(&self) -> (u32, u32) {
-        crate::EDITOR_SIZE
+        if !self.params.editor_state.is_open() {
+            crate::pin_editor_size(&self.params.editor_state, crate::persisted_skin(&self.params));
+        }
+        self.inner.size()
     }
 
     /// On macOS the system scales the window, so the host's scale factor is refused: a stored
@@ -858,10 +1243,55 @@ mod tests {
         let params = VxtParams {
             package_path: std::sync::Mutex::new(String::new()),
             backlight: std::sync::Mutex::new(String::new()),
+            skin: std::sync::Mutex::new(String::new()),
+            card: crate::state::CardField::new(Arc::clone(&hub)),
             editor_state: nih_plug_egui::EguiState::from_size(crate::EDITOR_SIZE.0, crate::EDITOR_SIZE.1),
             machine_state: crate::state::MachineState::new(Arc::clone(&hub)),
         };
         State::new(hub, Arc::new(params))
+    }
+
+    /// An inner editor that reports its state's size, as `nih_plug_egui` does with no resize pending.
+    struct ReportsState(Arc<nih_plug_egui::EguiState>);
+
+    impl Editor for ReportsState {
+        fn spawn(&self, _: ParentWindowHandle, _: Arc<dyn GuiContext>) -> Box<dyn std::any::Any + Send> {
+            Box::new(())
+        }
+        fn size(&self) -> (u32, u32) {
+            self.0.size()
+        }
+        fn set_scale_factor(&self, _: f32) -> bool {
+            true
+        }
+        fn param_value_changed(&self, _: &str, _: f32) {}
+        fn param_modulation_changed(&self, _: &str, _: f32) {}
+        fn param_values_changed(&self) {}
+    }
+
+    /// A monitor over an editor whose persisted size is `size`, for an unset (HD) skin.
+    fn monitor_with_size(size: (u32, u32)) -> Monitor {
+        let hub = Arc::new(Hub::new());
+        let params = Arc::new(VxtParams {
+            package_path: std::sync::Mutex::new(String::new()),
+            backlight: std::sync::Mutex::new(String::new()),
+            skin: std::sync::Mutex::new(String::new()),
+            card: crate::state::CardField::new(Arc::clone(&hub)),
+            editor_state: nih_plug_egui::EguiState::from_size(size.0, size.1),
+            machine_state: crate::state::MachineState::new(Arc::clone(&hub)),
+        });
+        let inner = ReportsState(Arc::clone(&params.editor_state));
+        Monitor::new(Box::new(inner), hub, params)
+    }
+
+    #[test]
+    fn a_host_asking_for_the_size_before_spawn_gets_the_pinned_size() {
+        // A project saved by an older build (1040 x 606) opens at the HD skin's default size.
+        let monitor = monitor_with_size((1040, 606));
+        assert_eq!(monitor.size(), crate::default_editor_size(crate::skin::layout::SkinMode::Hd));
+        // A saved size that is the skin's panel at a scale in range is kept.
+        let kept = crate::window_scale::scaled_size(crate::EDITOR_SIZE, 1.5);
+        assert_eq!(monitor_with_size(kept).size(), kept);
     }
 
     #[test]
@@ -909,25 +1339,38 @@ mod tests {
     #[test]
     fn backlight_is_restored_from_the_saved_setting() {
         let hub = Arc::new(Hub::new());
+        let card = crate::state::CardField::new(Arc::clone(&hub));
+        *card.lock().expect("the card name is not poisoned") = "vc1".into();
         let params = VxtParams {
             package_path: std::sync::Mutex::new(String::new()),
             backlight: std::sync::Mutex::new("green".into()),
+            skin: std::sync::Mutex::new("lcd".into()),
+            card,
             editor_state: nih_plug_egui::EguiState::from_size(crate::EDITOR_SIZE.0, crate::EDITOR_SIZE.1),
             machine_state: crate::state::MachineState::new(Arc::clone(&hub)),
         };
-        assert_eq!(State::new(hub, Arc::new(params)).backlight, Backlight::Green);
+        let s = State::new(hub, Arc::new(params));
+        assert_eq!(s.backlight, Backlight::Green);
+        assert_eq!(s.skin, SkinMode::Lcd);
+        assert_eq!(s.card, CardMode::Vc1);
         assert_eq!(state().backlight, Backlight::Red);
+        assert_eq!(state().skin, SkinMode::Hd);
+        assert_eq!(state().card, CardMode::VSynth);
     }
 
+    /// The editor is made with the plugin, before the host restores a project: opening the window
+    /// takes the restored skin, backlight and card, so the skin drawn is the one the window was
+    /// sized for.
     #[test]
-    fn every_key_has_a_hint_and_only_switch_keys_send_switches() {
-        for key in Key::ALL {
-            assert!(!key_hint(key).is_empty());
-        }
-        assert_eq!(key_switch(Key::Panic), None);
-        assert_eq!(key_switch(Key::Bank), None);
-        assert_eq!(key_switch(Key::Setup), None);
-        assert_eq!(key_switch(Key::Func), Some(Switch::KeyFunc));
+    fn opening_the_window_takes_the_settings_the_host_restored() {
+        let mut s = state();
+        assert_eq!(s.skin, SkinMode::Hd);
+        "lcd".clone_into(&mut s.params.skin.lock().expect("not poisoned"));
+        "green".clone_into(&mut s.params.backlight.lock().expect("not poisoned"));
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| build(ctx, &mut s));
+        assert_eq!(s.skin, SkinMode::Lcd);
+        assert_eq!(s.backlight, Backlight::Green);
     }
 
     #[test]
@@ -946,7 +1389,6 @@ mod tests {
         let lcd = s.lcd.as_ref().expect("build creates the LCD texture");
         assert_eq!(lcd.size(), [LCD_WIDTH, LCD_HEIGHT]);
         assert!(s.lcd_shown.is_empty());
-        assert!(s.sheet.is_some(), "the panel skin loads");
     }
 
     #[test]
@@ -967,5 +1409,47 @@ mod tests {
             stats: None,
         };
         assert_eq!(status_pill(&booting).0, "Booting 42%");
+    }
+
+    /// Renders the SETUP window over the HD screen size, closed analog section and open, to
+    /// `$NATIVE_UI_OUT/setup.png` and `$NATIVE_UI_OUT/setup_adc.png` for visual inspection.
+    #[test]
+    #[ignore = "writes PNG previews to $NATIVE_UI_OUT for visual inspection"]
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, reason = "preview sizes are small")]
+    fn render_setup_preview() {
+        let Some(out) = std::env::var_os("NATIVE_UI_OUT") else {
+            eprintln!("NATIVE_UI_OUT is not set: no setup previews written");
+            return;
+        };
+        let out_dir = std::path::PathBuf::from(out);
+        std::fs::create_dir_all(&out_dir).expect("create preview directory");
+        let size = Vec2::new(crate::EDITOR_SIZE.0 as f32, crate::EDITOR_SIZE.1 as f32);
+        let snap = Snapshot {
+            package: Some(std::path::PathBuf::from("/Users/example/Downloads/V-Synth XT OS 1.2.zip")),
+            status: Some(Status::Ready { from_cache: true, elapsed: Duration::from_millis(900) }),
+            error: None,
+            stats: None,
+        };
+        let mut state = state();
+        state.setup_open = true;
+        state.speed = Some(1.0);
+        state.cpu_load = Some(0.42);
+
+        // The analog channels open on a taller canvas, so the section shows whole (in the plugin's
+        // 480 pt window it scrolls).
+        for (name, adc_open, canvas) in [
+            ("setup.png", false, size),
+            ("setup_adc.png", true, Vec2::new(size.x, 760.0)),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.set_fonts(crate::skin::fonts());
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new(ADC_OPEN_ID), adc_open));
+            let mut atlas = crate::native_ui::tests::Atlas::default();
+            let (rgba, w, h) = crate::native_ui::tests::render_view(&ctx, &mut atlas, canvas, 2.0, &mut |ui, screen| {
+                ui.painter().rect_filled(screen, 0.0, theme::VOID);
+                setup_window(ui.ctx(), &mut state, &snap);
+            });
+            crate::native_ui::tests::write_png(&out_dir.join(name), w as u32, h as u32, &rgba);
+        }
     }
 }

@@ -12,7 +12,7 @@ publish = false
 # two packages that link the same native library in one resolution). Build it from this folder.
 [workspace]
 members = [".", "xtask"]
-exclude = ["vendor/baseview", "vendor/egui-baseview"]
+exclude = ["vendor/baseview", "vendor/egui-baseview", "vendor/nih_plug_egui"]
 resolver = "3"
 
 [lib]
@@ -30,7 +30,6 @@ vxt-engine = { path = "../engine" }
 nih_plug_egui = { git = "https://github.com/robbert-vdh/nih-plug", rev = "de421011f41a6d10fc8c7a6084e4f4dee0143683" }
 rfd = "0.15"
 rubato = "5.1"
-png = "0.17"
 audioadapter-buffers = "5.2"
 # The version epaint already uses; rasterises the chassis labels (src/skin/chassis.rs).
 ab_glyph = "0.2.32"
@@ -42,6 +41,8 @@ mach2 = "0.4"
 
 [dev-dependencies]
 assert_no_alloc = "1.1"
+# Writes the PNG previews of the unit tests and the ignored visual-check tests.
+png = "0.17"
 
 [lints.rust]
 unsafe_code = "allow"
@@ -58,3 +59,8 @@ baseview = { path = "vendor/baseview" }
 
 [patch."https://github.com/BillyDM/egui-baseview.git"]
 egui-baseview = { path = "vendor/egui-baseview" }
+
+# nih_plug_egui with `set_requested_size` made public, so the editor can ask the host for a window
+# size per skin (see `editor::set_skin_mode`). Otherwise the same crate at the same nih-plug rev.
+[patch."https://github.com/robbert-vdh/nih-plug"]
+nih_plug_egui = { path = "vendor/nih_plug_egui" }

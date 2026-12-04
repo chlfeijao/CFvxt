@@ -8,8 +8,11 @@
 //!
 //! Licensed GPL-3.0-only because the DSP crates it depends on are.
 
+pub mod card_sysex;
 pub mod cache;
+pub mod hd_render;
 pub mod setup;
+pub mod synth_state;
 mod engine;
 pub mod framebuffer;
 mod port;
@@ -21,8 +24,10 @@ mod state;
 mod warm;
 mod worker;
 
-pub use engine::{Config, Engine, EngineHandle, Options, PanelInput, Stats, Status, Switch};
+pub use card_sysex::{CARD_PATCHES, CardImage, PatchNames};
+pub use engine::{CardMode, Config, Engine, EngineHandle, HdFrame, Options, PanelInput, Stats, Status, Switch};
+pub use synth_state::{SynthCatalog, SynthState};
 pub use state::{release_snapshot_base, RestoreReport, StateRequester, StateTiming};
 pub use framebuffer::Framebuffer;
 pub use port::{AudioPort, MidiTap};
-pub use resample::{ENGINE_RATE, HostResampler};
+pub use resample::{ENGINE_RATE, HostResampler, InputResampler};

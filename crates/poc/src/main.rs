@@ -57,6 +57,10 @@ struct Args {
     trace_count: u64,
     quiet_io: bool,
     screenshot: Option<String>,
+    /// Write a 4× HD (1280×960) vector PNG rendered from live intercepted SH-4 OS draw calls.
+    hd_screenshot: Option<String>,
+    /// Dump intercepted SH-4 OS draw commands to stderr after a batch run.
+    hd_dump_cmds: bool,
     fb: Framebuffer,
     window: bool,
     /// PC addresses at which to print a one-time register/memory report.
@@ -317,6 +321,8 @@ fn parse_args() -> Result<Args> {
         trace_count: 200,
         quiet_io: false,
         screenshot: None,
+        hd_screenshot: None,
+        hd_dump_cmds: false,
         fb: Framebuffer::default(),
         window: false,
         break_pc: Vec::new(),
@@ -376,6 +382,8 @@ fn parse_args() -> Result<Args> {
             "--trace-count" => args.trace_count = parse_num(&next_value(&mut it, "--trace-count")?)?,
             "--quiet-io" => args.quiet_io = true,
             "--screenshot" => args.screenshot = Some(next_value(&mut it, "--screenshot")?),
+            "--hd-screenshot" => args.hd_screenshot = Some(next_value(&mut it, "--hd-screenshot")?),
+            "--hd-dump-cmds" => args.hd_dump_cmds = true,
             "--fb" => args.fb = parse_fb(&next_value(&mut it, "--fb")?)?,
             "--window" => args.window = true,
             "--break-pc" => args.break_pc.push(parse_hex_addr(&next_value(&mut it, "--break-pc")?)?),
@@ -564,6 +572,9 @@ fn main() -> Result<()> {
     if let Some(path) = &args.dsp_probe {
         return dsp_probe::run_probe(&m.board.dsp, path);
     }
+    if args.hd_screenshot.is_some() || args.hd_dump_cmds {
+        m.set_hd_recording(true);
+    }
     let hot = run_batch(&mut m, &args);
     finish_batch(&mut m, &args, &hot, xt)
 }
@@ -611,6 +622,28 @@ fn finish_batch(m: &mut Machine, args: &Args, hot: &HashMap<u32, u64>, xt: bool)
     print_dumps(m, args, xt);
     if let Some(path) = &args.screenshot {
         save_screenshot(m, path, args.fb)?;
+    }
+    if let Some(rec) = m.hd_recorder.as_ref() {
+        eprintln!(
+            "hd-gfx: captured {} retained commands ({} total, {} frame flushes)",
+            rec.cmds.len(),
+            rec.total_cmds,
+            rec.frames_flushed
+        );
+        if args.hd_dump_cmds {
+            vxt_engine::hd_render::dump_commands(&rec.cmds);
+        }
+        if let Some(path) = &args.hd_screenshot {
+            let mut canvas = vxt_engine::hd_render::HdCanvas::new();
+            canvas.render_commands(&rec.cmds);
+            let file = File::create(path).with_context(|| format!("creating {path}"))?;
+            let mut enc = png::Encoder::new(BufWriter::new(file), canvas.w as u32, canvas.h as u32);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().context("writing HD PNG header")?;
+            writer.write_image_data(&canvas.rgb).context("writing HD PNG pixels")?;
+            eprintln!("hd screenshot: {path} ({}x{} vector HD)", canvas.w, canvas.h);
+        }
     }
     Ok(())
 }
@@ -821,7 +854,10 @@ fn run_batch(m: &mut Machine, args: &Args) -> HashMap<u32, u64> {
     let mut next_tap = 0usize;
     // Idle-loop skipping is exact but jumps over instructions, so per-instruction debugging
     // (break, trace, watch) turns it off.
-    let debugging = !armed.is_empty() || !args.trace_pc.is_empty() || args.trace_from.is_some() || watching;
+    let debugging = !armed.is_empty()
+        || !args.trace_pc.is_empty()
+        || args.trace_from.is_some()
+        || watching;
     if debugging {
         m.idle_skip = false;
     }
@@ -1457,15 +1493,17 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")
 }
 
-/// Print the byte count and a hex dump (16 bytes per line, with ASCII) of the first 256 bytes.
+/// Print the byte count and a hex dump (16 bytes per line, with ASCII) of the last 512 bytes. The
+/// offsets are absolute, so bytes sent after a snapshot (which carries its own output) are easy to find.
 fn dump_serial(name: &str, bytes: &[u8]) {
     eprintln!("\n{name} output: {} bytes", bytes.len());
     if bytes.is_empty() {
         return;
     }
-    for (line, chunk) in bytes[..bytes.len().min(256)].chunks(16).enumerate() {
+    let start = bytes.len().saturating_sub(512) & !15;
+    for (line, chunk) in bytes[start..].chunks(16).enumerate() {
         let hex: Vec<String> = chunk.iter().map(|b| format!("{b:02x}")).collect();
         let ascii: String = chunk.iter().map(|&b| if (0x20..0x7F).contains(&b) { char::from(b) } else { '.' }).collect();
-        eprintln!("  {:04x}  {:<47}  |{ascii}|", line * 16, hex.join(" "));
+        eprintln!("  {:04x}  {:<47}  |{ascii}|", start + line * 16, hex.join(" "));
     }
 }

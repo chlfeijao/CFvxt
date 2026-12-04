@@ -1,10 +1,30 @@
 //! State shared between the worker thread, the audio side and the handle.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::Status;
+use crate::card_sysex::{CardImage, PatchNames};
 use crate::state::RestoreReport;
+use crate::synth_state::{SynthCatalog, SynthState};
+
+/// Latest published 4× HD vector framebuffer (`1280×960` RGBA) plus the most recent dirty sub-rect
+/// patch so the GUI thread can use `texture.set_partial` (~40 KB instead of 4.9 MB) on incremental
+/// updates like knob turns, list navigation, and menu opens.
+#[derive(Clone, Default)]
+pub(crate) struct HdBuffer {
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Vec<u8>,
+    pub generation: u64,
+    /// Generation corresponding to `patch_rect` / `patch_rgba` (matches `generation` when the
+    /// latest update touched a strict sub-rectangle of the canvas).
+    pub patch_gen: u64,
+    /// Exclusive dirty bounds `[x0, y0, x1, y1]` for `patch_rgba`.
+    pub patch_rect: [usize; 4],
+    /// Tightly packed `(x1 - x0) * (y1 - y0) * 4` RGBA bytes for `patch_rect`.
+    pub patch_rgba: Vec<u8>,
+}
 
 /// Counters and published state. Everything here is lock-free except the status and framebuffer,
 /// which the audio side never touches.
@@ -23,6 +43,11 @@ pub(crate) struct Shared {
     pub dropped_frames: AtomicU64,
     /// When set, the worker publishes the framebuffer about 30 times per second.
     pub framebuffer_enabled: AtomicBool,
+    /// Requests the HD path. Setting it does not change what the worker publishes yet: the HD path
+    /// is not wired up. Nothing calls `Machine::set_hd_recording`, so the worker does not intercept
+    /// `vapp1` draw calls, and `hd_framebuffer` is never written and stays empty (the API returns
+    /// `None`). The 320×240 VRAM framebuffer is published as before.
+    pub hd_enabled: AtomicBool,
     /// Set once the worker is producing audio.
     pub ready: AtomicBool,
     /// Machine cycles and idle-skipped cycles, as of the last chunk.
@@ -43,8 +68,18 @@ pub(crate) struct Shared {
     pub dsp_gate: Mutex<String>,
     /// Latest published framebuffer, `0x00RRGGBB` pixels.
     pub framebuffer: Mutex<Vec<u32>>,
+    /// Latest 4× HD vector framebuffer (`1280×960` RGBA). Not written yet; see `hd_enabled`.
+    pub hd_framebuffer: Mutex<HdBuffer>,
+    /// Latest live V-Synth XT Temporary Patch state read directly from `xt_ram`.
+    pub synth_state: Mutex<Option<SynthState>>,
+    /// Static 512-patch + PCM waveform catalog loaded once at startup.
+    pub synth_catalog: Mutex<Option<Arc<SynthCatalog>>>,
     /// Whether the saved state was used, or why it was not.
     pub restore: Mutex<RestoreReport>,
+    /// Latest card temporary-area image (VC-1 / VC-2 only), updated when a DT1 changes it.
+    pub card_image: Mutex<Option<CardImage>>,
+    /// Latest card stored-patch names (VC-1 / VC-2 only), updated when a DT1 changes one.
+    pub card_names: Mutex<Option<PatchNames>>,
 }
 
 impl Shared {
@@ -57,6 +92,7 @@ impl Shared {
             dropped_midi: AtomicU64::new(0),
             dropped_frames: AtomicU64::new(0),
             framebuffer_enabled: AtomicBool::new(false),
+            hd_enabled: AtomicBool::new(false),
             ready: AtomicBool::new(false),
             cycles: AtomicU64::new(0),
             skipped_cycles: AtomicU64::new(0),
@@ -70,7 +106,12 @@ impl Shared {
             dsp_failed: AtomicU64::new(0),
             dsp_gate: Mutex::new(String::new()),
             framebuffer: Mutex::new(vec![0; pixels]),
+            hd_framebuffer: Mutex::new(HdBuffer::default()),
+            synth_state: Mutex::new(None),
+            synth_catalog: Mutex::new(None),
             restore: Mutex::new(RestoreReport::NotRequested),
+            card_image: Mutex::new(None),
+            card_names: Mutex::new(None),
         }
     }
 

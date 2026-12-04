@@ -371,3 +371,287 @@ fn xt_envelope_drag_changes_the_sustain_value() {
     }
     assert_ne!(region(&before, sustain_value), region(&after, sustain_value), "the envelope drag did not change Sustain");
 }
+
+#[test]
+fn xt_native_synth_state_sysex_and_patch_browser() {
+    use vxt_engine::synth_state::{addr_cosm, addr_env, dt1_nib2, dt1_nib4_biased, midi_select_patch};
+
+    let Some(zip) = std::env::var_os("VSYNTH_XT_ZIP").map(PathBuf::from) else {
+        eprintln!("skipped: set VSYNTH_XT_ZIP to the V-Synth XT OS package to run this test");
+        return;
+    };
+    let cache = std::env::var_os("VSYNTH_XT_CACHE").map_or_else(|| scratch_dir("native"), PathBuf::from);
+    let mut engine = Engine::start(Config::new(zip, cache)).expect("spawn");
+    engine.set_hd_enabled(true);
+    let status = engine.wait_ready(Duration::from_secs(120));
+    assert!(matches!(status, Status::Ready { .. }), "expected Ready, got {status:?}");
+
+    // 1. Catalog loads all 512 patches from NAND and factory PCM waves from xt_ram.
+    let catalog = engine.synth_catalog().expect("synth catalog");
+    assert_eq!(catalog.patches.len(), 512, "expected 512 patches in NAND catalog");
+    for patch in &catalog.patches {
+        assert!(!patch.name.trim().is_empty(), "patch names must be non-empty");
+        assert_eq!(patch.name, patch.name.trim(), "patch names must be trimmed");
+    }
+    assert_ne!(catalog.patches[0].name, catalog.patches[131].name, "patch 1 and patch 132 should differ");
+    eprintln!("boot patch name: {:?}, patch 132 name: {:?}", catalog.patches[0].name, catalog.patches[131].name);
+    assert!(catalog.waves.len() >= 200, "expected >= 200 PCM waves, got {}", catalog.waves.len());
+
+    // 2. Initial SynthState is available immediately at boot (even before audio starts).
+    engine.set_framebuffer_enabled(true);
+    let boot_state = engine.synth_state(0).expect("initial synth state");
+    assert_eq!(boot_state.patch_num, 0);
+    assert_eq!(boot_state.patch_name, catalog.patches[0].name, "boot patch name should match catalog entry 0");
+    assert!(
+        (50..=3000).contains(&boot_state.tempo_x10),
+        "tempo_x10 out of plausible range: {}",
+        boot_state.tempo_x10
+    );
+    assert_eq!(boot_state.zones[0].osc1.wave_num, 117);
+    assert_eq!(boot_state.zones[0].cosm2.params[4], 33);
+
+    // 3. Live SysEx DT1 parameter writes update SynthState cleanly while audio runs.
+    let mut audio = engine.take_audio().expect("audio port");
+    let gate = Instant::now();
+    while !audio.is_ready() && gate.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(audio.is_ready(), "audio port never became ready");
+    // Drain the 1-second preroll so the worker actively runs chunks in real time.
+    play_paced(&mut audio, Duration::from_millis(1100));
+
+    assert!(engine.send_midi_raw(dt1_nib4_biased(addr_cosm(0, true, 0x12), 110)));
+    assert!(engine.send_midi_raw(dt1_nib2(addr_env(0, 0x9C), 42)));
+    play_paced(&mut audio, Duration::from_millis(500));
+
+    let after_edit = engine.synth_state(boot_state.generation).expect("updated synth state after DT1");
+    assert_eq!(after_edit.zones[0].cosm2.params[4], 110, "COSM2 Cutoff should update via DT1");
+    assert_eq!(after_edit.zones[0].tva_env.attack, 42, "TVA Attack should update via DT1");
+
+    // 4. MIDI Bank Select + PC switches to patch 132 (bank LSB 1, PC 3).
+    assert!(engine.send_midi_raw(midi_select_patch(131)));
+    play_paced(&mut audio, Duration::from_millis(800));
+
+    let after_patch = engine.synth_state(after_edit.generation).expect("updated synth state after PC");
+    assert_eq!(after_patch.patch_num, 131);
+    assert_eq!(after_patch.patch_name, catalog.patches[131].name, "patch 132 name should match catalog entry 131");
+    assert_ne!(after_patch.patch_name, boot_state.patch_name, "patch change should alter the patch name");
+
+    // 5. Original 320x240 LCD fallback publishes live VRAM when HD is toggled off.
+    engine.set_hd_enabled(false);
+    play_paced(&mut audio, Duration::from_millis(250));
+    let vram = engine.framebuffer().expect("vram framebuffer");
+    assert_eq!(vram.len(), 320 * 240);
+    assert!(vram.iter().any(|&px| px != 0), "LCD framebuffer should be non-blank");
+}
+
+/// A fresh cache boots the V-Synth base, switches to VC-1 and caches the card snapshot only after
+/// the card OS has replaced V-Synth. Ready means the switch succeeded; a missed tap would fail here.
+#[test]
+fn xt_vc1_card_boots_and_caches_its_snapshot() {
+    use vxt_engine::CardMode;
+
+    let Some(zip) = std::env::var_os("VSYNTH_XT_ZIP").map(PathBuf::from) else {
+        eprintln!("skipped: set VSYNTH_XT_ZIP to the V-Synth XT OS package to run this test");
+        return;
+    };
+    let cache = scratch_dir("vc1-boot");
+    std::fs::create_dir_all(&cache).expect("cache dir");
+    let config = Config { card: CardMode::Vc1, ..Config::new(zip, cache.clone()) };
+    let mut engine = Engine::start(config).expect("spawn");
+    let status = engine.wait_ready(Duration::from_secs(600));
+    assert!(matches!(status, Status::Ready { .. }), "expected Ready, got {status:?}");
+
+    let mut audio = engine.take_audio().expect("audio port");
+    let gate = Instant::now();
+    while !audio.is_ready() && gate.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(audio.is_ready(), "audio port never became ready");
+    play_paced(&mut audio, Duration::from_secs(1));
+    assert!(!engine.has_synth_state(), "VC-1 is running, so V-Synth synth state must not be published");
+
+    let cached: Vec<String> = std::fs::read_dir(&cache)
+        .expect("read cache dir")
+        .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+        .collect();
+    assert!(
+        cached.iter().any(|n| n.contains("-vc1-v") && n.ends_with(".snap")),
+        "no VC-1 snapshot cached in {}: {cached:?}",
+        cache.display()
+    );
+}
+
+/// Pull audio at the real-time rate until the card image satisfies `ready` and is newer than `after`
+/// (the generation the caller last saw). Returns `None` on timeout.
+fn wait_card_image(
+    engine: &vxt_engine::EngineHandle,
+    audio: &mut AudioPort,
+    after: u64,
+    timeout: Duration,
+    ready: impl Fn(&vxt_engine::CardImage) -> bool,
+) -> Option<vxt_engine::CardImage> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        play_paced(audio, Duration::from_millis(250));
+        if let Some(image) = engine.card_image(after)
+            && ready(&image)
+        {
+            return Some(image);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+    }
+}
+
+/// Boot the VC-1 card, read its temporary area by SysEx, check the Upper Common tone name, then write
+/// one byte with a DT1, request a dump and check the byte reads back.
+#[test]
+fn xt_vc1_card_image_reads_tone_name_and_reads_back_a_write() {
+    use vxt_engine::card_sysex::{self, Model};
+    use vxt_engine::CardMode;
+
+    let Some(zip) = std::env::var_os("VSYNTH_XT_ZIP").map(PathBuf::from) else {
+        eprintln!("skipped: set VSYNTH_XT_ZIP to the V-Synth XT OS package to run this test");
+        return;
+    };
+    let cache = std::env::var_os("VSYNTH_XT_CACHE").map_or_else(|| scratch_dir("vc1-image"), PathBuf::from);
+    let config = Config { card: CardMode::Vc1, ..Config::new(zip, cache) };
+    let mut engine = Engine::start(config).expect("spawn");
+    let status = engine.wait_ready(Duration::from_mins(15));
+    assert!(matches!(status, Status::Ready { .. }), "expected Ready, got {status:?}");
+    let mut audio = engine.take_audio().expect("audio port");
+    let gate = Instant::now();
+    while !audio.is_ready() && gate.elapsed() < Duration::from_mins(1) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(audio.is_ready(), "audio port never became ready");
+
+    // The start-up dump (seven RQ1s, paced) fills the temporary area a few hundred ms of play later.
+    let image = wait_card_image(&engine, &mut audio, 0, Duration::from_mins(2), |img| img.is_complete())
+        .expect("the VC-1 temporary area never arrived");
+    let name = card_sysex::d50_name(image.bytes_at(128, 10).expect("Upper Common name bytes"));
+    eprintln!("VC-1 Upper Common tone name: {name:?}");
+    assert!(name.chars().any(|c| c.is_ascii_alphabetic()), "tone name has no letters: {name:?}");
+
+    // Upper Common byte 0 (the first tone name character): write a different code, then read it back.
+    let model = Model::Vc1;
+    let before = image.byte(128).expect("Upper Common byte 0");
+    let written = if before == 0x1A { 0x01 } else { 0x1A };
+    assert!(engine.send_midi_raw(card_sysex::dt1(model, model.address_of(128), &[written])));
+    play_paced(&mut audio, Duration::from_secs(1));
+    assert!(engine.request_card_dump(), "a VC-1 dump request must be accepted");
+    let after = wait_card_image(&engine, &mut audio, image.generation, Duration::from_mins(1), |img| {
+        img.byte(128) == Some(written)
+    })
+    .expect("the written byte did not read back in a new dump");
+    eprintln!("VC-1 Upper Common byte 0: {before:#04x} -> written {written:#04x}, read back {:#04x}", after.byte(128).unwrap_or(0));
+    assert_eq!(after.byte(128), Some(written));
+}
+
+/// Boot the VC-2 card, read its temporary area by SysEx (device 10H), check the patch name, then write
+/// the Vocoder Formant Type (`05 0C`) with a DT1, request a dump and check the value reads back.
+#[test]
+fn xt_vc2_card_image_reads_patch_name_and_reads_back_a_write() {
+    use vxt_engine::card_sysex::{self, Model};
+    use vxt_engine::CardMode;
+
+    let Some(zip) = std::env::var_os("VSYNTH_XT_ZIP").map(PathBuf::from) else {
+        eprintln!("skipped: set VSYNTH_XT_ZIP to the V-Synth XT OS package to run this test");
+        return;
+    };
+    let cache = std::env::var_os("VSYNTH_XT_CACHE").map_or_else(|| scratch_dir("vc2-image"), PathBuf::from);
+    let config = Config { card: CardMode::Vc2, ..Config::new(zip, cache) };
+    let mut engine = Engine::start(config).expect("spawn");
+    let status = engine.wait_ready(Duration::from_mins(15));
+    assert!(matches!(status, Status::Ready { .. }), "expected Ready, got {status:?}");
+    let mut audio = engine.take_audio().expect("audio port");
+    let gate = Instant::now();
+    while !audio.is_ready() && gate.elapsed() < Duration::from_mins(1) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(audio.is_ready(), "audio port never became ready");
+
+    let image = wait_card_image(&engine, &mut audio, 0, Duration::from_mins(2), |img| img.is_complete())
+        .expect("the VC-2 temporary area never arrived");
+    let name = card_sysex::vc2_name(
+        image
+            .bytes_at(card_sysex::VC2_NAME_OFFSET, card_sysex::VC2_NAME_LEN)
+            .expect("Common name bytes"),
+    );
+    eprintln!("VC-2 patch name: {name:?}");
+    assert!(name.chars().any(|c| c.is_ascii_alphabetic()), "patch name has no letters: {name:?}");
+
+    // Vocoder block (`05 00`) offset 12 is Formant Type (`05 0C`).
+    let model = Model::Vc2;
+    let formant = model.address_of(640 + 12);
+    let before = image.byte(640 + 12).expect("Formant Type byte");
+    let written = if before == 0x01 { 0x00 } else { 0x01 };
+    assert!(engine.send_midi_raw(card_sysex::dt1(model, formant, &[written])));
+    play_paced(&mut audio, Duration::from_secs(1));
+    assert!(engine.request_card_dump(), "a VC-2 dump request must be accepted");
+    let after = wait_card_image(&engine, &mut audio, image.generation, Duration::from_mins(1), |img| {
+        img.byte(640 + 12) == Some(written)
+    })
+    .expect("the written Formant Type did not read back in a new dump");
+    eprintln!("VC-2 Formant Type: {before:#04x} -> written {written:#04x}, read back {:#04x}", after.byte(640 + 12).unwrap_or(0xFF));
+    assert_eq!(after.byte(640 + 12), Some(written));
+}
+
+/// Boot a card, wait for the start-up name requests, and check every stored patch name arrives.
+fn card_reads_its_patch_names(card: vxt_engine::CardMode, name: &str, pull_audio: bool) {
+    let Some(zip) = std::env::var_os("VSYNTH_XT_ZIP").map(PathBuf::from) else {
+        eprintln!("skipped: set VSYNTH_XT_ZIP to the V-Synth XT OS package to run this test");
+        return;
+    };
+    let cache = std::env::var_os("VSYNTH_XT_CACHE").map_or_else(|| scratch_dir(name), PathBuf::from);
+    let config = Config { card, ..Config::new(zip, cache) };
+    let mut engine = Engine::start(config).expect("spawn");
+    let status = engine.wait_ready(Duration::from_mins(15));
+    assert!(matches!(status, Status::Ready { .. }), "expected Ready, got {status:?}");
+    let mut audio = engine.take_audio().expect("audio port");
+    let gate = Instant::now();
+    while !audio.is_ready() && gate.elapsed() < Duration::from_mins(1) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(audio.is_ready(), "audio port never became ready");
+
+    // 7 dump requests and 64 name requests, about 35 ms apart, take about 2.5 s of play.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut last = None;
+    while Instant::now() < deadline {
+        if pull_audio {
+            play_paced(&mut audio, Duration::from_millis(500));
+        } else {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        if let Some(names) = engine.card_patch_names(0) {
+            let complete = names.is_complete();
+            last = Some(names);
+            if complete {
+                break;
+            }
+        }
+    }
+    let names = last.expect("no patch name arrived at all");
+    let got: Vec<_> = (0..names.len()).filter_map(|p| names.name(p).map(|n| format!("{p}:{n}"))).collect();
+    eprintln!("{name}: {} of {} names: {got:?}", got.len(), names.len());
+    assert!(names.is_complete(), "only {} of {} names arrived", got.len(), names.len());
+}
+
+#[test]
+fn xt_vc1_card_reads_its_patch_names() {
+    card_reads_its_patch_names(vxt_engine::CardMode::Vc1, "vc1-names", true);
+}
+
+#[test]
+fn xt_vc2_card_reads_its_patch_names() {
+    card_reads_its_patch_names(vxt_engine::CardMode::Vc2, "vc2-names", true);
+}
+
+/// A host that never pulls audio (a stopped engine, a suspended plugin): the names still arrive.
+#[test]
+fn xt_vc1_card_reads_its_patch_names_without_audio() {
+    card_reads_its_patch_names(vxt_engine::CardMode::Vc1, "vc1-names-idle", false);
+}

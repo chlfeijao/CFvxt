@@ -21,7 +21,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use vxt_engine::{AudioPort, Config, Engine, EngineHandle, Options, PanelInput, RestoreReport, Stats, Status, StateRequester};
+use vxt_engine::{
+    AudioPort, CardMode, Config, Engine, EngineHandle, Options, PanelInput, RestoreReport,
+    StateRequester, Stats, Status, SynthCatalog, SynthState,
+};
 
 use crate::config;
 use crate::state::SavedState;
@@ -34,6 +37,11 @@ pub const PARK_GRACE: Duration = Duration::from_secs(5);
 #[derive(Default)]
 struct Slot {
     package: Option<PathBuf>,
+    /// The V-Card the hub should run: the one the project or the editor chose. A running engine may
+    /// still run another card until it is restarted; see `engine_card`.
+    card: CardMode,
+    /// The card the engine in `engine` was started with.
+    engine_card: CardMode,
     engine: Option<EngineHandle>,
     error: Option<String>,
 }
@@ -65,6 +73,8 @@ pub struct Hub {
     handoff: Mutex<Handoff>,
     /// Whether the editor is open and wants the framebuffer published.
     framebuffer_wanted: AtomicBool,
+    /// Whether the editor wants the 4× HD vector renderer active (`SkinMode::Hd`).
+    hd_wanted: AtomicBool,
     /// Bumped whenever the engine is replaced, so the editor can re-send its panel state.
     generation: AtomicU64,
     /// Latency reported to the host, in milliseconds, as `f32` bits.
@@ -94,6 +104,7 @@ impl Hub {
             slot: Mutex::new(Slot::default()),
             handoff: Mutex::new(Handoff::default()),
             framebuffer_wanted: AtomicBool::new(false),
+            hd_wanted: AtomicBool::new(true),
             generation: AtomicU64::new(0),
             latency_ms: AtomicU32::new(0),
             all_notes_off: AtomicBool::new(false),
@@ -107,27 +118,70 @@ impl Hub {
         }
     }
 
-    /// Start the engine for `package` unless it already runs that package.
+    /// Start the engine for `package` and `card` unless it already runs that exact combination.
     pub fn ensure_package(&self, package: &Path) {
+        let card = self.lock_slot().card;
+        self.ensure_package_and_card(package, card);
+    }
+
+    /// Start the engine for `package` and `card` unless it already runs both.
+    pub fn ensure_package_and_card(&self, package: &Path, card: CardMode) {
         self.unpark();
         let running = {
             let slot = self.lock_slot();
-            slot.package.as_deref() == Some(package) && slot.engine.is_some()
+            slot.package.as_deref() == Some(package) && slot.engine_card == card && slot.engine.is_some()
         };
         if !running {
-            self.set_package(package);
+            self.set_package_and_card(package, card, false);
         }
     }
 
-    /// Replace the engine with one that runs `package`. The old engine is stopped on a helper
-    /// thread, because joining its worker can take a while. The audio thread switches to the new
-    /// port at its next block, without losing MIDI on the way. Does nothing new once the hub is
-    /// stopped: an engine that finishes booting after the plugin was dropped is stopped at once.
+    /// Record the V-Card to run, without restarting the engine. A running engine keeps its card
+    /// until the next start: a restore offered with the project restarts it on this card, and so
+    /// does [`Hub::ensure_package_and_card`].
+    pub fn prefer_card(&self, card: CardMode) {
+        self.lock_slot().card = card;
+    }
+
+    /// Switch the active V-Card (`V-Synth 2.0`, `VC-1 D-50`, or `VC-2 Vocal Designer`).
+    /// Restarts the engine with the selected card's cached boot snapshot if a package is active and
+    /// the running engine is on another card.
+    pub fn set_card(&self, card: CardMode) {
+        let pkg = {
+            let mut slot = self.lock_slot();
+            slot.card = card;
+            match &slot.package {
+                Some(package) if slot.engine.is_none() || slot.engine_card != card => Some(package.clone()),
+                _ => None,
+            }
+        };
+        if let Some(package) = pkg {
+            // Do not apply a saved delta from a different card OS onto the newly chosen card.
+            self.set_package_and_card(&package, card, true);
+        }
+    }
+
+    /// The V-Card the hub should run (see [`Hub::prefer_card`]).
+    #[must_use]
+    pub fn card(&self) -> CardMode {
+        self.lock_slot().card
+    }
+
+    /// Replace the engine with one that runs `package` on the current card.
     pub fn set_package(&self, package: &Path) {
+        let card = self.lock_slot().card;
+        self.set_package_and_card(package, card, false);
+    }
+
+    /// Replace the engine with one that runs `package` and `card`. The old engine is stopped on a
+    /// helper thread, because joining its worker can take a while. The audio thread switches to the
+    /// new port at its next block, without losing MIDI on the way.
+    fn set_package_and_card(&self, package: &Path, card: CardMode, discard_pending_restore: bool) {
         self.unpark();
         let old = {
             let mut slot = self.lock_slot();
             slot.package = Some(package.to_path_buf());
+            slot.card = card;
             slot.error = None;
             slot.engine.take()
         };
@@ -139,10 +193,12 @@ impl Hub {
             stop_in_background(old);
         }
 
-        let restore = self.saved.take_pending();
-        match Self::start(package, restore) {
+        let pending = self.saved.take_pending();
+        let restore = if discard_pending_restore { None } else { pending };
+        match Self::start(package, card, restore) {
             Ok(mut handle) => {
                 handle.set_framebuffer_enabled(self.framebuffer_wanted.load(Ordering::Relaxed));
+                handle.set_hd_enabled(self.hd_wanted.load(Ordering::Relaxed));
                 let audio = handle.take_audio();
                 let mut slot = self.lock_slot();
                 if self.saved.is_stopping() {
@@ -151,6 +207,7 @@ impl Hub {
                     return;
                 }
                 let displaced = slot.engine.replace(handle);
+                slot.engine_card = card;
                 if let Some(audio) = audio {
                     self.offer_audio(audio);
                 }
@@ -221,9 +278,9 @@ impl Hub {
         self.parked.load(Ordering::Acquire)
     }
 
-    fn start(package: &Path, restore: Option<Vec<u8>>) -> Result<EngineHandle, String> {
+    fn start(package: &Path, card: CardMode, restore: Option<Vec<u8>>) -> Result<EngineHandle, String> {
         let cache = config::cache_dir().ok_or("no application support folder for the snapshot cache")?;
-        let config = Config { options: Options::default(), restore, ..Config::new(package, cache) };
+        let config = Config { card, options: Options::default(), restore, ..Config::new(package, cache) };
         Engine::start(config).map_err(|e| format!("could not start the engine thread: {e}"))
     }
 
@@ -309,9 +366,43 @@ impl Hub {
         }
     }
 
+    /// Turn live 4× HD vector rendering on or off. Applied now and to every engine started later.
+    pub fn set_hd_wanted(&self, on: bool) {
+        self.hd_wanted.store(on, Ordering::Relaxed);
+        if let Some(engine) = self.lock_slot().engine.as_ref() {
+            engine.set_hd_enabled(on);
+        }
+    }
+
+    /// Queue raw MIDI bytes (Roland `SysEx` `DT1` or Bank Select + PC) to the engine's MIDI RX.
+    pub fn send_midi_raw(&self, bytes: Vec<u8>) -> bool {
+        self.saved.note_input();
+        self.lock_slot().engine.as_ref().is_some_and(|e| e.send_midi_raw(bytes))
+    }
+
     /// The latest framebuffer (`0x00RRGGBB`), when publishing is on and an engine runs.
     pub fn framebuffer(&self) -> Option<Vec<u32>> {
         self.lock_slot().engine.as_ref()?.framebuffer()
+    }
+
+    /// Latest live V-Synth XT Temporary Patch state when newer than `seen_generation`.
+    pub fn synth_state(&self, seen_generation: u64) -> Option<SynthState> {
+        self.lock_slot().engine.as_ref()?.synth_state(seen_generation)
+    }
+
+    /// The VC card's temporary-area image when newer than `seen_generation` (VC-1 / VC-2 only).
+    pub fn card_image(&self, seen_generation: u64) -> Option<vxt_engine::CardImage> {
+        self.lock_slot().engine.as_ref()?.card_image(seen_generation)
+    }
+
+    /// The VC card's stored patch names when newer than `seen_generation` (VC-1 / VC-2 only).
+    pub fn card_patch_names(&self, seen_generation: u64) -> Option<vxt_engine::PatchNames> {
+        self.lock_slot().engine.as_ref()?.card_patch_names(seen_generation)
+    }
+
+    /// Static 512-patch + PCM waveform catalog loaded once from NAND and `xt_ram`.
+    pub fn synth_catalog(&self) -> Option<Arc<SynthCatalog>> {
+        self.lock_slot().engine.as_ref()?.synth_catalog()
     }
 
     /// Changes each time the engine is replaced.
@@ -424,6 +515,93 @@ mod tests {
         assert!(hub.has_engine(), "the engine was released although the plugin is active");
         hub.stop();
     }
+
+    /// The persisted fields of a `VxtParams` wired to `hub`, as the plugin builds them.
+    fn params_on(hub: &Arc<Hub>) -> crate::VxtParams {
+        crate::VxtParams {
+            package_path: Mutex::new(String::new()),
+            backlight: Mutex::new(String::new()),
+            skin: Mutex::new(String::new()),
+            card: crate::state::CardField::new(Arc::clone(hub)),
+            editor_state: nih_plug_egui::EguiState::from_size(crate::EDITOR_SIZE.0, crate::EDITOR_SIZE.1),
+            machine_state: crate::state::MachineState::new(Arc::clone(hub)),
+        }
+    }
+
+    #[test]
+    fn prefer_card_changes_the_card_without_a_restart() {
+        let hub = Arc::new(Hub::new());
+        hub.set_package(Path::new(MISSING));
+        let started = hub.generation();
+        hub.prefer_card(CardMode::Vc1);
+        assert_eq!(hub.card(), CardMode::Vc1);
+        assert_eq!(hub.generation(), started, "no engine was replaced");
+        assert_eq!(hub.lock_slot().engine_card, CardMode::VSynth, "the running engine keeps its card");
+        hub.stop();
+    }
+
+    /// The host restores fields in key order: `card` comes before `machine-state`, so the restore
+    /// reaches an engine already on the saved card instead of the card the instance was running.
+    #[test]
+    fn a_saved_card_is_applied_before_the_machine_state_that_goes_with_it() {
+        use std::collections::BTreeMap;
+
+        use nih_plug::params::persist::serialize_field;
+        use nih_plug::prelude::Params;
+
+        use crate::state::encode_base64;
+
+        let hub = Arc::new(Hub::new());
+        hub.set_package(Path::new(MISSING));
+        assert_eq!(hub.card(), CardMode::VSynth);
+        let started = hub.generation();
+
+        let params = params_on(&hub);
+        let mut fields = BTreeMap::new();
+        fields.insert("card".to_owned(), serialize_field(&"vc1".to_owned()).expect("encode the card"));
+        fields.insert(
+            "machine-state".to_owned(),
+            serialize_field(&encode_base64(&[7u8; 32])).expect("encode the state"),
+        );
+        params.deserialize_fields(&fields);
+
+        assert_eq!(hub.card(), CardMode::Vc1);
+        assert!(hub.generation() > started, "the engine restarted for the restored state");
+        assert_eq!(hub.lock_slot().engine_card, CardMode::Vc1, "the restored engine runs the saved card");
+        hub.stop();
+    }
+
+    #[test]
+    fn ensure_restarts_only_when_the_engine_runs_another_card() {
+        let hub = Arc::new(Hub::new());
+        hub.ensure_package_and_card(Path::new(MISSING), CardMode::Vc1);
+        let started = hub.generation();
+        assert_eq!(hub.lock_slot().engine_card, CardMode::Vc1);
+
+        hub.ensure_package_and_card(Path::new(MISSING), CardMode::Vc1);
+        assert_eq!(hub.generation(), started, "the engine already runs this card");
+
+        hub.ensure_package_and_card(Path::new(MISSING), CardMode::VSynth);
+        assert!(hub.generation() > started, "another card needs a restart");
+        assert_eq!(hub.lock_slot().engine_card, CardMode::VSynth);
+        hub.stop();
+    }
+
+    #[test]
+    fn set_card_restarts_a_running_engine_only_for_another_card() {
+        let hub = Arc::new(Hub::new());
+        hub.set_package(Path::new(MISSING));
+        let started = hub.generation();
+        hub.set_card(CardMode::VSynth);
+        assert_eq!(hub.generation(), started, "the engine already runs this card");
+
+        hub.set_card(CardMode::Vc2);
+        assert_eq!(hub.card(), CardMode::Vc2);
+        assert!(hub.generation() > started, "the engine restarted on the new card");
+        assert_eq!(hub.lock_slot().engine_card, CardMode::Vc2);
+        hub.stop();
+    }
+
     use crate::midi::Relay;
 
     /// Two threads hammer the lifecycle-side accessors while the audio side relays note on/off

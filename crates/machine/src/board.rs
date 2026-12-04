@@ -438,7 +438,7 @@ impl Board {
     }
 
     fn run_audio_frame(&mut self) {
-        let outs = self.dsp.frame_program();
+        let (outs, dma_outs) = self.dsp.frame_program();
         if self.dreq_paced(1) {
             self.dsp.discard_inputs();
             self.paced_unit(1);
@@ -447,7 +447,7 @@ impl Board {
         if self.dreq_paced(0) {
             self.dsp.discard_outputs();
         }
-        self.dsp.frame_outputs(outs);
+        self.dsp.frame_outputs(outs, dma_outs);
         if self.dreq_paced(0) && !self.paced_unit(0) {
             self.dsp.drop_output_frame();
         }

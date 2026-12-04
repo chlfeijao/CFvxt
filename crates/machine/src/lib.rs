@@ -8,6 +8,7 @@ pub mod dmac;
 pub mod dsp;
 pub mod esp;
 pub mod flash;
+pub mod hd_gfx;
 pub mod idle;
 pub mod nand;
 pub mod panel;
@@ -81,6 +82,14 @@ pub struct Machine {
     /// The block JIT, when enabled (see [`Machine::enable_jit`]). Transient.
     #[serde(skip)]
     pub jit: Option<Box<Jit>>,
+    /// Live SH-4 `vapp1` 2D draw-call recorder for the 4× HD vector renderer. `None` when disabled
+    /// (zero runtime overhead). Transient.
+    #[serde(skip)]
+    pub hd_recorder: Option<hd_gfx::HdDrawRecorder>,
+    /// Last `steps` value passed to `hd_recorder.observe`, preventing duplicate observation on the
+    /// same instruction when `observe_and_skip` steps from `run_unit`. Transient.
+    #[serde(skip, default = "no_step_limit")]
+    hd_observed_step: u64,
 }
 
 /// Cycles between front-panel polls (a power of two keeps the check a mask test).
@@ -119,6 +128,46 @@ impl Machine {
             step_limit: u64::MAX,
             hot: None,
             jit: None,
+            hd_recorder: None,
+            hd_observed_step: u64::MAX,
+        }
+    }
+
+    /// Enable or disable live SH-4 `vapp1` 2D draw-call interception for the 4× HD vector skin.
+    /// When enabled with the JIT active, sets block stops at the 11 hooked graphics entry PCs so
+    /// compiled code stays at full speed everywhere else.
+    pub fn set_hd_recording(&mut self, on: bool) {
+        if on {
+            if self.hd_recorder.is_none() {
+                self.hd_recorder = Some(hd_gfx::HdDrawRecorder::new());
+                self.hd_observed_step = u64::MAX;
+            }
+            if let Some(jit) = self.jit.as_mut() {
+                jit.set_extra_stops(&hd_gfx::pc::ALL);
+            }
+        } else {
+            self.hd_recorder = None;
+            self.hd_observed_step = u64::MAX;
+            if let Some(jit) = self.jit.as_mut() {
+                jit.set_temp_stops(None, None);
+                jit.set_extra_stops(&[]);
+            }
+        }
+    }
+
+    #[inline]
+    fn observe_hd_gfx(&mut self) {
+        if self.hd_observed_step == self.steps {
+            return;
+        }
+        let Some(rec) = self.hd_recorder.as_mut() else {
+            return;
+        };
+        self.hd_observed_step = self.steps;
+        rec.observe(&self.cpu, &self.board);
+        if let Some(jit) = self.jit.as_mut() {
+            let (a, b) = rec.pending_return_pcs();
+            jit.set_temp_stops(a, b);
         }
     }
 
@@ -129,7 +178,11 @@ impl Machine {
     /// # Errors
     /// Fails if the code generator cannot start on this host.
     pub fn enable_jit(&mut self) -> Result<(), String> {
-        self.jit = Some(Box::new(Jit::new()?));
+        let mut jit = Jit::new()?;
+        if self.hd_recorder.is_some() {
+            jit.set_extra_stops(&hd_gfx::pc::ALL);
+        }
+        self.jit = Some(Box::new(jit));
         Ok(())
     }
 
@@ -273,6 +326,11 @@ impl Machine {
     }
 
     pub fn step(&mut self) {
+        self.observe_hd_gfx();
+        self.step_inner();
+    }
+
+    fn step_inner(&mut self) {
         let from = self.cpu.pc;
         self.sample();
         self.board.pc = from;
@@ -291,6 +349,7 @@ impl Machine {
     /// Execute one CPU step like [`Machine::step`] but without the idle check, logging its bus
     /// accesses into `obs`. The machine ends in the same state as after `step`.
     pub fn step_recorded(&mut self, obs: &mut idle::Observation) {
+        self.observe_hd_gfx();
         self.sample();
         let from = self.cpu.pc;
         self.board.pc = from;
@@ -537,9 +596,10 @@ impl Machine {
         if max_steps == 0 {
             return 0;
         }
+        self.observe_hd_gfx();
         if self.jit.is_none() {
             let before = self.steps;
-            self.step();
+            self.step_inner();
             return self.steps - before;
         }
         let mut max_steps = max_steps;
@@ -585,7 +645,7 @@ impl Machine {
                 jit.stats.fallback_steps += 1;
             }
             let before = self.steps;
-            self.step();
+            self.step_inner();
             self.steps - before
         }
     }

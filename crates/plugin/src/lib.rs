@@ -13,31 +13,71 @@ mod config;
 pub mod editor;
 mod hub;
 mod midi;
+pub mod panels;
+pub mod native_ui;
 mod perf;
 mod skin;
 mod state;
 mod threads;
+pub mod window_scale;
 
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 
 use nih_plug::prelude::*;
 use nih_plug_egui::{create_egui_editor, EguiState};
-use vxt_engine::{AudioPort, HostResampler, Options, ENGINE_RATE};
+use vxt_engine::{AudioPort, CardMode, HostResampler, InputResampler, Options, ENGINE_RATE};
 
 use crate::hub::Hub;
+use crate::skin::layout::SkinMode;
 
-/// The editor window in logical points: the panel, fixed at 1040 x 606 at any display scale. The
-/// host is always told this size, and the window opens at it, whatever a saved state holds.
-pub const EDITOR_SIZE: (u32, u32) = (1040, 606);
+/// The HD skin's design size in logical points: the screen, which is the whole window, at 100 %
+/// (a 320 x 240 LCD at 2x). The window is a multiple of it chosen with the resize grip, and opens
+/// at [`window_scale::default_scale`] (see [`default_editor_size`]).
+pub const EDITOR_SIZE: (u32, u32) = (640, 480);
 
-/// Set the editor's size to [`EDITOR_SIZE`], whatever was loaded into it. A saved or older size
-/// must not reach the host or the window. Never blocks, and runs off the audio thread.
-pub fn pin_editor_size(state: &Arc<EguiState>) {
-    if state.size() == EDITOR_SIZE {
+/// The editor window in logical points for `skin`: [`EDITOR_SIZE`] for HD, the hardware-copy panel
+/// for LCD.
+#[must_use]
+pub const fn editor_size(skin: SkinMode) -> (u32, u32) {
+    match skin {
+        SkinMode::Hd => EDITOR_SIZE,
+        SkinMode::Lcd => panels::xt::XT_SIZE,
+    }
+}
+
+/// The window size `skin` opens at before the grip has chosen one: its design size at the skin's
+/// default scale.
+#[must_use]
+pub fn default_editor_size(skin: SkinMode) -> (u32, u32) {
+    window_scale::scaled_size(editor_size(skin), window_scale::default_scale(skin))
+}
+
+/// The skin saved in the plugin state, `Hd` when it is missing or unknown.
+#[must_use]
+pub fn persisted_skin(params: &VxtParams) -> SkinMode {
+    params
+        .skin
+        .lock()
+        .ok()
+        .and_then(|name| SkinMode::from_name(&name))
+        .unwrap_or_default()
+}
+
+/// Keep the editor's saved size when it is the persisted skin's panel at a scale in range, and
+/// set it to the skin's default size otherwise: a size of another shape (another skin's, or an
+/// older build's) must not reach the host or the window. Never blocks, and runs off the audio
+/// thread.
+pub fn pin_editor_size(state: &Arc<EguiState>, skin: SkinMode) {
+    let design = editor_size(skin);
+    let (width, height) = match window_scale::scale_of(state.size(), design) {
+        Some(scale) => window_scale::scaled_size(design, scale),
+        None => default_editor_size(skin),
+    };
+    if state.size() == (width, height) {
         return;
     }
-    if let Some(fixed) = Arc::into_inner(EguiState::from_size(EDITOR_SIZE.0, EDITOR_SIZE.1)) {
+    if let Some(fixed) = Arc::into_inner(EguiState::from_size(width, height)) {
         <Arc<EguiState> as nih_plug::params::persist::PersistentField<'_, EguiState>>::set(state, fixed);
     }
 }
@@ -52,7 +92,9 @@ pub struct VxtEmulator {
     /// Carries the host's MIDI to `audio` in order, without losing any of it.
     relay: midi::Relay,
     resampler: Option<HostResampler>,
+    in_resampler: Option<InputResampler>,
     scratch: Vec<[f32; 2]>,
+    in_scratch: Vec<[f32; 2]>,
     sample_rate: f64,
     /// Audio-callback timing, logged to `perf.log` (see `perf`).
     perf: Arc<perf::Perf>,
@@ -69,9 +111,15 @@ pub struct VxtParams {
     /// The backlight colour of the panel's keys and readouts: `red` (default), `amber` or `green`.
     #[persist = "backlight"]
     pub backlight: Mutex<String>,
+    /// Visual skin: `hd` (default: the graphite face with the native editor) or `lcd` (the hardware-copy panel around the original 320×240 LCD).
+    #[persist = "skin"]
+    pub skin: Mutex<String>,
+    /// Active V-Card OS: `vsynth` (default, V-Synth 2.0), `vc1` (D-50), or `vc2` (Vocal Designer).
+    #[persist = "card"]
+    pub card: state::CardField,
     /// The editor's size. Saved under a new key: the old `editor-state` key holds sizes from earlier
-    /// builds (760 x 700, 760 x 600) and is no longer read. The size is pinned to [`EDITOR_SIZE`]
-    /// whatever is loaded (see [`pin_editor_size`]).
+    /// builds (760 x 700, 760 x 600) and is no longer read. The size is pinned to the persisted
+    /// skin's size whatever is loaded (see [`pin_editor_size`] and [`editor_size`]).
     #[persist = "editor-state-v2"]
     pub editor_state: Arc<EguiState>,
     /// The emulator's state as a delta against the cached boot snapshot (base64). See `state`.
@@ -96,7 +144,12 @@ impl Default for VxtEmulator {
             params: Arc::new(VxtParams {
                 package_path: Mutex::new(String::new()),
                 backlight: Mutex::new(String::new()),
-                editor_state: EguiState::from_size(EDITOR_SIZE.0, EDITOR_SIZE.1),
+                skin: Mutex::new(String::new()),
+                card: state::CardField::new(Arc::clone(&hub)),
+                editor_state: {
+                    let (width, height) = default_editor_size(SkinMode::Hd);
+                    EguiState::from_size(width, height)
+                },
                 machine_state: state::MachineState::new(Arc::clone(&hub)),
             }),
             hub,
@@ -104,7 +157,9 @@ impl Default for VxtEmulator {
             relay: midi::Relay::new(),
             perf: Arc::new(perf::Perf::default()),
             resampler: None,
+            in_resampler: None,
             scratch: Vec::new(),
+            in_scratch: Vec::new(),
             sample_rate: ENGINE_RATE,
         }
     }
@@ -113,9 +168,18 @@ impl Default for VxtEmulator {
 impl VxtEmulator {
     /// The package path from the persisted state, or the environment or config file.
     fn start_engine(&self) {
+        let skin = persisted_skin(&self.params);
+        self.hub.set_hd_wanted(skin == SkinMode::Hd);
+        let card = self
+            .params
+            .card
+            .lock()
+            .ok()
+            .and_then(|name| CardMode::from_name(&name))
+            .unwrap_or_default();
         let persisted = self.params.package_path.lock().map(|p| p.clone()).unwrap_or_default();
         match config::resolve_package(&persisted) {
-            Some(package) => self.hub.ensure_package(&package),
+            Some(package) => self.hub.ensure_package_and_card(&package, card),
             None => nih_log!("VXT Emulator: no package configured (set {} or config.txt)", config::PACKAGE_ENV),
         }
     }
@@ -134,11 +198,18 @@ impl Plugin for VxtEmulator {
     const EMAIL: &'static str = "";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
 
-    const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[AudioIOLayout {
-        main_input_channels: None,
-        main_output_channels: NonZeroU32::new(2),
-        ..AudioIOLayout::const_default()
-    }];
+    const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[
+        AudioIOLayout {
+            main_input_channels: NonZeroU32::new(2),
+            main_output_channels: NonZeroU32::new(2),
+            ..AudioIOLayout::const_default()
+        },
+        AudioIOLayout {
+            main_input_channels: None,
+            main_output_channels: NonZeroU32::new(2),
+            ..AudioIOLayout::const_default()
+        },
+    ];
 
     const MIDI_INPUT: MidiConfig = MidiConfig::MidiCCs;
 
@@ -150,7 +221,7 @@ impl Plugin for VxtEmulator {
     }
 
     fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
-        pin_editor_size(&self.params.editor_state);
+        pin_editor_size(&self.params.editor_state, persisted_skin(&self.params));
         let state = editor::State::new(Arc::clone(&self.hub), Arc::clone(&self.params));
         let inner = create_egui_editor(
             Arc::clone(&self.params.editor_state),
@@ -158,11 +229,7 @@ impl Plugin for VxtEmulator {
             editor::build,
             editor::update,
         )?;
-        Some(Box::new(editor::Monitor::new(
-            inner,
-            Arc::clone(&self.hub),
-            Arc::clone(&self.params.editor_state),
-        )))
+        Some(Box::new(editor::Monitor::new(inner, Arc::clone(&self.hub), Arc::clone(&self.params))))
     }
 
     /// The host has stopped processing: take the state now, off the audio thread, so the save that
@@ -187,6 +254,7 @@ impl Plugin for VxtEmulator {
         self.sample_rate = f64::from(buffer_config.sample_rate);
         let max_block = buffer_config.max_buffer_size as usize;
         self.scratch = vec![[0.0; 2]; max_block];
+        self.in_scratch = vec![[0.0; 2]; max_block];
         self.resampler = if (self.sample_rate - ENGINE_RATE).abs() < 0.5 {
             None
         } else {
@@ -194,6 +262,17 @@ impl Plugin for VxtEmulator {
                 Ok(r) => Some(r),
                 Err(e) => {
                     nih_error!("VXT Emulator: cannot build the sample-rate converter: {e}");
+                    return false;
+                }
+            }
+        };
+        self.in_resampler = if (self.sample_rate - ENGINE_RATE).abs() < 0.5 {
+            None
+        } else {
+            match InputResampler::new(self.sample_rate, max_block) {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    nih_error!("VXT Emulator: cannot build the input sample-rate converter: {e}");
                     return false;
                 }
             }
@@ -257,10 +336,26 @@ impl Plugin for VxtEmulator {
         }
 
         let t_midi = t0.elapsed();
-        // Audio: silence until the engine reports ready.
+        // External stereo audio input: capture host input BEFORE overwriting `buffer` with output,
+        // so V-Synth `ExtIn` and `VC-2 Vocal Designer` receive real-time DAW audio.
         let samples = buffer.samples();
         let n = samples.min(self.scratch.len());
         let ready = self.audio.as_ref().is_some_and(AudioPort::is_ready);
+        if ready
+            && let Some(a) = self.audio.as_mut()
+            && let [in_l, in_r] = buffer.as_slice()
+        {
+            for i in 0..n {
+                self.in_scratch[i] = [in_l[i], in_r[i]];
+            }
+            match self.in_resampler.as_mut() {
+                Some(r) => r.push(a, &self.in_scratch[..n]),
+                None => {
+                    a.push_input_frames(&self.in_scratch[..n]);
+                }
+            }
+        }
+        // Audio output: silence until the engine reports ready.
         match (ready, self.audio.as_mut()) {
             (true, Some(a)) => {
                 let out = &mut self.scratch[..n];
@@ -326,8 +421,8 @@ mod tests {
     use super::*;
     use nih_plug::params::persist::PersistentField;
 
-    /// A size left behind by an older build (760 x 700) is replaced, and the editor reports the
-    /// fixed panel size at any display scale.
+    /// A size left behind by an older build (760 x 700, or the framed 720 x 606) is replaced by the
+    /// default size.
     #[test]
     fn a_stale_persisted_editor_size_is_pinned_to_the_panel_size() {
         let params = VxtEmulator::default().params.clone();
@@ -335,13 +430,43 @@ mod tests {
         <Arc<EguiState> as PersistentField<'_, EguiState>>::set(&params.editor_state, stale);
         assert_eq!(params.editor_state.size(), (760, 700), "the stale size was loaded");
 
-        pin_editor_size(&params.editor_state);
-        assert_eq!(params.editor_state.size(), EDITOR_SIZE);
+        pin_editor_size(&params.editor_state, SkinMode::Hd);
+        assert_eq!(params.editor_state.size(), default_editor_size(SkinMode::Hd));
+
+        let framed = Arc::into_inner(EguiState::from_size(720, 606)).expect("unshared");
+        <Arc<EguiState> as PersistentField<'_, EguiState>>::set(&params.editor_state, framed);
+        pin_editor_size(&params.editor_state, SkinMode::Hd);
+        assert_eq!(params.editor_state.size(), default_editor_size(SkinMode::Hd));
     }
 
+    /// The LCD skin pins to its own, wider panel size, and the HD skin pins back to its default size.
     #[test]
-    fn the_default_editor_size_is_the_panel_size() {
+    fn the_editor_size_follows_the_persisted_skin() {
         let params = VxtEmulator::default().params.clone();
-        assert_eq!(params.editor_state.size(), EDITOR_SIZE);
+        pin_editor_size(&params.editor_state, SkinMode::Lcd);
+        assert_eq!(params.editor_state.size(), panels::xt::XT_SIZE);
+        pin_editor_size(&params.editor_state, SkinMode::Hd);
+        assert_eq!(params.editor_state.size(), default_editor_size(SkinMode::Hd));
+        assert_eq!(editor_size(SkinMode::Lcd), panels::xt::XT_SIZE);
+    }
+
+    /// A size the resize grip chose (the panel at 150 %) is kept, and kept at that scale when the
+    /// skin changes.
+    #[test]
+    fn a_scaled_editor_size_is_kept() {
+        let params = VxtEmulator::default().params.clone();
+        let scaled = window_scale::scaled_size(EDITOR_SIZE, 1.5);
+        let saved = Arc::into_inner(EguiState::from_size(scaled.0, scaled.1)).expect("unshared");
+        <Arc<EguiState> as PersistentField<'_, EguiState>>::set(&params.editor_state, saved);
+        pin_editor_size(&params.editor_state, SkinMode::Hd);
+        assert_eq!(params.editor_state.size(), scaled);
+    }
+
+    /// The HD window opens at 125 %, 800 x 600.
+    #[test]
+    fn the_default_editor_size_is_the_screen_at_its_default_scale() {
+        let params = VxtEmulator::default().params.clone();
+        assert_eq!(params.editor_state.size(), (800, 600));
+        assert_eq!(default_editor_size(SkinMode::Lcd), panels::xt::XT_SIZE);
     }
 }

@@ -25,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nih_plug::params::persist::PersistentField;
 use nih_plug::prelude::nih_error;
-use vxt_engine::{StateTiming, usage};
+use vxt_engine::{CardMode, StateTiming, usage};
 
 use crate::hub::Hub;
 
@@ -78,7 +78,15 @@ impl MachineState {
 impl PersistentField<'_, String> for MachineState {
     fn set(&self, text: String) {
         match decode_base64(&text) {
-            Ok(delta) if delta.is_empty() => {}
+            Ok(delta) if delta.is_empty() => {
+                // No delta, but the card was restored just before (`card` sorts before this field:
+                // the host restores fields in key order, see `Hub::prefer_card`). The engine must
+                // run that card, or the screen stays blank and the next save pairs the card with
+                // another card's delta. Restarts only when the running card differs.
+                if let Some(package) = self.hub.package() {
+                    self.hub.ensure_package_and_card(&package, self.hub.card());
+                }
+            }
             Ok(delta) => self.hub.offer_restore(&delta),
             Err(e) => nih_error!("VXT Emulator: the saved state is not valid base64: {e}"),
         }
@@ -90,6 +98,43 @@ impl PersistentField<'_, String> for MachineState {
     {
         // Never waits: see the module docs.
         let text = self.hub.saved_state_text();
+        f(&text)
+    }
+}
+
+/// The persisted `card` field: the V-Card's name (`vsynth`, `vc1` or `vc2`). Setting it tells the hub
+/// which card to run, before the `machine-state` field is set (the host restores fields in key
+/// order), so a restore is applied to the card it was saved with. See [`Hub::prefer_card`].
+pub struct CardField {
+    text: Mutex<String>,
+    hub: Arc<Hub>,
+}
+
+impl CardField {
+    #[must_use]
+    pub fn new(hub: Arc<Hub>) -> Self {
+        Self { text: Mutex::new(String::new()), hub }
+    }
+
+    /// The stored name, locked for reading or writing (the editor's V-Card selector writes it).
+    pub fn lock(&self) -> std::sync::LockResult<MutexGuard<'_, String>> {
+        self.text.lock()
+    }
+}
+
+impl PersistentField<'_, String> for CardField {
+    fn set(&self, text: String) {
+        if let Some(card) = CardMode::from_name(&text) {
+            self.hub.prefer_card(card);
+        }
+        *SavedState::lock(&self.text) = text;
+    }
+
+    fn map<F, R>(&self, f: F) -> R
+    where
+        F: Fn(&String) -> R,
+    {
+        let text = SavedState::lock(&self.text);
         f(&text)
     }
 }
@@ -558,6 +603,27 @@ fn engine_line(prev: &vxt_engine::Stats, now: &vxt_engine::Stats, wall: Duration
 mod tests {
     use super::*;
 
+    const MISSING: &str = "/nonexistent/vxt-card-restore-test.package";
+
+    /// A project saved with `card=vc1` and no delta restores onto VC-1, not the card the instance
+    /// was running, and a restore with no card to switch to starts nothing.
+    #[test]
+    fn a_saved_card_without_a_delta_switches_the_engine_to_it() {
+        let hub = Arc::new(Hub::new());
+        let idle = hub.generation();
+        MachineState::new(Arc::clone(&hub)).set(String::new());
+        assert_eq!(hub.generation(), idle, "no package, so nothing is started");
+
+        hub.set_package(std::path::Path::new(MISSING));
+        let started = hub.generation();
+        // As `CardField::set` does for the saved `card` field, just before this one.
+        hub.prefer_card(CardMode::Vc1);
+        MachineState::new(Arc::clone(&hub)).set(String::new());
+        assert!(hub.generation() > started, "the engine is restarted for the saved card");
+        assert_eq!(hub.card(), CardMode::Vc1);
+        hub.stop();
+    }
+
     #[test]
     fn base64_round_trips_every_length() {
         for len in 0..40usize {
@@ -622,7 +688,7 @@ mod tests {
         assert!(saved.refresh_due(t0 + Duration::from_secs(33)), "due once input has been quiet for 2 s");
     }
 
-    /// Held notes and program changes defer a refresh; a dirty state older than MAX_STALE is
+    /// Held notes and program changes defer a refresh; a dirty state older than `MAX_STALE` is
     /// refreshed regardless.
     #[test]
     fn held_notes_and_program_changes_defer_until_the_staleness_limit() {
