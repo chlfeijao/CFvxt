@@ -8,7 +8,7 @@ This folder is its own Cargo workspace (see "Why a separate workspace" below).
 
 ## Requirements
 
-- macOS on Apple silicon (other platforms: the code is portable, but only macOS is built and tested)
+- macOS, Windows or Linux (CI builds all three; day-to-day testing happens on macOS on Apple silicon)
 - Rust 1.97 or newer
 - Your V-Synth XT OS package, the ZIP file (for example `VSYNTHXTv202.zip`), which you have legally obtained
 
@@ -20,6 +20,7 @@ From this folder (`crates/plugin`):
 cargo build --release                  # library, standalone binary
 cargo test                             # unit tests (no package needed)
 cargo xtask bundle vxt-plugin --release
+cargo xtask bundle-universal vxt-plugin --release   # macOS: arm64 + x86_64 in one bundle
 ```
 
 The bundles are written to `target/bundled/`:
@@ -188,6 +189,6 @@ with no package) until the engine is ready and its first picture has arrived.
   is gone with the new panel. Parameters: the backlight colour (saved in the plugin state).
 - DAW loading and audio have not been tested in a DAW. The standalone and the bundle layout were checked
   locally; the user should test in their DAW.
-- Only macOS arm64 is built and measured.
+- Only macOS arm64 is measured. Windows and Linux are built and unit-tested in CI only.
 - Long stalls in the emulated machine (50 to 120 ms, and once about 1 s at start-up) can still cause
   silence; the fill target trades latency for robustness (`Options::target_fill_frames`).

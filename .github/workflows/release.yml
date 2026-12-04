@@ -1,0 +1,176 @@
+name: release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Releases share one tag, so runs queue instead of racing each other.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      release: ${{ steps.version.outputs.release }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: version
+        run: |
+          version=$(grep -m1 '^version' crates/plugin/Cargo.toml | sed -E 's/^version *= *"([^"]+)".*/\1/')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          # ls-remote exits 2 when the ref is absent; any other failure must fail the job.
+          set +e
+          git ls-remote --exit-code --tags origin "refs/tags/v$version" > /dev/null
+          rc=$?
+          set -e
+          case $rc in
+            0) echo "release=false" >> "$GITHUB_OUTPUT"; echo "tag v$version exists, not releasing" ;;
+            2) echo "release=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "git ls-remote failed with $rc"; exit "$rc" ;;
+          esac
+
+  build:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            label: macOS
+            targets: x86_64-apple-darwin
+          - os: windows-latest
+            label: Windows
+            targets: ""
+          - os: ubuntu-22.04
+            label: Linux
+            targets: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev libgl-dev libjack-dev \
+            libx11-xcb-dev libxcb1-dev libxcb-dri2-0-dev libxcb-icccm4-dev libxcursor-dev \
+            libxkbcommon-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.targets }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            crates/plugin -> target
+            . -> target
+
+      - name: Test plugin
+        working-directory: crates/plugin
+        run: cargo test --lib
+
+      - name: Test engine
+        run: cargo test -p vxt-engine --lib
+
+      - name: Bundle (macOS universal)
+        if: runner.os == 'macOS'
+        working-directory: crates/plugin
+        run: cargo xtask bundle-universal vxt-plugin --release
+
+      - name: Bundle
+        if: runner.os != 'macOS'
+        working-directory: crates/plugin
+        run: cargo xtask bundle vxt-plugin --release
+
+      - name: Package
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          LABEL: ${{ matrix.label }}
+        run: |
+          set -euo pipefail
+          name="VXT-Emulator-v${VERSION}-${LABEL}"
+          stage="stage/$name"
+          rm -rf stage dist && mkdir -p "$stage" dist
+          # cp -a keeps symlinks inside the bundles; the macOS bundles also need their signature.
+          cp -a "crates/plugin/target/bundled/VXT Emulator.vst3" "crates/plugin/target/bundled/VXT Emulator.clap" "$stage/"
+          case "$LABEL" in
+            macOS)
+              cat > "$stage/INSTALL.txt" <<'EOF'
+          VXT Emulator (macOS)
+
+          Copy the bundles to:
+            VST3: ~/Library/Audio/Plug-Ins/VST3/
+            CLAP: ~/Library/Audio/Plug-Ins/CLAP/
+          If macOS quarantines a bundle, run: xattr -dr com.apple.quarantine "<path to the bundle>"
+          You need VSYNTHXTv202.zip (Roland's V-Synth XT OS package), from:
+          https://www.roland.com/global/support/by_product/v-synth_xt/updates_drivers/
+          EOF
+              ditto -c -k --keepParent "$stage" "dist/$name.zip"
+              ;;
+            Windows)
+              cat > "$stage/INSTALL.txt" <<'EOF'
+          VXT Emulator (Windows)
+
+          Copy the bundles to:
+            VST3: C:\Program Files\Common Files\VST3\
+            CLAP: C:\Program Files\Common Files\CLAP\
+          You need VSYNTHXTv202.zip (Roland's V-Synth XT OS package), from:
+          https://www.roland.com/global/support/by_product/v-synth_xt/updates_drivers/
+          EOF
+              (cd stage && 7z a -tzip "../dist/$name.zip" "$name" > /dev/null)
+              ;;
+            Linux)
+              cat > "$stage/INSTALL.txt" <<'EOF'
+          VXT Emulator (Linux)
+
+          Copy the bundles to:
+            VST3: ~/.vst3/
+            CLAP: ~/.clap/
+          You need VSYNTHXTv202.zip (Roland's V-Synth XT OS package), from:
+          https://www.roland.com/global/support/by_product/v-synth_xt/updates_drivers/
+          EOF
+              (cd stage && zip -r -y -q "../dist/$name.zip" "$name")
+              ;;
+          esac
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VXT-Emulator-${{ matrix.label }}
+          path: dist/*.zip
+          if-no-files-found: error
+
+  release:
+    needs: [version, build]
+    if: needs.version.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: VXT-Emulator-*
+          merge-multiple: true
+          path: dist
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ needs.version.outputs.version }}
+          name: VXT Emulator ${{ needs.version.outputs.version }}
+          files: dist/*.zip
+          body: |
+            VXT Emulator runs your own V-Synth XT OS package (VSYNTHXTv202.zip) from Roland's support page. That package is not included here.
+            Setup and details: ${{ github.server_url }}/${{ github.repository }}#readme
