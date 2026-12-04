@@ -29,6 +29,7 @@ use nih_plug_egui::egui::{
 };
 use vxt_engine::{CardMode, PanelInput, Stats, Status, Switch, SynthCatalog, ENGINE_RATE};
 
+use crate::gain::{self, Gain, GainEdit};
 use crate::hub::{Hub, Snapshot};
 use crate::native_ui::card::CardUiState;
 use crate::native_ui::{self, kit, theme, NativeAction, NativeUiState};
@@ -134,6 +135,8 @@ pub struct State {
     pub(crate) pending_pick: Mutex<Option<PickFuture>>,
     /// The package path typed or pasted into the SETUP popover.
     pub(crate) package_text: String,
+    /// Level knob gestures made this frame, applied through the host in [`update`].
+    pub(crate) gain_edits: Vec<GainEdit>,
 }
 
 impl State {
@@ -171,6 +174,7 @@ impl State {
             cpu_load: None,
             pending_pick: Mutex::new(None),
             package_text: String::new(),
+            gain_edits: Vec::new(),
         }
     }
 
@@ -246,8 +250,9 @@ pub fn build(ctx: &egui::Context, state: &mut State) {
 }
 
 /// Per-frame update: the host's repaint loop calls this with the window's context.
-pub fn update(ctx: &egui::Context, _setter: &ParamSetter, state: &mut State) {
+pub fn update(ctx: &egui::Context, setter: &ParamSetter, state: &mut State) {
     draw(ctx, state);
+    gain::apply(setter, &state.params, &mut state.gain_edits);
 }
 
 /// Draw one frame. Public so a test can run it without a window.
@@ -319,6 +324,8 @@ fn refresh_lcd(ctx: &egui::Context, state: &mut State) {
             state.card_ui.names = Some(names);
         }
     }
+    state.card_ui.audio_muted = state.hub.mute_acknowledged();
+    state.card_ui.sysex_queued = state.hub.sysex_queued();
 
     if !shows_native_ui(state) {
         let Some(framebuffer) = state.hub.framebuffer() else {
@@ -495,6 +502,7 @@ pub(crate) fn dispatch(state: &mut State, actions: Vec<NativeAction>) {
             NativeAction::HoldMute => state.hub.extend_mute(Duration::from_millis(500)),
             NativeAction::RestartMuteCap => state.hub.restart_mute_cap(),
             NativeAction::ReleaseMute => state.hub.release_mute(),
+            NativeAction::Gain(edit) => state.gain_edits.push(edit),
         }
     }
 }
@@ -512,6 +520,7 @@ pub(crate) fn engine_info(state: &State, snap: &Snapshot) -> native_ui::EngineIn
     native_ui::EngineInfo {
         light,
         summary: format!("{}  ·  speed {}  ·  drop-outs {}  ·  latency {}", r.state, r.speed, r.dropouts, r.latency),
+        levels: [gain::level(&state.params, Gain::Input), gain::level(&state.params, Gain::Output)],
     }
 }
 
@@ -1246,6 +1255,8 @@ mod tests {
     fn state() -> State {
         let hub = Arc::new(Hub::new());
         let params = VxtParams {
+            input_gain: crate::gain::input_param(),
+            output_gain: crate::gain::output_param(),
             package_path: std::sync::Mutex::new(String::new()),
             backlight: std::sync::Mutex::new(String::new()),
             skin: std::sync::Mutex::new(String::new()),
@@ -1278,6 +1289,8 @@ mod tests {
     fn monitor_with_size(size: (u32, u32)) -> Monitor {
         let hub = Arc::new(Hub::new());
         let params = Arc::new(VxtParams {
+            input_gain: crate::gain::input_param(),
+            output_gain: crate::gain::output_param(),
             package_path: std::sync::Mutex::new(String::new()),
             backlight: std::sync::Mutex::new(String::new()),
             skin: std::sync::Mutex::new(String::new()),
@@ -1347,6 +1360,8 @@ mod tests {
         let card = crate::state::CardField::new(Arc::clone(&hub));
         *card.lock().expect("the card name is not poisoned") = "vc1".into();
         let params = VxtParams {
+            input_gain: crate::gain::input_param(),
+            output_gain: crate::gain::output_param(),
             package_path: std::sync::Mutex::new(String::new()),
             backlight: std::sync::Mutex::new("green".into()),
             skin: std::sync::Mutex::new("lcd".into()),

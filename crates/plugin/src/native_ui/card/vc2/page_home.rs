@@ -10,7 +10,7 @@
 use nih_plug_egui::egui::{self, Align2, Pos2, Rect, Sense, Stroke, Vec2};
 
 use super::params;
-use crate::native_ui::card::CardUiState;
+use crate::native_ui::card::{random_row, CardUiState};
 use crate::native_ui::kit::{self, RingSize};
 use crate::native_ui::theme::{self, font_mono, font_ui_bold};
 use crate::native_ui::NativeAction;
@@ -61,8 +61,9 @@ fn wrap_program(p: u8, delta: i32) -> u8 {
 /// Step the program (0..=63) by `delta`, wrapping, and send the program change.
 fn step_program(st: &mut CardUiState, actions: &mut Vec<NativeAction>, delta: i32) {
     let p = wrap_program(st.vc2.program, delta);
-    st.vc2.program = p;
-    st.program_change(actions, None, p);
+    if st.program_change(actions, None, p) {
+        st.vc2.program = p;
+    }
 }
 
 /// Draw the HOME page inside `rect` (the content area between the status and navigation lines).
@@ -121,6 +122,7 @@ pub(super) fn draw(ui: &mut egui::Ui, rect: Rect, st: &mut CardUiState, actions:
     painter.text(Pos2::new(name_x, top + 36.0), Align2::LEFT_CENTER, &title, font_ui_bold(&painter, size), theme::INK);
     let algo = format!("ALGORITHM {:02}", st.value(&params::ALGORITHM) + 1);
     let _ = kit::spaced_label(&painter, Pos2::new(name_x, top + 68.0), Align2::LEFT_CENTER, &algo, 8.0, 1.6, theme::INK_SEC);
+    random_row(ui, "vc2_home", name_x, rect.right(), top + 96.0, st);
 
     // 3. The signal path: carriers (OSC 1, OSC 2, GROWL) feed the vocoder, the modulator (MIC)
     // feeds it too, and the output runs through MFX, CHORUS and REVERB.

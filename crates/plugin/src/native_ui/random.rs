@@ -16,7 +16,7 @@
 
 use vxt_engine::synth_state::{
     ANALOG_WAVES, CHORUS_TYPES, COSM_TYPES, CosmState, LFO_WAVES, MFX_TYPES, MOD_TYPES, OscState, REVERB_TYPES, STRUCTURES, SynthState,
-    ZoneState,
+    SysexImage, ZoneState, sysex_dt1,
 };
 
 use super::page_amp::{self, EnvSrc, LfoField, LfoSrc};
@@ -609,6 +609,15 @@ pub(crate) fn roll(current: &SynthState, amount: f32, rng: &mut Rng, waves: &[u1
 /// differ are sent. `undo` also covers the FX parameters, which only UNDO writes; they come after
 /// the FX types. `state.active_zone` is restored afterwards.
 pub(crate) fn diff_writes(state: &mut NativeUiState, target: &SynthState, undo: bool) -> Vec<Write> {
+    field_writes(state, target, undo, true)
+}
+
+/// The same messages as [`diff_writes`] for every table field, changed or not.
+pub(crate) fn table_writes(state: &mut NativeUiState, target: &SynthState, undo: bool) -> Vec<Write> {
+    field_writes(state, target, undo, false)
+}
+
+fn field_writes(state: &mut NativeUiState, target: &SynthState, undo: bool, changed_only: bool) -> Vec<Write> {
     let saved = state.active_zone;
     let mut writes = Vec::new();
     for z in 0..16_u8 {
@@ -616,7 +625,7 @@ pub(crate) fn diff_writes(state: &mut NativeUiState, target: &SynthState, undo: 
         for stage in STAGES {
             for e in TABLE.iter().filter(|e| e.scope == Scope::Zone && e.stage == stage) {
                 let want = (e.get)(target, z);
-                if (e.get)(&state.local, z) != want {
+                if !changed_only || (e.get)(&state.local, z) != want {
                     writes.push(Write { zone: Some(z), bytes: (e.set)(state, want) });
                 }
             }
@@ -627,13 +636,34 @@ pub(crate) fn diff_writes(state: &mut NativeUiState, target: &SynthState, undo: 
     for stage in STAGES {
         for e in TABLE.iter().chain(fx).filter(|e| e.scope == Scope::Patch && e.stage == stage) {
             let want = (e.get)(target, 0);
-            if (e.get)(&state.local, 0) != want {
+            if !changed_only || (e.get)(&state.local, 0) != want {
                 writes.push(Write { zone: None, bytes: (e.set)(state, want) });
             }
         }
     }
     state.active_zone = saved;
     writes
+}
+
+/// The messages a roll or an UNDO sends to take `state.local` to `target`: [`diff_writes`], with the
+/// gaps between them filled from [`fill_image`] (see [`coalesce`]). Reads the image before the diff
+/// moves `state.local` on.
+pub(crate) fn run_messages(state: &mut NativeUiState, target: &SynthState, undo: bool) -> Vec<Write> {
+    let fill = fill_image(state, target, undo);
+    coalesce(diff_writes(state, target, undo), &fill)
+}
+
+/// The image the gaps are filled from: the plugin's image of the synth, with every table byte of
+/// `target` written over it. The plugin's local state can hold an edit the engine has not reported
+/// yet, so its image can be older than the table: the target's own bytes must win, or a filled gap
+/// would write back an older value of a field the table knows.
+fn fill_image(state: &NativeUiState, target: &SynthState, undo: bool) -> SysexImage {
+    let mut image = (*state.local.sysex).clone();
+    let mut scratch = NativeUiState { local: target.clone(), ..NativeUiState::default() };
+    for w in table_writes(&mut scratch, target, undo) {
+        image.apply_dt1(&w.bytes);
+    }
+    image
 }
 
 /// True when every field the table covers (all 16 zones and the patch-wide and FX entries) is equal.
@@ -654,6 +684,61 @@ fn same_field(e: &Entry, a: &SynthState, b: &SynthState) -> bool {
         Scope::Zone => (0..16_u8).all(|z| (e.get)(a, z) == (e.get)(b, z)),
         Scope::Patch => (e.get)(a, 0) == (e.get)(b, 0),
     }
+}
+
+/// Largest data field of one merged `DT1` message.
+const MAX_BLOCK: usize = 128;
+
+/// Largest unwritten gap, in bytes, that a message bridges with the bytes the image holds there.
+const MAX_FILL: usize = 11;
+
+/// Merges the writes into one `DT1` message per run, in address order. A run continues across a gap
+/// of at most [`MAX_FILL`] bytes when the image holds every byte of the gap, and it never exceeds
+/// [`MAX_BLOCK`] data bytes. The gap bytes are sent as the image has them, so they write back what
+/// the synth already holds. One header costs 12 bytes, so a short known gap is cheaper to send than
+/// a new message: a roll becomes far fewer, longer messages. The firmware applies a multi-byte `DT1`
+/// field by field, and a roll sent in address order reads back complete, types included. A block
+/// the image does not have is merged only where the writes touch.
+pub(crate) fn coalesce(mut writes: Vec<Write>, fill: &SysexImage) -> Vec<Write> {
+    writes.sort_by_key(dt1_address);
+    let mut out: Vec<(Option<u8>, [u8; 4], Vec<u8>)> = Vec::new();
+    for w in writes {
+        let (addr, payload) = (dt1_address(&w), dt1_data(&w));
+        if let Some((_, last_addr, last_data)) = out.last_mut()
+            && last_addr[..3] == addr[..3]
+            && let end = usize::from(last_addr[3]) + last_data.len()
+            && let start = usize::from(addr[3])
+            && start >= end
+            && start + payload.len() <= usize::from(last_addr[3]) + MAX_BLOCK
+            && let Some(gap) = fill_gap(fill, [last_addr[0], last_addr[1], last_addr[2]], end, start)
+        {
+            last_data.extend(gap);
+            last_data.extend_from_slice(payload);
+            continue;
+        }
+        out.push((w.zone, addr, payload.to_vec()));
+    }
+    out.into_iter().map(|(zone, addr, data)| Write { zone, bytes: sysex_dt1(addr, &data) }).collect()
+}
+
+/// The image's bytes for offsets `from..to` of block `prefix`, or `None` when the gap is longer than
+/// [`MAX_FILL`] or the image lacks one of its bytes (an unknown block, or an offset past its end).
+fn fill_gap(fill: &SysexImage, prefix: [u8; 3], from: usize, to: usize) -> Option<Vec<u8>> {
+    if to - from > MAX_FILL {
+        return None;
+    }
+    let known = fill.block(prefix).unwrap_or_default();
+    (from..to).map(|o| known.get(o).copied().flatten()).collect()
+}
+
+/// The 4-byte address of a `DT1` message (bytes 6..10).
+fn dt1_address(w: &Write) -> [u8; 4] {
+    [w.bytes[6], w.bytes[7], w.bytes[8], w.bytes[9]]
+}
+
+/// The data of a `DT1` message (after the address, before the checksum and `F7`).
+fn dt1_data(w: &Write) -> &[u8] {
+    &w.bytes[10..w.bytes.len() - 2]
 }
 
 #[cfg(test)]
@@ -971,5 +1056,168 @@ mod tests {
             assert_eq!(out.cho_params, fx_base.cho_params, "seed {seed}");
             assert_eq!(out.rev_params, fx_base.rev_params, "seed {seed}");
         }
+    }
+
+    fn write(zone: u8, addr: [u8; 4], data: &[u8]) -> Write {
+        Write { zone: Some(zone), bytes: sysex_dt1(addr, data) }
+    }
+
+    /// Every (address, byte) pair a list of messages writes, sorted.
+    fn field_bytes(writes: &[Write]) -> Vec<([u8; 4], u8)> {
+        let mut pairs: Vec<([u8; 4], u8)> = writes
+            .iter()
+            .flat_map(|w| {
+                let head = [w.bytes[6], w.bytes[7], w.bytes[8]];
+                let data = &w.bytes[10..w.bytes.len() - 2];
+                data.iter().enumerate().map(move |(i, &b)| ([head[0], head[1], head[2], w.bytes[9] + i as u8], b))
+            })
+            .collect();
+        pairs.sort_unstable();
+        pairs
+    }
+
+    #[test]
+    fn contiguous_writes_in_one_block_merge_into_one_message() {
+        let writes = vec![
+            write(2, [0x10, 0x00, 0x02, 0x05], &[1]),
+            write(2, [0x10, 0x00, 0x02, 0x06], &[2]),
+            write(2, [0x10, 0x00, 0x02, 0x07], &[3]),
+        ];
+        let out = coalesce(writes, &SysexImage::default());
+        assert_eq!(out, [Write { zone: Some(2), bytes: sysex_dt1([0x10, 0x00, 0x02, 0x05], &[1, 2, 3]) }]);
+    }
+
+    #[test]
+    fn writes_in_other_blocks_or_after_a_gap_never_merge() {
+        let writes = vec![
+            write(0, [0x10, 0x00, 0x02, 0x05], &[1]),
+            write(0, [0x10, 0x00, 0x03, 0x06], &[2]),
+            write(0, [0x10, 0x00, 0x03, 0x08], &[3]),
+        ];
+        let out = coalesce(writes.clone(), &SysexImage::default());
+        assert_eq!(out, writes, "three blocks or gaps: each write keeps its own message");
+    }
+
+    #[test]
+    fn output_is_in_address_order_even_when_the_input_is_not() {
+        let writes = vec![
+            write(1, [0x10, 0x00, 0x02, 0x09], &[9]),
+            write(1, [0x10, 0x00, 0x02, 0x08], &[8]),
+            write(0, [0x10, 0x00, 0x01, 0x00], &[0]),
+        ];
+        let out = coalesce(writes, &SysexImage::default());
+        assert_eq!(
+            out,
+            [
+                write(0, [0x10, 0x00, 0x01, 0x00], &[0]),
+                Write { zone: Some(1), bytes: sysex_dt1([0x10, 0x00, 0x02, 0x08], &[8, 9]) },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_run_longer_than_128_bytes_is_split_into_parts_of_at_most_128() {
+        let writes = vec![
+            write(4, [0x10, 0x00, 0x02, 0x00], &[0x11; 60]),
+            write(4, [0x10, 0x00, 0x02, 0x3C], &[0x22; 60]),
+            write(4, [0x10, 0x00, 0x02, 0x78], &[0x33; 60]),
+        ];
+        let out = coalesce(writes, &SysexImage::default());
+        assert_eq!(out.len(), 2);
+        let (first, second) = (&out[0].bytes, &out[1].bytes);
+        assert_eq!(first, &sysex_dt1([0x10, 0x00, 0x02, 0x00], &[vec![0x11; 60], vec![0x22; 60]].concat()));
+        assert_eq!(second, &sysex_dt1([0x10, 0x00, 0x02, 0x78], &[0x33; 60]));
+        assert!(out.iter().all(|w| w.bytes.len() - 12 <= MAX_BLOCK), "each part holds at most 128 data bytes");
+    }
+
+    #[test]
+    fn a_roll_merges_into_fewer_messages_with_the_same_fields() {
+        let mut state = NativeUiState::default();
+        let target = roll(&state.local, 1.0, &mut Rng::new(3), &WAVES);
+        let writes = diff_writes(&mut state, &target, false);
+        let merged = coalesce(writes.clone(), &SysexImage::default());
+        assert!(merged.len() < writes.len(), "{} messages merged into {}", writes.len(), merged.len());
+        assert_eq!(field_bytes(&merged), field_bytes(&writes));
+        for w in &merged {
+            let data = &w.bytes[10..w.bytes.len() - 2];
+            assert_eq!(w.bytes, sysex_dt1([w.bytes[6], w.bytes[7], w.bytes[8], w.bytes[9]], data), "valid checksum");
+        }
+    }
+
+    /// An image block of `len` bytes at `prefix`, where offset `o` holds `0x40 + o`.
+    fn image_block(prefix: [u8; 3], len: usize) -> SysexImage {
+        SysexImage::from_iter([(prefix, (0..len).map(|o| Some(0x40_u8.wrapping_add(o as u8))).collect())])
+    }
+
+    #[test]
+    fn writes_across_a_known_gap_join_with_the_image_bytes_in_it() {
+        let fill = image_block([0x10, 0x00, 0x02], 0x20);
+        let writes = vec![write(2, [0x10, 0x00, 0x02, 0x05], &[1]), write(2, [0x10, 0x00, 0x02, 0x0B], &[2])];
+        let out = coalesce(writes, &fill);
+        assert_eq!(out, [Write { zone: Some(2), bytes: sysex_dt1([0x10, 0x00, 0x02, 0x05], &[1, 0x46, 0x47, 0x48, 0x49, 0x4A, 2]) }]);
+    }
+
+    #[test]
+    fn a_gap_of_eleven_bytes_joins_and_a_gap_of_twelve_does_not() {
+        let fill = image_block([0x10, 0x00, 0x02], 0x20);
+        let eleven = vec![write(2, [0x10, 0x00, 0x02, 0x05], &[1]), write(2, [0x10, 0x00, 0x02, 0x11], &[2])];
+        assert_eq!(coalesce(eleven, &fill).len(), 1, "gap of 11");
+        let twelve = vec![write(2, [0x10, 0x00, 0x02, 0x05], &[1]), write(2, [0x10, 0x00, 0x02, 0x12], &[2])];
+        assert_eq!(coalesce(twelve.clone(), &fill), twelve, "gap of 12: each write keeps its own message");
+    }
+
+    #[test]
+    fn a_gap_with_a_none_byte_does_not_join() {
+        let mut block: Vec<Option<u8>> = (0..0x20).map(|o| Some(0x40 + o as u8)).collect();
+        block[0x08] = None;
+        let fill = SysexImage::from_iter([([0x10, 0x00, 0x02], block)]);
+        let writes = vec![write(2, [0x10, 0x00, 0x02, 0x05], &[1]), write(2, [0x10, 0x00, 0x02, 0x0B], &[2])];
+        assert_eq!(coalesce(writes.clone(), &fill), writes);
+    }
+
+    #[test]
+    fn a_gap_past_the_end_of_the_image_block_does_not_join() {
+        let fill = image_block([0x10, 0x00, 0x02], 0x08);
+        let writes = vec![write(2, [0x10, 0x00, 0x02, 0x05], &[1]), write(2, [0x10, 0x00, 0x02, 0x0A], &[2])];
+        assert_eq!(coalesce(writes.clone(), &fill), writes);
+    }
+
+    #[test]
+    fn a_run_splits_at_128_bytes_with_or_without_a_known_gap() {
+        let fill = image_block([0x10, 0x00, 0x02], 0x100);
+        let head = write(4, [0x10, 0x00, 0x02, 0x00], &[0x11; 120]);
+        let fits = vec![head.clone(), write(4, [0x10, 0x00, 0x02, 0x7C], &[0x22; 4])];
+        assert_eq!(coalesce(fits, &fill).len(), 1, "120 + gap of 4 + 4 = 128 bytes: one message");
+        let over = vec![head.clone(), write(4, [0x10, 0x00, 0x02, 0x7D], &[0x22; 4])];
+        let out = coalesce(over, &fill);
+        assert_eq!(out.len(), 2, "129 bytes would be needed: a second message");
+        assert_eq!(out[0], Write { zone: Some(4), bytes: sysex_dt1([0x10, 0x00, 0x02, 0x00], &[0x11; 120]) });
+        assert_eq!(out[1].bytes, sysex_dt1([0x10, 0x00, 0x02, 0x7D], &[0x22; 4]));
+    }
+
+    #[test]
+    fn a_block_the_image_lacks_merges_only_contiguous_writes() {
+        let writes = vec![
+            write(0, [0x10, 0x00, 0x06, 0x00], &[1]),
+            write(0, [0x10, 0x00, 0x06, 0x01], &[2]),
+            write(0, [0x10, 0x00, 0x06, 0x03], &[3]),
+        ];
+        let out = coalesce(writes, &image_block([0x10, 0x00, 0x02], 0x20));
+        assert_eq!(
+            out,
+            [
+                Write { zone: Some(0), bytes: sysex_dt1([0x10, 0x00, 0x06, 0x00], &[1, 2]) },
+                Write { zone: Some(0), bytes: sysex_dt1([0x10, 0x00, 0x06, 0x03], &[3]) },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_message_takes_the_zone_of_its_first_write() {
+        let fill = image_block([0x10, 0x00, 0x02], 0x20);
+        let writes = vec![write(3, [0x10, 0x00, 0x02, 0x05], &[1]), write(9, [0x10, 0x00, 0x02, 0x07], &[2])];
+        let out = coalesce(writes, &fill);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].zone, Some(3));
     }
 }

@@ -13,6 +13,9 @@
     reason = "bit-packed V-Synth parameter widths (1..=16 bits) are bounded by the firmware descriptor table"
 )]
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use machine::Machine;
 
 /// Base P1 virtual address of `m.board.xt_ram` (Area 2).
@@ -358,54 +361,140 @@ pub struct SynthState {
     // Zones
     pub zone_splits: [u8; 15],
     pub zones: [ZoneState; 16],
+    /// The raw `DT1` bytes of the blocks the fields above are written through.
+    pub sysex: Arc<SysexImage>,
+}
+
+/// One entry of the firmware's master parameter descriptor table (12 bytes per parameter id).
+struct Desc {
+    /// Byte offset of the value inside its RAM block.
+    boff: usize,
+    /// Bit width; negative for a value sent as nibbles (`-4` marks a leading nibble, see [`last_nibble`]).
+    width: i8,
+    /// Bit position of the value's most significant bit inside its first byte.
+    bpos: u32,
+    /// Bias subtracted from the stored value.
+    zoff: i32,
+    defv: i32,
+    mn: i32,
+    mx: i32,
+}
+
+fn desc(xt_ram: &[u8], pid: usize) -> Option<Desc> {
+    let off = (DESC_TABLE_VA - XT_RAM_BASE) as usize + pid * 12;
+    let d = xt_ram.get(off..off + 12)?;
+    let u16_at = |i: usize| i32::from(u16::from_le_bytes([d[i], d[i + 1]]));
+    Some(Desc {
+        boff: u16::from_le_bytes([d[0], d[1]]) as usize,
+        width: d[2] as i8,
+        bpos: u32::from(d[3]),
+        zoff: u16_at(4),
+        defv: u16_at(6),
+        mn: u16_at(8),
+        mx: u16_at(10),
+    })
+}
+
+/// The id holding the full descriptor of the value `pid` belongs to. A value sent as several nibbles
+/// has nibble markers (`width == -4`) at its leading ids and its packed descriptor at the last one.
+fn last_nibble(xt_ram: &[u8], pid: usize) -> Option<usize> {
+    (pid..pid + 8).find(|&p| desc(xt_ram, p).is_some_and(|d| d.width != -4))
+}
+
+/// The value as stored (unclamped, unbiased bits) for descriptor `d` in the block at `block_va`.
+fn stored_bits(xt_ram: &[u8], block_va: u32, d: &Desc) -> Option<u32> {
+    let aw = u32::from(d.width.unsigned_abs());
+    if aw == 0 || aw > 24 {
+        return None;
+    }
+    let nbytes = (d.bpos + aw).div_ceil(8) as usize;
+    let base = block_va.checked_sub(XT_RAM_BASE)? as usize + d.boff;
+    let bytes = xt_ram.get(base..base + nbytes)?;
+    let acc = bytes.iter().fold(0u32, |acc, &b| (acc << 8) | u32::from(b));
+    let rshift = (nbytes as u32 * 8) - (d.bpos + aw);
+    Some((acc >> rshift) & ((1u32 << aw) - 1))
 }
 
 /// Read one bit-packed parameter from `xt_ram` using the firmware's master descriptor table.
 fn read_param(xt_ram: &[u8], block_va: u32, pid: usize) -> Option<i32> {
-    // Multi-nibble parameters store intermediate nibble markers (`bit_width == -4`) at the
-    // leading `pid`s and the full packed descriptor (`-8` / `-16` / `-32`) at the final nibble.
-    let mut resolved = pid;
-    for _ in 0..7 {
-        let off = (DESC_TABLE_VA - XT_RAM_BASE) as usize + resolved * 12;
-        if off + 12 > xt_ram.len() {
-            return None;
-        }
-        if xt_ram[off + 2] as i8 == -4 {
-            resolved += 1;
-        } else {
-            break;
-        }
-    }
-    let desc_off = (DESC_TABLE_VA - XT_RAM_BASE) as usize + resolved * 12;
-    if desc_off + 12 > xt_ram.len() {
-        return None;
-    }
-    let boff = u16::from_le_bytes([xt_ram[desc_off], xt_ram[desc_off + 1]]) as usize;
-    let w = xt_ram[desc_off + 2] as i8;
-    let bpos = u32::from(xt_ram[desc_off + 3]);
-    let zoff = i32::from(u16::from_le_bytes([xt_ram[desc_off + 4], xt_ram[desc_off + 5]]));
-    let defv = i32::from(u16::from_le_bytes([xt_ram[desc_off + 6], xt_ram[desc_off + 7]]));
-    let mn = i32::from(u16::from_le_bytes([xt_ram[desc_off + 8], xt_ram[desc_off + 9]]));
-    let mx = i32::from(u16::from_le_bytes([xt_ram[desc_off + 10], xt_ram[desc_off + 11]]));
+    let d = desc(xt_ram, last_nibble(xt_ram, pid)?)?;
+    let raw = stored_bits(xt_ram, block_va, &d)? as i32;
+    let clamped = if d.mn != d.mx && !(d.mn..=d.mx).contains(&raw) { d.defv } else { raw };
+    Some(clamped - d.zoff)
+}
 
-    let aw = u32::from(w.unsigned_abs());
-    if aw == 0 || aw > 24 {
+/// The `DT1` data byte that writes back the value parameter id `pid` holds: one nibble of it (most
+/// significant first) for a value sent as nibbles, else the value plus 64 when it is signed (the
+/// firmware stores a signed value biased by its own offset, 16, 32 or 64), else the value itself.
+/// `None` for an id that holds no value (no stored bits, or no range).
+fn sysex_byte(xt_ram: &[u8], block_va: u32, pid: usize) -> Option<u8> {
+    let last = last_nibble(xt_ram, pid)?;
+    let d = desc(xt_ram, last)?;
+    if d.mn == d.mx {
         return None;
     }
-    let nbytes = ((bpos + aw + 7) / 8) as usize;
-    let base = block_va.checked_sub(XT_RAM_BASE)? as usize + boff;
-    if base + nbytes > xt_ram.len() {
-        return None;
+    let bits = stored_bits(xt_ram, block_va, &d)?;
+    if d.width < 0 {
+        return Some((bits >> (4 * (last - pid))) as u8 & 0x0F);
     }
-    let mut acc = 0u32;
-    for i in 0..nbytes {
-        acc = (acc << 8) | u32::from(xt_ram[base + i]);
+    let byte = if d.zoff == 0 { bits as i32 } else { bits as i32 - d.zoff + 64 };
+    u8::try_from(byte).ok().filter(|&b| b <= 0x7F)
+}
+
+/// The `DT1` data bytes of the Temporary Patch blocks a parameter edit writes, as the firmware holds
+/// them: for each block (the first three address bytes), the byte at every offset from 0, `None` where
+/// the offset holds no value. A sender can fill the space between two edits of one block with the
+/// bytes already there and send them as one message.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SysexImage(BTreeMap<[u8; 3], Vec<Option<u8>>>);
+
+/// An image from blocks given as (address prefix, bytes from offset 0).
+impl FromIterator<([u8; 3], Vec<Option<u8>>)> for SysexImage {
+    fn from_iter<I: IntoIterator<Item = ([u8; 3], Vec<Option<u8>>)>>(blocks: I) -> Self {
+        Self(blocks.into_iter().collect())
     }
-    let rshift = (nbytes as u32 * 8) - (bpos + aw);
-    let mask = if aw == 32 { u32::MAX } else { (1u32 << aw) - 1 };
-    let raw = ((acc >> rshift) & mask) as i32;
-    let clamped = if mn != mx && !(mn..=mx).contains(&raw) { defv } else { raw };
-    Some(clamped - zoff)
+}
+
+impl SysexImage {
+    /// The bytes of the block at address `prefix` (`10 00 xx`), from offset 0.
+    #[must_use]
+    pub fn block(&self, prefix: [u8; 3]) -> Option<&[Option<u8>]> {
+        self.0.get(&prefix).map(Vec::as_slice)
+    }
+
+    /// Take a `DT1` message's data into the image, as the firmware would: each byte at its offset in
+    /// its block. Bytes past the end of a block, and messages for other blocks, are left out.
+    pub fn apply_dt1(&mut self, msg: &[u8]) {
+        let [0xF0, 0x41, _, 0x00, 0x53, 0x12, a0, a1, a2, a3, data @ .., _, 0xF7] = msg else { return };
+        let Some(block) = self.0.get_mut(&[*a0, *a1, *a2]) else { return };
+        for (slot, &byte) in block.iter_mut().skip(usize::from(*a3)).zip(data) {
+            *slot = Some(byte);
+        }
+    }
+
+    fn read(ram: &[u8]) -> Self {
+        let mut blocks = BTreeMap::new();
+        let mut add = |prefix: u8, block_va: u32, first_pid: usize, len: usize| {
+            let bytes = (0..len).map(|o| sysex_byte(ram, block_va, first_pid + o)).collect();
+            blocks.insert([0x10, 0x00, prefix], bytes);
+        };
+        add(0x00, PATCH_BASE_VA, 0x0103, 0x30);
+        add(0x02, MFX_BASE_VA, 0x0177, 0x44);
+        add(0x04, CHO_BASE_VA, 0x01FC, 0x23);
+        add(0x06, REV_BASE_VA, 0x0230, 0x22);
+        for z in 0..16u8 {
+            let zu = u32::from(z);
+            let env_va = ENV_BASE_VA + zu * ENV_STRIDE;
+            add(0x10 + z, ZONE_BASE_VA + zu * ZONE_STRIDE, 0x0293, 0x80);
+            // The 0xAA envelope bytes span two 128-byte address pages.
+            add(0x20 + 2 * z, env_va, 0x0314, 0x80);
+            add(0x21 + 2 * z, env_va, 0x0314 + 0x80, 0x2A);
+            add(0x40 + z, LFO_BASE_VA + zu * LFO_STRIDE, 0x03BE, 0x29);
+            add(0x50 + z, COSM1_BASE_VA + zu * COSM_STRIDE, 0x03E7, 0x42);
+            add(0x60 + z, COSM2_BASE_VA + zu * COSM_STRIDE, 0x03E7, 0x42);
+        }
+        Self(blocks)
+    }
 }
 
 /// Quick signature check that V-Synth XT OS 2.02 (`vapp1`) is resident in `xt_ram` (returns
@@ -617,6 +706,7 @@ impl SynthState {
             rev_params,
             zone_splits,
             zones,
+            sysex: Arc::new(SysexImage::read(ram)),
         })
     }
 
@@ -890,5 +980,148 @@ mod tests {
         assert_eq!(midi_select_patch(0), vec![0xB0, 0x00, 87, 0xB0, 0x20, 0, 0xC0, 0]);
         assert_eq!(midi_select_patch(128), vec![0xB0, 0x00, 87, 0xB0, 0x20, 1, 0xC0, 0]);
         assert_eq!(midi_select_patch(511), vec![0xB0, 0x00, 87, 0xB0, 0x20, 3, 0xC0, 127]);
+    }
+
+    /// Block the synthetic parameters live in, one megabyte into a scratch `xt_ram`.
+    const TEST_BLOCK_VA: u32 = XT_RAM_BASE + 0x0010_0000;
+    /// Offset of the test block inside the scratch `xt_ram`.
+    const TEST_BLOCK_OFF: usize = (TEST_BLOCK_VA - XT_RAM_BASE) as usize;
+
+    /// A scratch `xt_ram`: zeroed, and large enough for the descriptor table and the test block.
+    fn test_ram() -> Vec<u8> {
+        vec![0; 30 * 1024 * 1024]
+    }
+
+    /// One synthetic descriptor, laid out as the firmware's 12-byte table entry.
+    struct Spec {
+        boff: u16,
+        width: i8,
+        bpos: u8,
+        zoff: u16,
+        defv: u16,
+        min: u16,
+        max: u16,
+    }
+
+    fn put_desc(ram: &mut [u8], pid: usize, spec: &Spec) {
+        let off = (DESC_TABLE_VA - XT_RAM_BASE) as usize + pid * 12;
+        let mut d = [0u8; 12];
+        d[0..2].copy_from_slice(&spec.boff.to_le_bytes());
+        d[2] = spec.width as u8;
+        d[3] = spec.bpos;
+        d[4..6].copy_from_slice(&spec.zoff.to_le_bytes());
+        d[6..8].copy_from_slice(&spec.defv.to_le_bytes());
+        d[8..10].copy_from_slice(&spec.min.to_le_bytes());
+        d[10..12].copy_from_slice(&spec.max.to_le_bytes());
+        ram[off..off + 12].copy_from_slice(&d);
+    }
+
+    /// Store `value` in `width` bits, starting `bpos` bits into the test block's byte at `boff`. The
+    /// inverse of `stored_bits`, so the tests write what the firmware layout reads back.
+    fn put_bits(ram: &mut [u8], boff: usize, width: u32, bpos: u32, value: u32) {
+        let nbytes = (bpos + width).div_ceil(8) as usize;
+        let acc = value << (nbytes as u32 * 8 - (bpos + width));
+        let at = TEST_BLOCK_OFF + boff;
+        for (i, b) in ram[at..at + nbytes].iter_mut().enumerate() {
+            *b = (acc >> (8 * (nbytes - 1 - i))) as u8;
+        }
+    }
+
+    #[test]
+    fn unsigned_7_bit_value_reads_as_stored() {
+        let mut ram = test_ram();
+        put_desc(&mut ram, 0x200, &Spec { boff: 0x20, width: 7, bpos: 0, zoff: 0, defv: 0, min: 0, max: 127 });
+        put_bits(&mut ram, 0x20, 7, 0, 69);
+        assert_eq!(sysex_byte(&ram, TEST_BLOCK_VA, 0x200), Some(69));
+        assert_eq!(read_param(&ram, TEST_BLOCK_VA, 0x200), Some(69));
+    }
+
+    #[test]
+    fn signed_6_bit_value_with_offset_32_is_biased_by_64_on_the_wire() {
+        let mut ram = test_ram();
+        put_desc(&mut ram, 0x210, &Spec { boff: 0x20, width: 6, bpos: 0, zoff: 32, defv: 32, min: 12, max: 52 });
+        // Stored as 32 + 5.
+        put_bits(&mut ram, 0x20, 6, 0, 37);
+        assert_eq!(sysex_byte(&ram, TEST_BLOCK_VA, 0x210), Some(64 + 5));
+        assert_eq!(read_param(&ram, TEST_BLOCK_VA, 0x210), Some(5));
+    }
+
+    #[test]
+    fn signed_7_bit_value_with_offset_64_is_sent_as_stored() {
+        let mut ram = test_ram();
+        put_desc(&mut ram, 0x220, &Spec { boff: 0x20, width: 7, bpos: 0, zoff: 64, defv: 64, min: 0, max: 127 });
+        put_bits(&mut ram, 0x20, 7, 0, 70);
+        assert_eq!(sysex_byte(&ram, TEST_BLOCK_VA, 0x220), Some(70));
+        assert_eq!(read_param(&ram, TEST_BLOCK_VA, 0x220), Some(6));
+    }
+
+    #[test]
+    fn four_nibble_value_is_sent_one_nibble_per_id_most_significant_first() {
+        let mut ram = test_ram();
+        let marker = || Spec { boff: 0x20, width: -4, bpos: 0, zoff: 0, defv: 0, min: 0, max: 0xFFFF };
+        for pid in 0x230..0x233 {
+            put_desc(&mut ram, pid, &marker());
+        }
+        put_desc(&mut ram, 0x233, &Spec { boff: 0x20, width: -16, bpos: 0, zoff: 0, defv: 0, min: 0, max: 0xFFFF });
+        put_bits(&mut ram, 0x20, 16, 0, 0x0123);
+        let nibbles: Vec<_> = (0x230..0x234).map(|pid| sysex_byte(&ram, TEST_BLOCK_VA, pid)).collect();
+        assert_eq!(nibbles, [Some(0x0), Some(0x1), Some(0x2), Some(0x3)]);
+    }
+
+    #[test]
+    fn value_with_min_equal_to_max_has_no_sysex_byte() {
+        let mut ram = test_ram();
+        put_desc(&mut ram, 0x240, &Spec { boff: 0x20, width: 7, bpos: 0, zoff: 0, defv: 5, min: 5, max: 5 });
+        put_bits(&mut ram, 0x20, 7, 0, 5);
+        assert_eq!(sysex_byte(&ram, TEST_BLOCK_VA, 0x240), None);
+    }
+
+    #[test]
+    fn value_not_byte_aligned_spans_two_bytes() {
+        let mut ram = test_ram();
+        put_desc(&mut ram, 0x250, &Spec { boff: 0x20, width: 7, bpos: 4, zoff: 0, defv: 0, min: 0, max: 127 });
+        // The 7-bit value 85 (1010101) starts at bit 4 of the first byte: its low nibble 1010 ends the
+        // first byte, and 101 begins the second.
+        let at = TEST_BLOCK_OFF + 0x20;
+        ram[at..at + 2].copy_from_slice(&[0x0A, 0xA0]);
+        assert_eq!(read_param(&ram, TEST_BLOCK_VA, 0x250), Some(85));
+        assert_eq!(sysex_byte(&ram, TEST_BLOCK_VA, 0x250), Some(85));
+    }
+
+    #[test]
+    fn apply_dt1_writes_data_at_its_offsets_and_ignores_the_rest() {
+        let mut image: SysexImage = [([0x10, 0x00, 0x10], vec![None; 16]), ([0x10, 0x00, 0x11], vec![None; 8])]
+            .into_iter()
+            .collect();
+        let block = |image: &SysexImage, prefix: [u8; 3]| image.block(prefix).unwrap_or_default().to_vec();
+        let untouched = |image: &SysexImage| block(image, [0x10, 0x00, 0x10]);
+
+        image.apply_dt1(&sysex_dt1([0x10, 0x00, 0x10, 0x02], &[1, 2, 3]));
+        let first = untouched(&image);
+        assert_eq!(first.len(), 16);
+        assert_eq!(&first[..5], &[None, None, Some(1), Some(2), Some(3)]);
+        assert!(first[5..].iter().all(Option::is_none));
+
+        // Another block takes its own data and leaves this one alone.
+        image.apply_dt1(&sysex_dt1([0x10, 0x00, 0x11, 0x00], &[9]));
+        assert_eq!(block(&image, [0x10, 0x00, 0x11])[0], Some(9));
+        assert_eq!(untouched(&image), first);
+
+        // An address with no block in the image creates none.
+        image.apply_dt1(&sysex_dt1([0x10, 0x00, 0x30, 0x00], &[9]));
+        assert_eq!(image.block([0x10, 0x00, 0x30]), None);
+
+        // Other models and other commands (VC-2 model, Data Request 1) are ignored.
+        image.apply_dt1(&[0xF0, 0x41, 0x10, 0x00, 0x00, 0x0D, 0x12, 0x10, 0x00, 0x10, 0x00, 0x09, 0x00, 0xF7]);
+        let mut rq1 = sysex_dt1([0x10, 0x00, 0x10, 0x05], &[7]);
+        rq1[5] = 0x11;
+        image.apply_dt1(&rq1);
+        assert_eq!(untouched(&image), first);
+
+        // Bytes past the end of the block are dropped; the rest land.
+        image.apply_dt1(&sysex_dt1([0x10, 0x00, 0x10, 0x0E], &[7, 8, 9]));
+        let end = block(&image, [0x10, 0x00, 0x10]);
+        assert_eq!(end.len(), 16);
+        assert_eq!(&end[14..], &[Some(7), Some(8)]);
     }
 }

@@ -32,7 +32,7 @@ The first start boots the OS from scratch, which takes about a minute. After tha
 
 ## Two faces
 
-The default HD skin is a new editor for the synth: oscillators, COSM filters, amp, effects, a patch browser, and a RANDOM button that rolls a new patch from the current one.
+The default HD skin is a new editor for the synth: oscillators, COSM filters, amp, effects, a patch browser, and a RANDOM button that rolls a new patch from the current one. The VC-1 (D-50) and VC-2 (Vocal Designer) cards get editors of their own, with RANDOM too. Input and output level knobs (−12 to +12 dB) sit in both skins and are host parameters you can automate.
 
 ![The OSC page](docs/media/hd-osc.png)
 

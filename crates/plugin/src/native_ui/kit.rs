@@ -20,6 +20,7 @@ use nih_plug_egui::egui::{
 
 use vxt_engine::synth_state::EnvState;
 
+use super::random::AMOUNT_DEFAULT;
 use super::theme::{self, font_mono, font_ui_bold};
 
 /// Ring arc start (bottom-left, 135°) and sweep (270°), in screen coordinates (+Y down).
@@ -389,6 +390,56 @@ pub(crate) fn amount_slider(ui: &mut egui::Ui, id: egui::Id, rect: Rect, value: 
     let color = if hot { theme::ACCENT } else { theme::INK };
     painter.text(Pos2::new(rect.right(), mid), Align2::RIGHT_CENTER, amount_text(*value), font, color);
     value.to_bits() != before.to_bits()
+}
+
+/// Width of the RANDOM button, wide enough for its progress caption; and of UNDO.
+const RANDOM_W: f32 = 112.0;
+const UNDO_W: f32 = 48.0;
+
+/// What the RANDOM/UNDO row shows.
+pub(crate) struct RandomControls<'a> {
+    /// `RANDOM` or the progress caption.
+    pub caption: &'a str,
+    /// `Some` while a run is in progress: the 2 px ACCENT bar along RANDOM's bottom edge.
+    pub fraction: Option<f32>,
+    /// The `MUTED` tag 20 px above RANDOM.
+    pub muted: bool,
+    pub can_roll: bool,
+    pub can_undo: bool,
+}
+
+/// The AMOUNT label and slider, RANDOM (112 px) and UNDO (48 px) ending at `right`, centred on `cy`.
+/// Widget ids are `"{id}_amount"`, `"{id}_random"`, `"{id}_undo"`. Returns (RANDOM clicked, UNDO clicked).
+pub(crate) fn random_controls(
+    ui: &mut egui::Ui,
+    id: &str,
+    x: f32,
+    right: f32,
+    cy: f32,
+    amount: &mut f32,
+    c: &RandomControls<'_>,
+) -> (bool, bool) {
+    let undo_r = Rect::from_min_max(Pos2::new(right - UNDO_W, cy - 9.0), Pos2::new(right, cy + 9.0));
+    let random_r = Rect::from_min_max(Pos2::new(undo_r.left() - 6.0 - RANDOM_W, cy - 9.0), Pos2::new(undo_r.left() - 6.0, cy + 9.0));
+
+    let aw = spaced_label(ui.painter(), Pos2::new(x, cy), Align2::LEFT_CENTER, "AMOUNT", 7.5, 1.0, theme::INK_SEC);
+    let slider_r = Rect::from_min_max(Pos2::new(x + aw + 8.0, cy - 8.0), Pos2::new(random_r.left() - 12.0, cy + 8.0));
+    let _ = amount_slider(ui, ui.id().with(format!("{id}_amount")), slider_r, amount, AMOUNT_DEFAULT);
+
+    if c.muted {
+        // On the category line, above RANDOM: the slider keeps its width while the output is muted.
+        let _ = spaced_label(ui.painter(), Pos2::new(random_r.left(), cy - 20.0), Align2::LEFT_CENTER, "MUTED", 7.5, 1.0, theme::ACCENT);
+    }
+    let random = outline_button(ui, &format!("{id}_random"), random_r, c.caption, c.can_roll);
+    if let Some(fraction) = c.fraction {
+        let fill = Rect::from_min_size(
+            Pos2::new(random_r.left(), random_r.bottom() - 2.0),
+            Vec2::new(random_r.width() * fraction.clamp(0.0, 1.0), 2.0),
+        );
+        ui.painter().rect_filled(fill, 0.0, theme::ACCENT);
+    }
+    let undo = outline_button(ui, &format!("{id}_undo"), undo_r, "UNDO", c.can_undo);
+    (random, undo)
 }
 
 /// Line-graph well: dotted grid, a white 1.5 px polyline and optional draggable nodes.

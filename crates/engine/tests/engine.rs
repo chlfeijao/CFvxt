@@ -445,10 +445,10 @@ fn xt_native_synth_state_sysex_and_patch_browser() {
     assert!(vram.iter().any(|&px| px != 0), "LCD framebuffer should be non-blank");
 }
 
-/// A burst of host `SysEx` writes (sixteen zones, three parameters each) is paced at the V-Synth's
-/// 5 ms gap: none is lost, and every written field reads back with its value.
+/// A burst of host `SysEx` writes (sixteen zones, three parameters each) is sent at twice cable speed:
+/// none is lost, and every written field reads back with its value.
 #[test]
-fn xt_vsynth_applies_a_burst_of_writes_at_the_short_gap() {
+fn xt_vsynth_applies_a_burst_of_writes_back_to_back() {
     use vxt_engine::synth_state::{addr_zone, dt1_u7};
 
     let Some(zip) = std::env::var_os("VSYNTH_XT_ZIP").map(PathBuf::from) else {
@@ -515,11 +515,12 @@ fn xt_vsynth_applies_a_burst_of_writes_at_the_short_gap() {
     }
 }
 
-/// A burst that changes types as well as values, at the V-Synth's 5 ms gap, as a roll or an UNDO sends
-/// it: the OSC, COSM, MOD and structure types of six zones and the MFX, chorus and reverb types first,
-/// then the values of every zone. Every written field reads back with its value. Synthetic indices only.
+/// A burst that changes types as well as values, sent at twice cable speed, as a roll or an
+/// UNDO sends it: the OSC, COSM, MOD and structure types of six zones and the MFX, chorus and reverb
+/// types first, then the values of every zone. Every written field reads back with its value.
+/// Synthetic indices only.
 #[test]
-fn xt_vsynth_applies_type_changes_and_values_at_the_short_gap() {
+fn xt_vsynth_applies_type_changes_and_values_back_to_back() {
     use vxt_engine::synth_state::{CHORUS_TYPES, COSM_TYPES, MFX_TYPES, MOD_TYPES, REVERB_TYPES, STRUCTURES, addr_cosm, addr_zone, dt1_u7};
 
     let Some(zip) = std::env::var_os("VSYNTH_XT_ZIP").map(PathBuf::from) else {
@@ -605,8 +606,159 @@ fn xt_vsynth_applies_type_changes_and_values_at_the_short_gap() {
     }
 }
 
+/// One multi-byte DT1 per zone, each writing the eight leading zone-block fields at once: structure,
+/// MOD switch, type, original level, attack, release, TVA switch and TVA level. Sent at
+/// twice cable speed, every field of every zone reads back with its value. Synthetic values only.
+#[test]
+fn xt_vsynth_applies_multi_byte_block_writes() {
+    use vxt_engine::synth_state::{MOD_TYPES, addr_zone, sysex_dt1};
+
+    let Some(zip) = std::env::var_os("VSYNTH_XT_ZIP").map(PathBuf::from) else {
+        eprintln!("skipped: set VSYNTH_XT_ZIP to the V-Synth XT OS package to run this test");
+        return;
+    };
+    let cache = std::env::var_os("VSYNTH_XT_CACHE").map_or_else(|| scratch_dir("multi-byte"), PathBuf::from);
+    let mut engine = Engine::start(Config::new(zip, cache)).expect("spawn");
+    engine.set_framebuffer_enabled(true);
+    let status = engine.wait_ready(Duration::from_secs(120));
+    assert!(matches!(status, Status::Ready { .. }), "expected Ready, got {status:?}");
+    let mut audio = engine.take_audio().expect("audio port");
+    let gate = Instant::now();
+    while !audio.is_ready() && gate.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(audio.is_ready(), "audio port never became ready");
+    play_paced(&mut audio, Duration::from_millis(1100));
+    let wait = Instant::now();
+    let boot = loop {
+        if let Some(state) = engine.synth_state(0) {
+            break state;
+        }
+        assert!(wait.elapsed() < Duration::from_secs(60), "no synth state after boot");
+        play_paced(&mut audio, Duration::from_millis(100));
+    };
+
+    // Block offsets 0x00..=0x07 of zone `z`, in order. Each value is in range and differs per field.
+    let mod_types = u8::try_from(MOD_TYPES.len()).expect("a few MOD types");
+    let block = |z: u8| -> [u8; 8] {
+        [z % 3, z % 2, z % mod_types, 20 + z * 4, 30 + z * 5, 50 + z * 3, 1, 60 + z * 4]
+    };
+    let writes: Vec<Vec<u8>> = (0u8..16).map(|z| sysex_dt1(addr_zone(z, 0x00), &block(z))).collect();
+
+    let started = Instant::now();
+    for msg in &writes {
+        assert!(engine.send_midi_raw(msg.clone()), "worker stopped");
+    }
+    assert!(engine.sysex_queued() > 0, "the burst is not counted right after sending");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let drained = loop {
+        if engine.sysex_queued() == 0 {
+            break started.elapsed();
+        }
+        assert!(Instant::now() < deadline, "the outbox never drained (queued {})", engine.sysex_queued());
+        play_paced(&mut audio, Duration::from_millis(20));
+    };
+    play_paced(&mut audio, Duration::from_millis(500));
+    eprintln!("{} multi-byte block writes drained in {:.2?}", writes.len(), drained);
+
+    let state = engine.synth_state(boot.generation).expect("updated synth state after the burst");
+    for z in 0u8..16 {
+        let zone = &state.zones[usize::from(z)];
+        let v = block(z);
+        assert_eq!(zone.structure, v[0], "zone {z} structure");
+        assert_eq!(zone.mod_sw, v[1] != 0, "zone {z} MOD switch");
+        assert_eq!(zone.mod_type, v[2], "zone {z} MOD type");
+        assert_eq!(zone.mod_orig_lvl, v[3], "zone {z} MOD original level");
+        assert_eq!(zone.mod_atk, v[4], "zone {z} MOD attack");
+        assert_eq!(zone.mod_rel, v[5], "zone {z} MOD release");
+        assert_eq!(zone.tva_sw, v[6] != 0, "zone {z} TVA switch");
+        assert_eq!(zone.tva_level, v[7], "zone {z} TVA level");
+    }
+}
+
 /// A fresh cache boots the V-Synth base, switches to VC-1 and caches the card snapshot only after
 /// the card OS has replaced V-Synth. Ready means the switch succeeded; a missed tap would fail here.
+/// Every Temporary Patch block of the synth state's `SysEx` image goes back to the V-Synth as `DT1`
+/// messages built from the image's own bytes: one message per run of known bytes, each at most 128
+/// bytes. Once they drain and 500 ms have played, the state reads back identical, so the image is a
+/// faithful copy of what the firmware holds.
+#[test]
+fn xt_vsynth_sysex_image_writes_back_unchanged() {
+    use vxt_engine::synth_state::sysex_dt1;
+
+    let Some(zip) = std::env::var_os("VSYNTH_XT_ZIP").map(PathBuf::from) else {
+        eprintln!("skipped: set VSYNTH_XT_ZIP to the V-Synth XT OS package to run this test");
+        return;
+    };
+    let cache = std::env::var_os("VSYNTH_XT_CACHE").map_or_else(|| scratch_dir("sysex-image"), PathBuf::from);
+    let mut engine = Engine::start(Config::new(zip, cache)).expect("spawn");
+    engine.set_framebuffer_enabled(true);
+    let status = engine.wait_ready(Duration::from_mins(2));
+    assert!(matches!(status, Status::Ready { .. }), "expected Ready, got {status:?}");
+    let mut audio = engine.take_audio().expect("audio port");
+    let gate = Instant::now();
+    while !audio.is_ready() && gate.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(audio.is_ready(), "audio port never became ready");
+    play_paced(&mut audio, Duration::from_millis(1100));
+    let wait = Instant::now();
+    let boot = loop {
+        if let Some(state) = engine.synth_state(0) {
+            break state;
+        }
+        assert!(wait.elapsed() < Duration::from_mins(1), "no synth state after boot");
+        play_paced(&mut audio, Duration::from_millis(100));
+    };
+
+    // The Temporary Patch blocks: zone blocks, envelopes, LFOs and COSM blocks of 16 zones, then the
+    // patch blocks. Each address is `10 00` followed by the block's third byte.
+    let thirds: Vec<u8> = [0x00, 0x02, 0x04, 0x06]
+        .into_iter()
+        .chain((0u8..16).flat_map(|z| [0x10 + z, 0x20 + 2 * z, 0x21 + 2 * z, 0x40 + z, 0x50 + z, 0x60 + z]))
+        .collect();
+    let mut messages = Vec::new();
+    let mut data_bytes = 0usize;
+    for third in thirds {
+        let prefix = [0x10, 0x00, third];
+        let Some(block) = boot.sysex.block(prefix) else { continue };
+        let mut offset = 0;
+        while offset < block.len() {
+            if block[offset].is_none() {
+                offset += 1;
+                continue;
+            }
+            let run = block[offset..].iter().take_while(|b| b.is_some()).count().min(128);
+            let data: Vec<u8> = block[offset..offset + run].iter().copied().flatten().collect();
+            let addr = [prefix[0], prefix[1], prefix[2], u8::try_from(offset).expect("offset fits a 7-bit address")];
+            data_bytes += data.len();
+            messages.push(sysex_dt1(addr, &data));
+            offset += run;
+        }
+    }
+    assert!(!messages.is_empty(), "the image holds no known bytes");
+    eprintln!("writing back {} messages, {} data bytes", messages.len(), data_bytes);
+
+    let started = Instant::now();
+    for msg in &messages {
+        assert!(engine.send_midi_raw(msg.clone()), "worker stopped");
+    }
+    let deadline = Instant::now() + Duration::from_mins(2);
+    let drained = loop {
+        if engine.sysex_queued() == 0 {
+            break started.elapsed();
+        }
+        assert!(Instant::now() < deadline, "the outbox never drained (queued {})", engine.sysex_queued());
+        play_paced(&mut audio, Duration::from_millis(20));
+    };
+    play_paced(&mut audio, Duration::from_millis(500));
+    eprintln!("write-back drained in {drained:.2?}");
+
+    let after = engine.synth_state(0).expect("synth state after the write-back");
+    assert_eq!(*after.sysex, *boot.sysex, "the SysEx image changed after the write-back");
+    assert!(after.same_params(&boot), "the synth parameters changed after the write-back");
+}
+
 #[test]
 fn xt_vc1_card_boots_and_caches_its_snapshot() {
     use vxt_engine::CardMode;

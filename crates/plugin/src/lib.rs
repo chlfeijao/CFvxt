@@ -11,6 +11,7 @@
 
 mod config;
 pub mod editor;
+mod gain;
 mod hub;
 mod midi;
 mod mute;
@@ -110,6 +111,12 @@ pub struct VxtEmulator {
 /// the config file.
 #[derive(Params)]
 pub struct VxtParams {
+    /// The level before the engine's input (EXT IN, the VC-2's vocoder input).
+    #[id = "input"]
+    pub input_gain: FloatParam,
+    /// The level of the plugin's output.
+    #[id = "output"]
+    pub output_gain: FloatParam,
     #[persist = "package-path"]
     pub package_path: Mutex<String>,
     /// The backlight colour of the panel's keys and readouts: `red` (default), `amber` or `green`.
@@ -147,6 +154,8 @@ impl Default for VxtEmulator {
         let hub = Arc::new(Hub::new());
         Self {
             params: Arc::new(VxtParams {
+                input_gain: gain::input_param(),
+                output_gain: gain::output_param(),
                 package_path: Mutex::new(String::new()),
                 backlight: Mutex::new(String::new()),
                 skin: Mutex::new(String::new()),
@@ -353,13 +362,20 @@ impl Plugin for VxtEmulator {
             && let [in_l, in_r] = buffer.as_slice()
         {
             for i in 0..n {
-                self.in_scratch[i] = [in_l[i], in_r[i]];
+                let g = gain::to_gain(self.params.input_gain.smoothed.next());
+                self.in_scratch[i] = [in_l[i] * g, in_r[i] * g];
             }
             match self.in_resampler.as_mut() {
                 Some(r) => r.push(a, &self.in_scratch[..n]),
                 None => {
                     a.push_input_frames(&self.in_scratch[..n]);
                 }
+            }
+        } else {
+            // The smoother advances every block, so the level stays in step with the host's
+            // automation while the engine is not taking input.
+            for _ in 0..n {
+                self.params.input_gain.smoothed.next();
             }
         }
         // Audio output: silence until the engine reports ready.
@@ -379,6 +395,11 @@ impl Plugin for VxtEmulator {
         // The editor waits for the acknowledgement before it rewrites the patch.
         let fully_muted = self.mute.apply(&mut self.scratch[..n], self.hub.mute_wanted());
         self.hub.set_mute_acknowledged(fully_muted);
+        for frame in &mut self.scratch[..n] {
+            let g = gain::to_gain(self.params.output_gain.smoothed.next());
+            frame[0] *= g;
+            frame[1] *= g;
+        }
 
         let channels = buffer.as_slice();
         if let [left, right] = channels {

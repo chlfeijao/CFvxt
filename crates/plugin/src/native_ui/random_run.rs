@@ -4,7 +4,7 @@
 //! engine reports the target back, and only then lets the sound return:
 //!
 //! `Muting` (until the output is acknowledged muted, or 50 ms) → `Sending` (all messages handed to
-//! the engine; ends when none is still queued, or after `writes × 12 ms + 5 s`) → `Settling` (ends
+//! the engine; ends when none is still queued, or after `bytes × 1 ms + 5 s`) → `Settling` (ends
 //! when the engine's readback matches the target, or after 2 s) → `Unmuting` (held 150 ms more).
 //! The mute is requested every frame from `Muting` through `Unmuting`.
 
@@ -12,13 +12,13 @@ use std::time::{Duration, Instant};
 
 use vxt_engine::synth_state::{SynthCatalog, SynthState};
 
-use super::random::{diff_writes, roll, same_on_table, same_on_undo_table, Rng};
+use super::random::{roll, run_messages, same_on_table, same_on_undo_table, Rng};
 use super::{NativeAction, NativeUiState};
 
 /// The output is muted this long at most before the writes go out, unless it is acknowledged sooner.
 const MUTE_LEAD: Duration = Duration::from_millis(50);
-/// Allowance per write for the engine to start sending it, on top of [`SEND_SLACK`].
-const SEND_PER_WRITE: Duration = Duration::from_millis(12);
+/// Allowance per byte of the messages for the engine to start sending them, on top of [`SEND_SLACK`].
+const SEND_PER_BYTE: Duration = Duration::from_millis(1);
 /// Fixed allowance for sending, so a stopped engine cannot hang a run.
 const SEND_SLACK: Duration = Duration::from_secs(5);
 /// The longest wait for the engine's readback to match the target.
@@ -68,6 +68,8 @@ struct Run {
     writes: Vec<Option<u8>>,
     /// For each zone with writes, how many messages had been handed over once its last write was sent.
     zone_ends: [Option<u64>; 16],
+    /// The bytes of all the messages, which set the send allowance.
+    bytes: u32,
 }
 
 /// The run in progress and the undo snapshot the last roll left behind.
@@ -229,8 +231,7 @@ impl NativeUiState {
                 }
             }
             Phase::Sending { since } => {
-                let per_write = u32::try_from(run.writes.len()).unwrap_or(u32::MAX);
-                let limit = SEND_PER_WRITE.saturating_mul(per_write) + SEND_SLACK;
+                let limit = SEND_PER_BYTE.saturating_mul(run.bytes) + SEND_SLACK;
                 if self.sysex_queued == 0 || elapsed(since, now) >= limit {
                     Phase::Settling { since: now }
                 } else {
@@ -267,9 +268,11 @@ impl NativeUiState {
     /// the phase that follows: sending. With nothing to write it still sends (an empty phase), so the
     /// run waits for the messages of an earlier run that may still be queued.
     fn send_writes(&mut self, run: &mut Run, actions: &mut Vec<NativeAction>, now: Instant) -> Phase {
-        let writes = diff_writes(self, &run.target, run.kind == RunKind::Undo);
+        let writes = run_messages(self, &run.target, run.kind == RunKind::Undo);
         let mut zone_ends = [None; 16];
         let mut zones = Vec::with_capacity(writes.len());
+        let bytes: usize = writes.iter().map(|w| w.bytes.len()).sum();
+        run.bytes = u32::try_from(bytes).unwrap_or(u32::MAX);
         for (i, w) in writes.into_iter().enumerate() {
             let handed = u64::try_from(i).unwrap_or(u64::MAX) + 1;
             if let Some(z) = w.zone {
@@ -303,7 +306,7 @@ impl NativeUiState {
 
 /// A run that starts muting at `now`, with the newest engine readback it already has.
 fn new_run(kind: RunKind, target: SynthState, now: Instant, incoming: Option<SynthState>) -> Run {
-    Run { kind, target, incoming, phase: Phase::Muting { since: now }, writes: Vec::new(), zone_ends: [None; 16] }
+    Run { kind, target, incoming, phase: Phase::Muting { since: now }, writes: Vec::new(), zone_ends: [None; 16], bytes: 0 }
 }
 
 /// Whether an engine readback shows the run's target: a roll compares the rolled table, an UNDO also
@@ -317,7 +320,14 @@ fn matches_target(kind: RunKind, readback: &SynthState, target: &SynthState) -> 
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use vxt_engine::synth_state::{SysexImage, dt1_biased, sysex_dt1};
+    use vxt_engine::{AudioPort, Config, Engine, EngineHandle, Status};
+
     use super::*;
+    use crate::native_ui::random::Write;
 
     /// A state with some switches and values to start from, so a roll changes many fields.
     fn start_state() -> SynthState {
@@ -649,9 +659,10 @@ mod tests {
         ui.start_roll_at(None, 7, t);
         frame(&mut ui, t);
         ui.audio_muted = true;
-        let total = raw(&frame(&mut ui, at(t, 10))).len() as u64;
-        ui.sysex_queued = total; // never drains
-        let limit = Duration::from_millis(12) * total as u32 + Duration::from_secs(5);
+        let sent = raw(&frame(&mut ui, at(t, 10)));
+        ui.sysex_queued = sent.len() as u64; // never drains
+        let bytes = u32::try_from(sent.iter().map(Vec::len).sum::<usize>()).expect("a roll is a few KB");
+        let limit = Duration::from_millis(1) * bytes + Duration::from_secs(5);
         frame(&mut ui, at(t, 10) + limit.saturating_sub(Duration::from_millis(1)));
         assert!(matches!(ui.random.run.as_ref().map(|r| &r.phase), Some(Phase::Sending { .. })));
         frame(&mut ui, at(t, 10) + limit);
@@ -864,5 +875,154 @@ mod tests {
         assert!(!sent.is_empty());
         assert_eq!(ui.local.cho_params, snapshot.cho_params, "the chorus parameter is back");
         assert!(ui.local == snapshot, "the whole state is back");
+    }
+
+    /// Plays audio at the real-time pace for `wall`, so the engine keeps running.
+    fn play_paced(audio: &mut AudioPort, wall: Duration) {
+        let start = Instant::now();
+        let mut block = [[0.0f32; 2]; 512];
+        let mut pulled = 0u64;
+        while start.elapsed() < wall {
+            let _ = audio.pop_frames(&mut block);
+            pulled += block.len() as u64;
+            let due = Duration::from_secs_f64(pulled as f64 / 44_100.0);
+            if let Some(wait) = due.checked_sub(start.elapsed()) {
+                std::thread::sleep(wait);
+            }
+        }
+    }
+
+    /// Sends `writes` to the engine, then plays audio until the queue drains and the readback
+    /// satisfies `done`, up to 3 s after the drain. Returns the last readback and whether `done` held.
+    fn send_and_settle(
+        engine: &EngineHandle,
+        audio: &mut AudioPort,
+        writes: &[Write],
+        from: &SynthState,
+        done: impl Fn(&SynthState) -> bool,
+    ) -> (SynthState, bool) {
+        let started = Instant::now();
+        let bytes: usize = writes.iter().map(|w| w.bytes.len()).sum();
+        for w in writes {
+            assert!(engine.send_midi_raw(w.bytes.clone()), "the engine takes the message");
+        }
+        let drained = loop {
+            if engine.sysex_queued() == 0 {
+                break started.elapsed();
+            }
+            assert!(started.elapsed() < Duration::from_mins(1), "the queue never drains");
+            play_paced(audio, Duration::from_millis(10));
+        };
+        let mut last = from.clone();
+        let reached = loop {
+            if let Some(s) = engine.synth_state(last.generation) {
+                last = s;
+            }
+            if done(&last) {
+                break true;
+            }
+            if started.elapsed() > drained + Duration::from_secs(3) {
+                break false;
+            }
+            play_paced(audio, Duration::from_millis(10));
+        };
+        eprintln!(
+            "{} messages, {bytes} bytes, drained in {drained:.2?}, read back in {:.2?}",
+            writes.len(),
+            started.elapsed()
+        );
+        (last, reached)
+    }
+
+    /// Rolls and UNDO against the firmware: the roll must read back, and UNDO must return to the state
+    /// from before the first roll. Skipped unless `VSYNTH_XT_ZIP` names the firmware archive;
+    /// `VSYNTH_XT_CACHE` names its cache directory. Run it with `--release`: a debug build emulates too
+    /// slowly for the queue to drain within its deadline.
+    #[test]
+    fn firmware_rolls_and_undo_read_back_as_coalesced_messages() {
+        let Some(zip) = std::env::var_os("VSYNTH_XT_ZIP").map(PathBuf::from) else {
+            eprintln!("skipped: VSYNTH_XT_ZIP is unset");
+            return;
+        };
+        let cache = std::env::var_os("VSYNTH_XT_CACHE").map_or_else(|| std::env::temp_dir().join("vsynth-xt-cache"), PathBuf::from);
+        let mut engine = Engine::start(Config::new(zip, cache)).expect("the engine starts");
+        // Without the framebuffer the engine keeps no synth state to read back.
+        engine.set_framebuffer_enabled(true);
+        assert!(matches!(engine.wait_ready(Duration::from_mins(2)), Status::Ready { .. }), "the engine is ready");
+        let mut audio = engine.take_audio().expect("the audio port");
+        while !audio.is_ready() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        play_paced(&mut audio, Duration::from_millis(1100));
+        let before = loop {
+            if let Some(s) = engine.synth_state(0) {
+                break s;
+            }
+            play_paced(&mut audio, Duration::from_millis(100));
+        };
+        let catalog = engine.synth_catalog();
+        let waves = waves_of(catalog.as_deref());
+
+        let mut from = before.clone();
+        for (seed, amount) in [(1_u64, 1.0_f32), (2, 1.0), (3, 1.0), (4, 0.3)] {
+            let target = roll(&from, amount, &mut Rng::new(seed), &waves);
+            let mut ui = NativeUiState { local: from.clone(), ..NativeUiState::default() };
+            let writes = run_messages(&mut ui, &target, false);
+            let (readback, reached) = send_and_settle(&engine, &mut audio, &writes, &from, |s| same_on_table(s, &target));
+            assert!(reached, "seed {seed} amount {amount}: the readback does not show the roll");
+            assert_unwritten_image_unchanged(&from.sysex, &readback.sysex, &writes);
+            from = readback;
+        }
+
+        let mut ui = NativeUiState { local: from.clone(), ..NativeUiState::default() };
+        let writes = run_messages(&mut ui, &before, true);
+        let (readback, reached) = send_and_settle(&engine, &mut audio, &writes, &from, |s| same_on_undo_table(s, &before));
+        assert!(reached, "UNDO: the readback does not show the state from before the roll");
+        assert!(same_on_undo_table(&readback, &before));
+        assert_unwritten_image_unchanged(&from.sysex, &readback.sysex, &writes);
+    }
+
+    /// The image bytes that no message of `writes` covers must read back as they were: a filled gap
+    /// rewrites the synth's own bytes, and nothing else may change.
+    fn assert_unwritten_image_unchanged(before: &SysexImage, after: &SysexImage, writes: &[Write]) {
+        let mut covered = std::collections::HashSet::new();
+        for w in writes {
+            let prefix = [w.bytes[6], w.bytes[7], w.bytes[8]];
+            let data = &w.bytes[10..w.bytes.len() - 2];
+            covered.extend((0..data.len()).map(|k| (prefix, usize::from(w.bytes[9]) + k)));
+        }
+        let mut changed = Vec::new();
+        for p in 0..=0x6F_u8 {
+            let prefix = [0x10, 0x00, p];
+            let (Some(a), Some(b)) = (before.block(prefix), after.block(prefix)) else { continue };
+            for (o, (x, y)) in a.iter().zip(b).enumerate() {
+                if x != y && !covered.contains(&(prefix, o)) {
+                    changed.push(format!("{p:02X}+{o:02X} {x:02X?}->{y:02X?}"));
+                }
+            }
+        }
+        assert!(changed.is_empty(), "bytes no message wrote changed: {changed:?}");
+    }
+
+    /// The local LFO depth is an edit the engine has not reported: the image still holds the old
+    /// byte, between two changed fields. The gap the message fills must carry the local value.
+    #[test]
+    fn a_gap_filled_from_the_image_carries_the_local_value_of_a_field_it_does_not_change() {
+        let lfo = [0x10, 0x00, 0x10, 0x09];
+        let mut ui = ui();
+        ui.local.zones[0].tva_lvl_lfo = 10;
+        let mut block: Vec<Option<u8>> = vec![Some(0x55); 0x20];
+        block[0x09] = Some(dt1_biased(lfo, -20, 64)[10]);
+        ui.local.sysex = Arc::new(SysexImage::from_iter([([0x10, 0x00, 0x10], block)]));
+        let mut target = ui.local.clone();
+        target.zones[0].tva_level = 101;
+        target.zones[0].tva_pan = 50;
+        ui.random.run = Some(new_run(RunKind::Roll, target, t0(), None));
+        ui.audio_muted = true;
+
+        let sent = raw(&frame(&mut ui, t0()));
+
+        let lfo_byte = dt1_biased(lfo, 10, 64)[10];
+        assert_eq!(sent, [sysex_dt1([0x10, 0x00, 0x10, 0x07], &[101, 0x55, lfo_byte, 50])]);
     }
 }

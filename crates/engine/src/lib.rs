@@ -26,7 +26,7 @@ mod worker;
 
 pub use card_sysex::{CARD_PATCHES, CardImage, PatchNames};
 pub use engine::{CardMode, Config, Engine, EngineHandle, HdFrame, Options, PanelInput, Stats, Status, Switch};
-pub use synth_state::{SynthCatalog, SynthState};
+pub use synth_state::{SynthCatalog, SynthState, SysexImage};
 pub use state::{release_snapshot_base, RestoreReport, StateRequester, StateTiming};
 pub use framebuffer::Framebuffer;
 pub use port::{AudioPort, MidiTap};

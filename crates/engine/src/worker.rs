@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 use machine::Machine;
 use machine::dsp::{CPU_HZ, SAMPLE_RATE};
 
-use crate::card_sysex::{self, CardImage, Model, PatchNames, SysexOutbox, SysexParser, VSYNTH_SYSEX_GAP_CYCLES};
+use crate::card_sysex::{self, CardImage, Model, PatchNames, SysexOutbox, SysexParser};
 use crate::cache;
 use crate::engine::{CardMode, Config, Options, PanelInput, Status};
 use crate::framebuffer::Framebuffer;
@@ -601,12 +601,8 @@ impl CardSync {
             image: CardImage::new(model),
             names: PatchNames::new(model),
         });
-        // The V-Synth has no readback to wait for, so its host SysEx is paced at the shorter gap.
-        let outbox = if Model::from_card(card).is_none() {
-            SysexOutbox::with_gap(VSYNTH_SYSEX_GAP_CYCLES)
-        } else {
-            SysexOutbox::default()
-        };
+        // The V-Synth has no readback to wait for, so its host SysEx is paced at twice cable speed.
+        let outbox = if Model::from_card(card).is_none() { SysexOutbox::vsynth() } else { SysexOutbox::default() };
         Self { outbox, readback, refresh_at: 0, reply_until: 0, names_until: 0 }
     }
 
@@ -671,8 +667,7 @@ impl CardSync {
             }
         }
         if let Some(msg) = self.outbox.due(m.cycles) {
-            self.reply_until =
-                m.cycles + card_sysex::send_cycles_with(msg.len(), self.outbox.gap_cycles()) + REPLY_CYCLES;
+            self.reply_until = m.cycles + self.outbox.message_cycles(msg.len()) + REPLY_CYCLES;
             m.board.soc.serial_rx_push(1, &msg);
             if msg[0] != 0xF0 {
                 self.after_non_sysex(m, &msg);

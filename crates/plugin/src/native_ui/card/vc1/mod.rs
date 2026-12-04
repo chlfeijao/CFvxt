@@ -51,9 +51,10 @@ pub fn draw(ui: &mut egui::Ui, screen: Rect, st: &mut CardUiState, actions: &mut
     draw_status(ui, status, st, actions);
     match st.vc1.page {
         1 => {
-            if let Some(p) = super::patches_page(ui, "vc1_patches", content, st, program_label, st.vc1.program) {
+            if let Some(p) = super::patches_page(ui, "vc1_patches", content, st, program_label, st.vc1.program)
+                && st.program_change(actions, None, p)
+            {
                 st.vc1.program = p;
-                st.program_change(actions, None, p);
             }
         }
         2 => page_tone::draw(ui, content, st, actions),
@@ -225,6 +226,19 @@ mod tests {
             if structure.is_some() {
                 st.local[128 + 0x0A] = 2;
             }
+        }
+        for (file, kind, share) in [
+            ("vc1_home_rolling.png", crate::native_ui::random_run::RunKind::Roll, 0.41_f32),
+            ("vc1_home_undoing.png", crate::native_ui::random_run::RunKind::Undo, 0.5_f32),
+        ] {
+            let mut st = sample();
+            st.names = Some(sample_names(Model::Vc1));
+            st.vc1.page = 0;
+            st.preview_run(kind, share, std::time::Instant::now());
+            let rgba = crate::native_ui::tests::render_screen(&ctx, &mut atlas, &mut |ui, screen| {
+                let _ = super::super::draw(ui, screen, &mut st);
+            });
+            crate::native_ui::tests::write_png(&dir.join(file), 1280, 960, &rgba);
         }
     }
 

@@ -27,11 +27,12 @@ mod random_run;
 
 use std::time::{Duration, Instant};
 
-use nih_plug_egui::egui::{self, Align2, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+use nih_plug_egui::egui::{self, Align2, CornerRadius, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Vec2};
 use vxt_engine::synth_state::{
     SynthCatalog, SynthState, dt1_biased, dt1_nib4_u16, dt1_u7, midi_select_patch,
 };
 
+use crate::gain::{self, Gain, GainEdit};
 use theme::font_mono;
 
 /// Pages of the HD editor, in navigation order.
@@ -103,6 +104,8 @@ pub enum NativeAction {
     RestartMuteCap,
     /// End the mute at once (a random patch run has finished or was abandoned).
     ReleaseMute,
+    /// A step of a level knob's gesture (the HD rings), applied through the host.
+    Gain(GainEdit),
 }
 
 /// The engine's state as the screen's SETUP key shows it: the light in the gear's hub, and the
@@ -127,6 +130,19 @@ pub struct EngineInfo {
     pub light: EngineLight,
     /// One line of readouts (state, speed, drop-outs, latency) for the SETUP key's tooltip.
     pub summary: String,
+    /// The input and output level knobs, in that order.
+    pub levels: [Level; 2],
+}
+
+/// One level knob as the screens show it.
+#[derive(Clone, Debug, Default)]
+pub struct Level {
+    /// The parameter's normalized value, `0.0..=1.0`.
+    pub normalized: f32,
+    /// The normalized value of the parameter's default.
+    pub default: f32,
+    /// The value with its unit, e.g. `-3.5 dB`.
+    pub text: String,
 }
 
 /// Persistent editor-side state for the native HD synth UI.
@@ -312,7 +328,16 @@ const PAGE_TOP: f32 = 16.0;
 /// Height of the sub-selector row above OSC and FILTER pages.
 const SELECTOR_H: f32 = 24.0;
 /// Gap between status line items.
-const STATUS_GAP: f32 = 12.0;
+const STATUS_GAP: f32 = 9.0;
+/// Widths of the level cells (`IN`, `OUT`: the label, then the ring), their height and the gap
+/// between the two. Each is just wide enough for its label, as the V-Synth status line is full.
+const LEVEL_CELL_W: [f32; 2] = [24.0, 28.0];
+const LEVEL_CELL_H: f32 = 16.0;
+const LEVEL_CELL_GAP: f32 = 6.0;
+/// Radius of a level ring, to its centre line.
+const LEVEL_RING_R: f32 = 6.0;
+/// Width the level rings take in a status line, with the gap that follows them.
+pub(crate) const LEVEL_RINGS_SPAN: f32 = LEVEL_CELL_W[0] + LEVEL_CELL_W[1] + LEVEL_CELL_GAP + STATUS_GAP;
 
 /// Draw the complete native `640×480` HD synth editor inside `screen_rect`: the 24 px status line,
 /// the current page in the 640 × 416 body (24 px side margins, 16 px above the first row) and the 40 px
@@ -473,14 +498,15 @@ fn draw_status_line(ui: &mut egui::Ui, rect: Rect, state: &mut NativeUiState, ac
     }
     x = nx + STATUS_GAP;
 
-    // ARP and PORTA toggles
-    let arp_r = Rect::from_min_size(Pos2::new(x, cy - 8.0), Vec2::new(40.0, 16.0));
-    if kit::toggle(ui, "status_arp", arp_r, "ARP", state.local.arp_sw) {
+    // ARP and PORTA: text switches like the segments around them, orange when on. Outlined
+    // capsules would not leave room for the level rings.
+    let (arp, nx) = status_switch(ui, "status_arp", x, cy, "ARP", state.local.arp_sw);
+    if arp {
         state.local.arp_sw = !state.local.arp_sw;
         state.emit(actions, dt1_u7([0x10, 0x00, 0x08, 0x03], u8::from(state.local.arp_sw)));
     }
-    let porta_r = Rect::from_min_size(Pos2::new(arp_r.right() + STATUS_GAP, cy - 8.0), Vec2::new(52.0, 16.0));
-    if kit::toggle(ui, "status_porta", porta_r, "PORTA", state.local.porta_sw) {
+    let (porta, _) = status_switch(ui, "status_porta", nx + STATUS_GAP, cy, "PORTA", state.local.porta_sw);
+    if porta {
         state.local.porta_sw = !state.local.porta_sw;
         state.emit(actions, dt1_u7([0x10, 0x00, 0x00, 0x12], u8::from(state.local.porta_sw)));
     }
@@ -503,6 +529,7 @@ pub(crate) fn system_keys(ui: &mut egui::Ui, rect: Rect, engine: &EngineInfo, ac
         x += w;
     }
     let [lcd, setup, panic] = cells;
+    level_rings(ui, group.left() - STATUS_GAP, cy, &engine.levels, actions);
     let lcd_resp = ui.interact(lcd, ui.id().with("key_lcd"), Sense::click());
     let setup_resp = ui.interact(setup, ui.id().with("key_setup"), Sense::click());
     let panic_resp = ui.interact(panic, ui.id().with("key_panic"), Sense::click());
@@ -562,6 +589,72 @@ pub(crate) fn system_keys(ui: &mut egui::Ui, rect: Rect, engine: &EngineInfo, ac
     };
     setup_resp.on_hover_text(tip);
     panic_resp.on_hover_text("PANIC: all notes off, releases every held note.");
+}
+
+/// The `IN` and `OUT` level rings, ending at `right`: each a label and a ring that shows the
+/// knob's position. Drag or scroll turns the level, and a double-click returns it to 0 dB.
+fn level_rings(ui: &mut egui::Ui, right: f32, cy: f32, levels: &[Level; 2], actions: &mut Vec<NativeAction>) {
+    let painter = ui.painter().clone();
+    let keys = [(Gain::Input, "key_in", "IN"), (Gain::Output, "key_out", "OUT")];
+    let mut x = right - LEVEL_CELL_W[0] - LEVEL_CELL_W[1] - LEVEL_CELL_GAP;
+    for (((g, salt, label), level), w) in keys.into_iter().zip(levels).zip(LEVEL_CELL_W) {
+        let cell = Rect::from_min_size(Pos2::new(x, cy - LEVEL_CELL_H / 2.0), Vec2::new(w, LEVEL_CELL_H));
+        let resp = ui.interact(cell, ui.id().with(salt), Sense::click_and_drag());
+        let mut edits = Vec::new();
+        gain::interact(ui, &resp, g, level.normalized, level.default, &mut edits);
+        actions.extend(edits.into_iter().map(NativeAction::Gain));
+
+        let hot = resp.hovered() || resp.dragged();
+        let shown = gain::shown(ui, &resp, level.normalized);
+        painter.text(
+            Pos2::new(cell.left(), cell.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            font_mono(&painter, 7.5),
+            if hot { theme::ACCENT } else { theme::INK_SEC },
+        );
+        let centre = Pos2::new(cell.right() - LEVEL_RING_R, cell.center().y);
+        let track = Stroke::new(1.0_f32, theme::HAIRLINE_HI);
+        painter.add(Shape::line(ring_arc(centre, LEVEL_RING_R, -135.0, 135.0), track));
+        let value = Stroke::new(1.5_f32, theme::ACCENT);
+        // 0 dB is the top: the arc runs from there to the level, left for a cut, right for a boost.
+        painter.add(Shape::line(ring_arc(centre, LEVEL_RING_R, 0.0, gain::degrees(shown)), value));
+        let tip = ring_point(centre, LEVEL_RING_R - 1.0, gain::degrees(shown));
+        painter.line_segment([centre, tip], Stroke::new(1.0_f32, theme::INK));
+
+        resp.on_hover_text(format!("{label} {} · drag or scroll, double-click for 0 dB", level.text));
+        x += w + LEVEL_CELL_GAP;
+    }
+}
+
+/// A status line on/off switch drawn as a segment option: orange when on. Returns whether it was
+/// clicked and the x where it ends.
+fn status_switch(ui: &mut egui::Ui, id: &str, x: f32, cy: f32, label: &str, on: bool) -> (bool, f32) {
+    const SIZE: f32 = 9.0;
+    let w = kit::segment_width(ui.painter(), &[label], SIZE);
+    let hit = Rect::from_min_max(Pos2::new(x - 4.0, cy - SIZE), Pos2::new(x + w + 4.0, cy + SIZE));
+    let resp = ui.interact(hit, ui.id().with(id), Sense::click());
+    let color = if on {
+        theme::ACCENT
+    } else if resp.hovered() {
+        theme::INK
+    } else {
+        theme::INK_SEC
+    };
+    let _ = kit::spaced_label(ui.painter(), Pos2::new(x, cy), Align2::LEFT_CENTER, label, SIZE, 1.0, color);
+    (resp.clicked(), x + w)
+}
+
+/// A point `r` from `centre` at `degrees` (0 = up, clockwise positive).
+fn ring_point(centre: Pos2, r: f32, degrees: f32) -> Pos2 {
+    let a = degrees.to_radians();
+    centre + Vec2::new(a.sin(), -a.cos()) * r
+}
+
+/// An arc of a ring from `from` to `to` degrees, as a polyline.
+fn ring_arc(centre: Pos2, r: f32, from: f32, to: f32) -> Vec<Pos2> {
+    const STEPS: u8 = 24;
+    (0..=STEPS).map(|i| ring_point(centre, r, from + (to - from) * f32::from(i) / f32::from(STEPS))).collect()
 }
 
 /// Tiny stepper for the status line: `CAPTION ‹ value ›`. A chevron click or a scroll step returns
@@ -954,6 +1047,8 @@ pub(crate) mod tests {
 
         let hub = std::sync::Arc::new(crate::hub::Hub::new());
         let params = crate::VxtParams {
+            input_gain: crate::gain::input_param(),
+            output_gain: crate::gain::output_param(),
             package_path: std::sync::Mutex::new(String::new()),
             backlight: std::sync::Mutex::new(String::new()),
             skin: std::sync::Mutex::new("lcd".into()),

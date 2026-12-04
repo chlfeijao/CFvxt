@@ -20,7 +20,6 @@ use vxt_engine::synth_state::{
 
 use super::kit::{self, RingSize, RingSpec};
 use super::page_filter::TB_RESONANCE_DEFAULT;
-use super::random::AMOUNT_DEFAULT;
 use super::random_run::{Progress, RunKind};
 use super::theme::{self, font_mono, font_ui_bold};
 use super::{CosmSel, NativeAction, NativeUiState, OscSel, Page};
@@ -481,43 +480,28 @@ fn path_node(
     resp.clicked()
 }
 
-/// Width of the RANDOM button, wide enough for its progress caption; and of UNDO.
-const RANDOM_W: f32 = 112.0;
-const UNDO_W: f32 = 48.0;
-
 /// The amount row under the name, centred on `cy`: `AMOUNT` and its slider, then RANDOM and UNDO,
 /// ending at `right`. While a run is in progress RANDOM carries it: its caption (`ROLLING Z03 · 41%`
 /// or `UNDOING…`), a 2 px ACCENT bar along its bottom edge growing with the fraction, and a `MUTED` tag
 /// above it on the category line while the output is muted.
 fn random_row(ui: &mut egui::Ui, x: f32, right: f32, cy: f32, state: &mut NativeUiState, catalog: Option<&SynthCatalog>) {
     let progress = state.progress();
-    let undo_r = Rect::from_min_max(Pos2::new(right - UNDO_W, cy - 9.0), Pos2::new(right, cy + 9.0));
-    let random_r = Rect::from_min_max(Pos2::new(undo_r.left() - 6.0 - RANDOM_W, cy - 9.0), Pos2::new(undo_r.left() - 6.0, cy + 9.0));
-    let muted = progress.as_ref().is_some_and(|p| p.muted);
-
-    let aw = kit::spaced_label(ui.painter(), Pos2::new(x, cy), Align2::LEFT_CENTER, "AMOUNT", 7.5, 1.0, theme::INK_SEC);
-    let slider_r = Rect::from_min_max(Pos2::new(x + aw + 8.0, cy - 8.0), Pos2::new(random_r.left() - 12.0, cy + 8.0));
-    let _ = kit::amount_slider(ui, ui.id().with("home_amount"), slider_r, &mut state.random_amount, AMOUNT_DEFAULT);
-
-    if muted {
-        // On the category line, above RANDOM: the slider keeps its width while the output is muted.
-        let _ = kit::spaced_label(ui.painter(), Pos2::new(random_r.left(), cy - 20.0), Align2::LEFT_CENTER, "MUTED", 7.5, 1.0, theme::ACCENT);
-    }
     // A roll pressed during an undo is ignored by the state, so RANDOM stays live. Before the engine's
     // state has been read, or while a selected patch is still loading, there is nothing to roll from,
     // so RANDOM is off.
     let caption = progress.as_ref().map_or_else(|| "RANDOM".to_owned(), progress_label);
-    if kit::outline_button(ui, "home_random", random_r, &caption, state.can_roll()) {
+    let controls = kit::RandomControls {
+        caption: &caption,
+        fraction: progress.as_ref().map(|p| p.fraction),
+        muted: progress.as_ref().is_some_and(|p| p.muted),
+        can_roll: state.can_roll(),
+        can_undo: state.can_undo(),
+    };
+    let (roll, undo) = kit::random_controls(ui, "home", x, right, cy, &mut state.random_amount, &controls);
+    if roll {
         state.start_roll(catalog, roll_seed());
     }
-    if let Some(p) = &progress {
-        let fill = Rect::from_min_size(
-            Pos2::new(random_r.left(), random_r.bottom() - 2.0),
-            Vec2::new(random_r.width() * p.fraction.clamp(0.0, 1.0), 2.0),
-        );
-        ui.painter().rect_filled(fill, 0.0, theme::ACCENT);
-    }
-    if kit::outline_button(ui, "home_undo", undo_r, "UNDO", state.can_undo()) {
+    if undo {
         state.start_undo();
     }
 }
@@ -538,7 +522,7 @@ fn progress_label(p: &Progress) -> String {
 }
 
 /// A seed for a roll from the clock's nanoseconds, so each press rolls a different patch.
-fn roll_seed() -> u64 {
+pub(crate) fn roll_seed() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)
 }
 

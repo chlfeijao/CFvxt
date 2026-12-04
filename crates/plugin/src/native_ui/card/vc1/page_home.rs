@@ -7,7 +7,7 @@ use vxt_engine::card_sysex::d50_name;
 
 use super::params::{self as p, PATCH_BASE};
 use super::{band, caption, program_label, ROW_RING};
-use crate::native_ui::card::{ring_row, CardUiState, Param};
+use crate::native_ui::card::{random_row, ring_row, CardUiState, Param};
 use crate::native_ui::kit;
 use crate::native_ui::page_amp;
 use crate::native_ui::theme::{self, font_mono, font_ui_bold};
@@ -22,9 +22,10 @@ pub(super) const RING_MOD: [bool; 7] = [false, true, false, true, true, false, t
 /// Draw HOME inside `content`.
 pub fn draw(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &mut Vec<NativeAction>) {
     hero(ui, content, st, actions);
-    lane(ui, content, st, actions, 0, "UPPER", 112.0);
-    lane(ui, content, st, actions, 1, "LOWER", 160.0);
-    crossfader(ui, content, st, actions, 220.0);
+    random_row(ui, "vc1_home", content.left() + 200.0, content.right(), content.top() + 104.0, st);
+    lane(ui, content, st, actions, 0, "UPPER", 144.0);
+    lane(ui, content, st, actions, 1, "LOWER", 188.0);
+    crossfader(ui, content, st, actions, 244.0);
     let items = [
         ("U CUTOFF", p::P_CUTOFF.at(p::partial_base(0, 0))),
         ("U RESO", p::P_RESO.at(p::partial_base(0, 0))),
@@ -56,8 +57,9 @@ fn hero(ui: &mut egui::Ui, content: Rect, st: &mut CardUiState, actions: &mut Ve
         kit::draw_chevron(&painter, rect.center(), 12.0, dir, color);
         if resp.clicked() {
             let next = (st.vc1.program + step) % 64;
-            st.vc1.program = next;
-            st.program_change(actions, None, next);
+            if st.program_change(actions, None, next) {
+                st.vc1.program = next;
+            }
         }
     }
 

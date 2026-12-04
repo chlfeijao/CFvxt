@@ -20,8 +20,10 @@
 )]
 
 mod page_patches;
+mod random_run;
 pub mod vc1;
 pub mod vc2;
+pub(crate) mod random;
 
 use std::time::{Duration, Instant};
 
@@ -30,6 +32,8 @@ use vxt_engine::card_sysex::{self, Model};
 use vxt_engine::{CardImage, PatchNames};
 
 pub(crate) use page_patches::patches_page;
+use random_run::CardRandom;
+use crate::native_ui::random_run::RunKind;
 
 use super::kit::{self, RingSize, RingSpec};
 use super::theme;
@@ -146,6 +150,12 @@ pub struct CardUiState {
     pub names: Option<PatchNames>,
     /// The last patch-name generation taken from the engine.
     pub names_generation: u64,
+    /// The RANDOM state: the AMOUNT slider, the run in progress and the UNDO snapshot.
+    pub random: CardRandom,
+    /// Whether the audio thread reports the output muted, set by the editor each frame.
+    pub audio_muted: bool,
+    /// The number of MIDI messages the engine has still to send, set by the editor each frame.
+    pub sysex_queued: u64,
 }
 
 impl CardUiState {
@@ -159,6 +169,7 @@ impl CardUiState {
         self.last_sent.clear();
         self.names = None;
         self.names_generation = 0;
+        self.random.forget();
     }
 
     /// The card the image is of, once one is in.
@@ -171,10 +182,23 @@ impl CardUiState {
     /// 350 ms old (the engine's copy may not have the edit yet). A first image, or one of another
     /// card, is always taken.
     pub fn sync_from_engine(&mut self, incoming: Option<CardImage>, pointer_down: bool) {
+        self.sync_from_engine_at(incoming, pointer_down, Instant::now());
+    }
+
+    /// [`Self::sync_from_engine`] at the clock time `now`. During a run the image is kept for the run
+    /// instead, and `local` keeps showing the run's target.
+    pub(crate) fn sync_from_engine_at(&mut self, incoming: Option<CardImage>, pointer_down: bool, now: Instant) {
         let Some(image) = incoming else { return };
         let Some(model) = Model::from_card(image.card()) else { return };
+        if self.is_random_running() {
+            if self.model == Some(model) {
+                self.engine_generation = image.generation;
+                self.note_readback(image, now);
+            }
+            return;
+        }
         let first = self.model != Some(model) || !self.has_state;
-        let settled = !pointer_down && self.last_local_edit.is_none_or(|t| t.elapsed() > Duration::from_millis(350));
+        let settled = !pointer_down && self.last_local_edit.is_none_or(|t| now.saturating_duration_since(t) > Duration::from_millis(350));
         if !(first || settled) {
             return;
         }
@@ -227,8 +251,14 @@ impl CardUiState {
     }
 
     /// Send a Program Change on MIDI channel 1 (`program` 0..=127), and a bank select first when
-    /// `bank` is given. The engine re-reads the card after it.
-    pub fn program_change(&mut self, actions: &mut Vec<NativeAction>, bank: Option<(u8, u8)>, program: u8) {
+    /// `bank` is given. The engine re-reads the card after it. Returns `false` and sends nothing while a
+    /// RANDOM run is in progress; otherwise the UNDO snapshot is dropped and the program is the card's.
+    #[must_use]
+    pub fn program_change(&mut self, actions: &mut Vec<NativeAction>, bank: Option<(u8, u8)>, program: u8) -> bool {
+        if self.is_random_running() {
+            return false;
+        }
+        self.random.clear_undo();
         let mut bytes = Vec::with_capacity(8);
         if let Some((msb, lsb)) = bank {
             bytes.extend_from_slice(&[0xB0, 0x00, msb & 0x7F, 0xB0, 0x20, lsb & 0x7F]);
@@ -237,6 +267,7 @@ impl CardUiState {
         self.last_local_edit = None;
         self.last_sent.clear();
         actions.push(NativeAction::MidiRaw(bytes));
+        true
     }
 }
 
@@ -254,6 +285,33 @@ pub fn ring(ui: &mut egui::Ui, id: &str, slot: Rect, size: RingSize, label: &str
     };
     if let Some(v) = kit::value_ring_with(ui, id, slot, size, &spec, &|raw| show.text(raw)) {
         st.set(actions, p.offset, v.clamp(i32::from(p.min), i32::from(p.max)) as u8);
+    }
+}
+
+/// The AMOUNT slider with RANDOM and UNDO on a card's HOME page, from `x` to `right`, centred on `cy`.
+/// RANDOM shows the run in progress and UNDO starts the snapshot's return.
+pub(crate) fn random_row(ui: &mut egui::Ui, id: &str, x: f32, right: f32, cy: f32, st: &mut CardUiState) {
+    let progress = st.progress();
+    let caption = match progress {
+        None => "RANDOM".to_owned(),
+        Some(p) => match p.kind {
+            RunKind::Undo => "UNDOING…".to_owned(),
+            RunKind::Roll => format!("ROLLING · {}%", (p.fraction.clamp(0.0, 1.0) * 100.0).round() as u32),
+        },
+    };
+    let controls = kit::RandomControls {
+        caption: &caption,
+        fraction: progress.map(|p| p.fraction),
+        muted: progress.is_some_and(|p| p.muted),
+        can_roll: st.can_roll(),
+        can_undo: st.can_undo(),
+    };
+    let (roll, undo) = kit::random_controls(ui, id, x, right, cy, &mut st.random.amount, &controls);
+    if roll {
+        st.start_roll_at(crate::native_ui::page_home::roll_seed(), Instant::now());
+    }
+    if undo {
+        st.start_undo_at(Instant::now());
     }
 }
 
@@ -318,6 +376,10 @@ pub fn frame(screen: Rect) -> (Rect, Rect, Rect) {
 /// Draw the editor of the card the image is of inside `screen` (640 × 480).
 pub fn draw(ui: &mut egui::Ui, screen: Rect, st: &mut CardUiState) -> Vec<NativeAction> {
     let mut actions = Vec::new();
+    st.tick(&mut actions, Instant::now());
+    if st.is_random_running() {
+        ui.ctx().request_repaint();
+    }
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(screen));
     child.set_clip_rect(screen);
     child.painter().rect_filled(screen, CornerRadius::ZERO, theme::VOID);

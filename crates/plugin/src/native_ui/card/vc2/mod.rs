@@ -17,7 +17,7 @@ mod page_fx;
 mod page_home;
 mod page_mod;
 mod page_vocoder;
-mod params;
+pub(crate) mod params;
 
 use nih_plug_egui::egui::{self, Align2, Pos2, Rect, Sense, Stroke, Vec2};
 
@@ -52,9 +52,10 @@ pub fn draw(ui: &mut egui::Ui, screen: Rect, st: &mut CardUiState, actions: &mut
     draw_status(ui, status, st, actions);
     match st.vc2.page {
         1 => {
-            if let Some(p) = super::patches_page(ui, "vc2_patches", content, st, three_digits, st.vc2.program) {
+            if let Some(p) = super::patches_page(ui, "vc2_patches", content, st, three_digits, st.vc2.program)
+                && st.program_change(actions, None, p)
+            {
                 st.vc2.program = p;
-                st.program_change(actions, None, p);
             }
         }
         2 => page_carrier::draw(ui, content, st, actions),
@@ -309,6 +310,19 @@ mod tests {
                 let _ = draw(ui, s, &mut st);
             });
             write_png(&dir.join(format!("vc2_{name}.png")), 1280, 960, &rgba);
+        }
+        for (file, kind, share) in [
+            ("vc2_home_rolling.png", crate::native_ui::random_run::RunKind::Roll, 0.41_f32),
+            ("vc2_home_undoing.png", crate::native_ui::random_run::RunKind::Undo, 0.5_f32),
+        ] {
+            let mut st = sample_card();
+            st.names = Some(sample_names(Model::Vc2));
+            st.vc2.page = 0;
+            st.preview_run(kind, share, std::time::Instant::now());
+            let rgba = render_screen(&ctx, &mut atlas, &mut |ui, s| {
+                let _ = draw(ui, s, &mut st);
+            });
+            write_png(&dir.join(file), 1280, 960, &rgba);
         }
     }
 

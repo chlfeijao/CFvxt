@@ -11,6 +11,7 @@ use nih_plug_egui::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rec
 use vxt_engine::{PanelInput, Switch};
 
 use crate::editor::{self, State};
+use crate::gain::{self, Gain};
 use crate::hub::Snapshot;
 use crate::skin::layout::{self, Area};
 use crate::skin::xt_caps::{self, CapSprites};
@@ -47,7 +48,7 @@ pub(crate) fn panel(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
     paint_chassis(ui, origin, ppp);
     keys(ui, state, origin, ppp);
     encoders_and_dial(ui, state, origin);
-    level_knobs(ui.painter(), origin);
+    level_knobs(ui, state, origin);
     extras(ui, state, snap, origin);
     let lcd = Rect::from_min_size(origin + Vec2::new(geo::LCD_AREA.x, geo::LCD_AREA.y), LCD_SIZE);
     editor::screen_area(ui, state, snap, lcd);
@@ -157,10 +158,21 @@ fn encoders_and_dial(ui: &mut egui::Ui, state: &mut State, origin: Pos2) {
     );
 }
 
-/// The decorative level knobs (INPUT and VOLUME), held at 0 degrees.
-fn level_knobs(painter: &egui::Painter, origin: Pos2) {
-    paint_knob_marks(painter, origin, geo::INPUT_KNOB, 0.0);
-    paint_knob_marks(painter, origin, geo::VOLUME_KNOB, 0.0);
+/// The INPUT and VOLUME level knobs: a drag, wheel or double-click sets the level, and the pointer
+/// shows it.
+fn level_knobs(ui: &mut egui::Ui, state: &mut State, origin: Pos2) {
+    let knobs = [
+        (Gain::Input, geo::INPUT_KNOB, "knob_input", "INPUT"),
+        (Gain::Output, geo::VOLUME_KNOB, "knob_volume", "VOLUME"),
+    ];
+    for (g, knob, salt, name) in knobs {
+        let level = gain::level(&state.params, g);
+        let response = editor::hit(ui, origin, knob.bounds(), salt);
+        gain::interact(ui, &response, g, level.normalized, level.default, &mut state.gain_edits);
+        let shown = gain::shown(ui, &response, level.normalized);
+        paint_knob_marks(ui.painter(), origin, knob, gain::degrees(shown));
+        response.on_hover_text(format!("{name} {}", level.text));
+    }
 }
 
 /// The marks of a knob turned to `degrees` (0 is up, clockwise positive): a dark notch on the silver
@@ -256,6 +268,8 @@ mod tests {
     fn lcd_state() -> State {
         let hub = std::sync::Arc::new(Hub::new());
         let params = VxtParams {
+            input_gain: crate::gain::input_param(),
+            output_gain: crate::gain::output_param(),
             package_path: Mutex::new(String::new()),
             backlight: Mutex::new(String::new()),
             skin: Mutex::new("lcd".into()),

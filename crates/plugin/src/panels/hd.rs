@@ -11,8 +11,8 @@ use crate::native_ui::{self, theme};
 
 /// Height of the strip the floating keys sit in, as in the editors' status line.
 const KEYS_H: f32 = 24.0;
-/// Width of the floating keys' backing: the key group and its margins.
-const KEYS_W: f32 = 116.0;
+/// Width of the floating keys' backing: the key group and its margins, and the level rings.
+const KEYS_W: f32 = 116.0 + native_ui::LEVEL_RINGS_SPAN;
 
 /// Lay out, handle and paint the HD panel.
 pub(crate) fn panel(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
@@ -65,6 +65,8 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("create preview directory");
         let hub = std::sync::Arc::new(crate::hub::Hub::new());
         let params = crate::VxtParams {
+            input_gain: crate::gain::input_param(),
+            output_gain: crate::gain::output_param(),
             package_path: std::sync::Mutex::new(String::new()),
             backlight: std::sync::Mutex::new(String::new()),
             skin: std::sync::Mutex::new(String::new()),

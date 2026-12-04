@@ -23,11 +23,8 @@ const MAX_BODY: usize = 1024;
 const CPU_HZ: u64 = 240_000_000;
 /// One MIDI byte on the wire: 10 bits at 31250 baud, 320 µs.
 const MIDI_BYTE_CYCLES: u64 = CPU_HZ * 10 / 31_250;
-/// Pause after one complete `SysEx` message before the next is sent: 30 ms.
+/// Pause after one complete `SysEx` message before the next is sent to a card: 30 ms.
 pub const SYSEX_GAP_CYCLES: u64 = CPU_HZ / 1000 * 30;
-/// Pause after one complete `SysEx` message before the next is sent to the V-Synth: 5 ms. The V-Synth
-/// has no readback to wait for, so a burst of parameter writes can be paced faster than the cards.
-pub const VSYNTH_SYSEX_GAP_CYCLES: u64 = CPU_HZ / 1000 * 5;
 /// Byte count of the VC-1 linear image (the temporary area, `00 00 00` to `00 03 3F`).
 const VC1_IMAGE_LEN: usize = 448;
 /// Byte count of the VC-2 linear image: the end of the Vocoder block (offset 640 + 14).
@@ -551,12 +548,15 @@ impl PatchNames {
 }
 
 /// Outgoing `SysEx` waiting for the worker. A message is sent only once the previous one has been on
-/// the wire and the gap has passed (30 ms by default, see [`SYSEX_GAP_CYCLES`]), so the firmware is
-/// never handed two at once. Order is kept.
+/// the wire (at `byte_cycles` per byte) and the gap has passed, so the firmware is never handed two at
+/// once. Order is kept.
+///
+/// The cards get the cable byte time and a 30 ms gap ([`Default`]). The V-Synth gets [`Self::vsynth`].
 #[derive(Debug)]
 pub struct SysexOutbox {
     queue: VecDeque<Vec<u8>>,
     next_at: u64,
+    byte_cycles: u64,
     gap_cycles: u64,
 }
 
@@ -567,16 +567,31 @@ impl Default for SysexOutbox {
 }
 
 impl SysexOutbox {
-    /// An empty outbox that waits `gap_cycles` after each message before the next one.
+    /// An empty outbox at cable byte time that waits `gap_cycles` after each message before the next.
     #[must_use]
     pub fn with_gap(gap_cycles: u64) -> Self {
-        Self { queue: VecDeque::new(), next_at: 0, gap_cycles }
+        Self::new(MIDI_BYTE_CYCLES, gap_cycles)
     }
 
-    /// The pause after each message, in machine cycles.
+    /// The V-Synth outbox: host `SysEx` goes out at twice cable speed with no gap. Measured on the
+    /// real OS, the firmware applies it faster than a cable delivers it: a roll of about 5.2 KB reads
+    /// back complete in about 1.05 s with eight notes held, and about 720 short messages read back too.
+    /// It keeps up with roughly one message per 2.7 ms, while bursts faster than one per 0.83 ms lost
+    /// writes, so the pace stays at half the cable byte time rather than faster.
     #[must_use]
-    pub fn gap_cycles(&self) -> u64 {
-        self.gap_cycles
+    pub fn vsynth() -> Self {
+        Self::new(MIDI_BYTE_CYCLES / 2, 0)
+    }
+
+    fn new(byte_cycles: u64, gap_cycles: u64) -> Self {
+        Self { queue: VecDeque::new(), next_at: 0, byte_cycles, gap_cycles }
+    }
+
+    /// Cycles from the start of a message of `len` bytes until the next one may start: its bytes at
+    /// this outbox's byte time, then its gap.
+    #[must_use]
+    pub fn message_cycles(&self, len: usize) -> u64 {
+        len as u64 * self.byte_cycles + self.gap_cycles
     }
 
     /// Number of messages still waiting (not yet handed to the firmware).
@@ -640,7 +655,7 @@ impl SysexOutbox {
             return None;
         }
         let msg = self.queue.pop_front()?;
-        self.next_at = now + send_cycles_with(msg.len(), self.gap_cycles);
+        self.next_at = now + self.message_cycles(msg.len());
         Some(msg)
     }
 }
@@ -660,19 +675,6 @@ fn dt1_target(msg: &[u8]) -> Option<&[u8]> {
     };
     let end = 3 + model.len() + 1 + address;
     (msg.len() > end + 2).then(|| &msg[..end])
-}
-
-/// Cycles from the start of a message of `len` bytes until the next one may start.
-#[must_use]
-pub const fn send_cycles(len: usize) -> u64 {
-    send_cycles_with(len, SYSEX_GAP_CYCLES)
-}
-
-/// Cycles from the start of a message of `len` bytes until the next one may start, with a pause of
-/// `gap_cycles` after it. [`send_cycles`] is this with the default 30 ms gap.
-#[must_use]
-pub const fn send_cycles_with(len: usize, gap_cycles: u64) -> u64 {
-    len as u64 * MIDI_BYTE_CYCLES + gap_cycles
 }
 
 #[cfg(test)]
@@ -970,7 +972,7 @@ mod tests {
         outbox.push(a.clone());
         outbox.push(b.clone());
         assert_eq!(outbox.due(0), Some(a));
-        let gap = send_cycles(3);
+        let gap = outbox.message_cycles(3);
         assert!(gap >= SYSEX_GAP_CYCLES);
         assert_eq!(outbox.due(gap - 1), None);
         assert_eq!(outbox.due(gap), Some(b));
@@ -983,34 +985,36 @@ mod tests {
     }
 
     #[test]
-    fn a_short_gap_outbox_sends_the_next_message_after_its_own_gap() {
-        let mut outbox = SysexOutbox::with_gap(VSYNTH_SYSEX_GAP_CYCLES);
+    fn the_vsynth_outbox_waits_half_cable_time_and_no_gap() {
+        let mut outbox = SysexOutbox::vsynth();
         let first = vec![0xF0; 13];
         let second = vec![0xF7; 13];
         outbox.push(first.clone());
         outbox.push(second.clone());
         let now = 1_000;
         assert_eq!(outbox.due(now), Some(first));
-        let gap = send_cycles_with(13, VSYNTH_SYSEX_GAP_CYCLES);
-        assert_eq!(outbox.due(now + gap - 1), None);
-        assert_eq!(outbox.due(now + gap), Some(second));
+        let wait = 13 * MIDI_BYTE_CYCLES / 2;
+        assert_eq!(outbox.message_cycles(13), wait);
+        assert_eq!(outbox.due(now + wait - 1), None);
+        assert_eq!(outbox.due(now + wait), Some(second));
         assert!(outbox.is_empty());
     }
 
     #[test]
-    fn the_default_outbox_keeps_the_30_ms_gap() {
+    fn the_default_outbox_keeps_cable_time_and_the_30_ms_gap() {
         let mut outbox = SysexOutbox::default();
         outbox.push(vec![0xF0; 13]);
         outbox.push(vec![0xF7; 13]);
         assert!(outbox.due(0).is_some());
-        assert_eq!(outbox.due(send_cycles(13) - 1), None);
-        assert!(outbox.due(send_cycles(13)).is_some());
-        assert_eq!(send_cycles(13), send_cycles_with(13, SYSEX_GAP_CYCLES));
+        let wait = 13 * MIDI_BYTE_CYCLES + SYSEX_GAP_CYCLES;
+        assert_eq!(outbox.message_cycles(13), wait);
+        assert_eq!(outbox.due(wait - 1), None);
+        assert!(outbox.due(wait).is_some());
     }
 
     #[test]
     fn outbox_len_counts_waiting_messages() {
-        let mut outbox = SysexOutbox::with_gap(VSYNTH_SYSEX_GAP_CYCLES);
+        let mut outbox = SysexOutbox::vsynth();
         assert_eq!(outbox.len(), 0);
         outbox.push(vec![0xF0, 1, 0xF7]);
         outbox.push(vec![0xF0, 2, 0xF7]);
