@@ -15,13 +15,14 @@
 )]
 
 use vxt_engine::synth_state::{
-    ANALOG_WAVES, CHORUS_TYPES, COSM_TYPES, CosmState, LFO_WAVES, MFX_TYPES, MOD_TYPES, OscState, REVERB_TYPES, STRUCTURES, SynthState,
-    SysexImage, ZoneState, sysex_dt1,
+    ANALOG_WAVES, CHORUS_TYPES, COSM_TYPES, CosmState, LFO_WAVES, MFX_TYPES, MOD_TYPES, MatrixField, OscState, REVERB_TYPES, STRUCTURES,
+    SynthState, SysexImage, ZoneState, sysex_dt1,
 };
 
 use super::page_amp::{self, EnvSrc, LfoField, LfoSrc};
 use super::page_filter;
 use super::page_fx::{self, Field, Fx};
+use super::page_matrix;
 use super::page_osc::{self, Flag, ModParam, Param};
 use super::NativeUiState;
 
@@ -63,6 +64,13 @@ pub(crate) struct Write {
     pub bytes: Vec<u8>,
 }
 
+/// The modulation sources a roll picks from: OFF, the MIDI controllers, bend and after-touch, the
+/// pad, the beam, the knobs, velocity and key follow.
+const ROLL_SOURCES: [u8; 14] = [0, 1, 96, 97, 98, 99, 100, 101, 103, 104, 105, 106, 107, 108];
+
+/// Number of matrix destinations (`0..DESTINATIONS`, 0 is OFF).
+const DESTINATIONS: usize = 79;
+
 /// How a table entry is rolled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -80,6 +88,12 @@ enum Kind {
     CosmParam { cosm2: bool, pidx: u8 },
     /// An MFX, chorus or reverb parameter: never rolled, only restored by UNDO (see [`UNDO_FX`]).
     UndoOnly,
+    /// A matrix source: re-rolled with probability `amount / 2` to one of [`ROLL_SOURCES`]; a value
+    /// outside the set is kept unless it is re-rolled.
+    MatrixSource,
+    /// A matrix sense of `slot`, towards its first or second destination; its range follows that
+    /// destination (see [`sense_kind`]), so it is resolved from the state before it is rolled.
+    MatrixSense { slot: u8, second: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -248,6 +262,19 @@ macro_rules! cosm_param {
             Kind::CosmParam { cosm2: $c2, pidx: $p },
             |s, z| i32::from(cosm(s, z, $c2).params[$p]),
             |st, v| page_filter::write_cosm_param(st, $c2, $p, v),
+        )
+    };
+}
+
+/// One modulation matrix field of slot `$k`: `$field` names its [`MatrixField`], `$stage` and `$kind`
+/// its roll, and `$get` the `SynthState::matrix` member it reads. The page writer clamps and returns the `DT1`.
+macro_rules! matrix_entry {
+    ($k:literal, $field:ident, $stage:ident, $kind:expr, $get:ident) => {
+        Entry::patch(
+            Stage::$stage,
+            $kind,
+            |s, _| i32::from(s.matrix[$k].$get),
+            |st, v| page_matrix::write(st, $k, MatrixField::$field, v),
         )
     };
 }
@@ -479,7 +506,60 @@ static TABLE: &[Entry] = &[
     Entry::patch(Stage::Value, Kind::Cont { lo: 0, hi: 127 }, |s, _| i32::from(s.cho_rev_send), |st, v| {
         page_fx::write_fx(st, Fx::Chorus, Field::RevSend, v)
     }),
+    // ---- patch-wide: the eight modulation matrix slots (source and destinations at the type stage,
+    // senses at the value stage, after the destination they follow)
+    matrix_entry!(0, Source, Type, Kind::MatrixSource, source),
+    matrix_entry!(0, Dest1, Type, Kind::Choice { n: DESTINATIONS }, dest1),
+    matrix_entry!(0, Sens1, Value, Kind::MatrixSense { slot: 0, second: false }, sens1),
+    matrix_entry!(0, Dest2, Type, Kind::Choice { n: DESTINATIONS }, dest2),
+    matrix_entry!(0, Sens2, Value, Kind::MatrixSense { slot: 0, second: true }, sens2),
+    matrix_entry!(1, Source, Type, Kind::MatrixSource, source),
+    matrix_entry!(1, Dest1, Type, Kind::Choice { n: DESTINATIONS }, dest1),
+    matrix_entry!(1, Sens1, Value, Kind::MatrixSense { slot: 1, second: false }, sens1),
+    matrix_entry!(1, Dest2, Type, Kind::Choice { n: DESTINATIONS }, dest2),
+    matrix_entry!(1, Sens2, Value, Kind::MatrixSense { slot: 1, second: true }, sens2),
+    matrix_entry!(2, Source, Type, Kind::MatrixSource, source),
+    matrix_entry!(2, Dest1, Type, Kind::Choice { n: DESTINATIONS }, dest1),
+    matrix_entry!(2, Sens1, Value, Kind::MatrixSense { slot: 2, second: false }, sens1),
+    matrix_entry!(2, Dest2, Type, Kind::Choice { n: DESTINATIONS }, dest2),
+    matrix_entry!(2, Sens2, Value, Kind::MatrixSense { slot: 2, second: true }, sens2),
+    matrix_entry!(3, Source, Type, Kind::MatrixSource, source),
+    matrix_entry!(3, Dest1, Type, Kind::Choice { n: DESTINATIONS }, dest1),
+    matrix_entry!(3, Sens1, Value, Kind::MatrixSense { slot: 3, second: false }, sens1),
+    matrix_entry!(3, Dest2, Type, Kind::Choice { n: DESTINATIONS }, dest2),
+    matrix_entry!(3, Sens2, Value, Kind::MatrixSense { slot: 3, second: true }, sens2),
+    matrix_entry!(4, Source, Type, Kind::MatrixSource, source),
+    matrix_entry!(4, Dest1, Type, Kind::Choice { n: DESTINATIONS }, dest1),
+    matrix_entry!(4, Sens1, Value, Kind::MatrixSense { slot: 4, second: false }, sens1),
+    matrix_entry!(4, Dest2, Type, Kind::Choice { n: DESTINATIONS }, dest2),
+    matrix_entry!(4, Sens2, Value, Kind::MatrixSense { slot: 4, second: true }, sens2),
+    matrix_entry!(5, Source, Type, Kind::MatrixSource, source),
+    matrix_entry!(5, Dest1, Type, Kind::Choice { n: DESTINATIONS }, dest1),
+    matrix_entry!(5, Sens1, Value, Kind::MatrixSense { slot: 5, second: false }, sens1),
+    matrix_entry!(5, Dest2, Type, Kind::Choice { n: DESTINATIONS }, dest2),
+    matrix_entry!(5, Sens2, Value, Kind::MatrixSense { slot: 5, second: true }, sens2),
+    matrix_entry!(6, Source, Type, Kind::MatrixSource, source),
+    matrix_entry!(6, Dest1, Type, Kind::Choice { n: DESTINATIONS }, dest1),
+    matrix_entry!(6, Sens1, Value, Kind::MatrixSense { slot: 6, second: false }, sens1),
+    matrix_entry!(6, Dest2, Type, Kind::Choice { n: DESTINATIONS }, dest2),
+    matrix_entry!(6, Sens2, Value, Kind::MatrixSense { slot: 6, second: true }, sens2),
+    matrix_entry!(7, Source, Type, Kind::MatrixSource, source),
+    matrix_entry!(7, Dest1, Type, Kind::Choice { n: DESTINATIONS }, dest1),
+    matrix_entry!(7, Sens1, Value, Kind::MatrixSense { slot: 7, second: false }, sens1),
+    matrix_entry!(7, Dest2, Type, Kind::Choice { n: DESTINATIONS }, dest2),
+    matrix_entry!(7, Sens2, Value, Kind::MatrixSense { slot: 7, second: true }, sens2),
 ];
+
+/// The range of a matrix sense towards destination `dest`: level destinations keep `-31..=63`,
+/// pitch destinations `-12..=12`, and the others take the whole `-63..=63`.
+fn sense_kind(dest: u8) -> Kind {
+    let (lo, hi) = match dest {
+        4 | 25 | 65 => (-31, 63),
+        1 | 22 => (-12, 12),
+        _ => (-63, 63),
+    };
+    Kind::Cont { lo, hi }
+}
 
 /// The kind of a COSM parameter for the type the COSM has now, or `None` for slots the FILTER page
 /// does not name (the generic `PARAM n` banks), which the roll leaves alone.
@@ -518,6 +598,10 @@ fn cosm_kind(s: &SynthState, z: u8, cosm2: bool, pidx: u8) -> Option<Kind> {
 fn resolve(kind: Kind, s: &SynthState, z: u8) -> Option<Kind> {
     match kind {
         Kind::CosmParam { cosm2, pidx } => cosm_kind(s, z, cosm2, pidx),
+        Kind::MatrixSense { slot, second } => {
+            let m = s.matrix[usize::from(slot)];
+            Some(sense_kind(if second { m.dest2 } else { m.dest1 }))
+        }
         other => Some(other),
     }
 }
@@ -538,6 +622,7 @@ fn next_value(kind: Kind, cur: i32, amount: f32, rng: &mut Rng, waves: &[u16]) -
             Some(moved.clamp(lo, hi))
         }
         Kind::Choice { n } => choice(n, cur, amount, rng),
+        Kind::MatrixSource => (rng.unit() < amount * 0.5).then(|| i32::from(ROLL_SOURCES[rng.pick(ROLL_SOURCES.len())])),
         Kind::Switch => (rng.unit() < amount * 0.5).then(|| rng.pick(2) as i32),
         // With no PCM waves to choose from, the oscillator keeps its type: PCM stays PCM.
         Kind::OscType => {
@@ -551,7 +636,7 @@ fn next_value(kind: Kind, cur: i32, amount: f32, rng: &mut Rng, waves: &[u16]) -
             if rng.unit() < amount * 0.5 || !valid { Some(i32::from(waves[rng.pick(waves.len())])) } else { None }
         }
         // Resolved to a concrete kind by the caller before this point; UNDO-only values are not rolled.
-        Kind::CosmParam { .. } | Kind::UndoOnly => None,
+        Kind::CosmParam { .. } | Kind::UndoOnly | Kind::MatrixSense { .. } => None,
     }
 }
 
@@ -743,7 +828,7 @@ fn dt1_data(w: &Write) -> &[u8] {
 
 #[cfg(test)]
 mod tests {
-    use vxt_engine::synth_state::{SynthState, addr_cosm, dt1_u7};
+    use vxt_engine::synth_state::{MatrixField, MatrixSlot, SynthState, addr_cosm, addr_patch_common, dt1_biased, dt1_u7, matrix_pid};
 
     use super::*;
 
@@ -1219,5 +1304,85 @@ mod tests {
         let out = coalesce(writes, &fill);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].zone, Some(3));
+    }
+
+    #[test]
+    fn a_roll_only_picks_driven_sources() {
+        let mut seen = std::collections::BTreeSet::new();
+        for seed in 0..200 {
+            let out = roll(&SynthState::default(), 1.0, &mut Rng::new(seed), &WAVES);
+            for slot in &out.matrix {
+                assert!(ROLL_SOURCES.contains(&slot.source), "seed {seed}: source {}", slot.source);
+                seen.insert(slot.source);
+            }
+        }
+        assert!(seen.len() >= 3, "sources rolled: {seen:?}");
+    }
+
+    #[test]
+    fn matrix_senses_stay_in_their_destination_range() {
+        for seed in 0..200 {
+            let out = roll(&SynthState::default(), 1.0, &mut Rng::new(seed), &WAVES);
+            for (k, slot) in out.matrix.iter().enumerate() {
+                for (dest, sens) in [(slot.dest1, slot.sens1), (slot.dest2, slot.sens2)] {
+                    let (lo, hi) = sense_range(dest);
+                    assert!((lo..=hi).contains(&i32::from(sens)), "seed {seed} slot {k}: dest {dest} sense {sens}");
+                }
+            }
+        }
+    }
+
+    /// The sense range of a destination, as the roll uses it.
+    fn sense_range(dest: u8) -> (i32, i32) {
+        match dest {
+            4 | 25 | 65 => (-31, 63),
+            1 | 22 => (-12, 12),
+            _ => (-63, 63),
+        }
+    }
+
+    #[test]
+    fn a_sense_outside_its_destination_range_is_brought_inside() {
+        let mut base = SynthState::default();
+        base.matrix[0] = MatrixSlot { source: 96, dest1: 4, sens1: -63, dest2: 1, sens2: 63 };
+        for seed in 0..100 {
+            let out = roll(&base, 0.1, &mut Rng::new(seed), &WAVES);
+            let m = out.matrix[0];
+            let ((lo1, hi1), (lo2, hi2)) = (sense_range(m.dest1), sense_range(m.dest2));
+            assert!((lo1..=hi1).contains(&i32::from(m.sens1)), "seed {seed}: dest {} sense {}", m.dest1, m.sens1);
+            assert!((lo2..=hi2).contains(&i32::from(m.sens2)), "seed {seed}: dest {} sense {}", m.dest2, m.sens2);
+        }
+    }
+
+    #[test]
+    fn amount_zero_leaves_the_matrix_alone() {
+        let mut s = SynthState::default();
+        for (k, slot) in s.matrix.iter_mut().take(6).enumerate() {
+            *slot = MatrixSlot { source: 96 + k as u8, dest1: 4, sens1: 20, dest2: 1, sens2: -5 };
+        }
+        assert_eq!(roll(&s, 0.0, &mut Rng::new(1), &WAVES).matrix, s.matrix);
+    }
+
+    #[test]
+    fn undo_restores_the_matrix() {
+        let original = SynthState::default();
+        let rolled = roll(&original, 1.0, &mut Rng::new(11), &WAVES);
+        assert_ne!(rolled.matrix, original.matrix, "the roll changed the matrix");
+        let mut state = NativeUiState { local: rolled.clone(), ..NativeUiState::default() };
+        let writes = diff_writes(&mut state, &original, true);
+        assert_eq!(state.local.matrix, original.matrix);
+        let addr = |k: usize, f: MatrixField| addr_patch_common(matrix_pid(k, f));
+        for (k, (r, o)) in rolled.matrix.iter().zip(&original.matrix).enumerate() {
+            if r.source != o.source {
+                assert!(writes.iter().any(|w| w.bytes == dt1_u7(addr(k, MatrixField::Source), o.source)), "slot {k}: source write");
+            }
+            if r.dest1 != o.dest1 {
+                assert!(writes.iter().any(|w| w.bytes == dt1_u7(addr(k, MatrixField::Dest1), o.dest1)), "slot {k}: dest1 write");
+            }
+            if r.sens1 != o.sens1 {
+                let want = dt1_biased(addr(k, MatrixField::Sens1), i32::from(o.sens1), 64);
+                assert!(writes.iter().any(|w| w.bytes == want), "slot {k}: sens1 write");
+            }
+        }
     }
 }
