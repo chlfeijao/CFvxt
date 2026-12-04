@@ -15,6 +15,7 @@
 pub mod theme;
 pub mod card;
 pub mod kit;
+mod matrix_labels;
 mod page_amp;
 mod page_filter;
 mod page_fx;
