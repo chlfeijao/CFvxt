@@ -1,7 +1,7 @@
 //! Render a scripted MIDI session offline and hash the audio, to compare two builds bit for bit.
 //!
 //! ```text
-//! cargo run --release -p vxt-engine --example det_render -- <package.zip> <cache-dir> <seconds> [--no-jit] [--jit-sync] [--hot N] [--wav out.wav]
+//! cargo run --release -p vxt-engine --example det_render -- <package.zip> <cache-dir> <seconds> [--no-jit] [--jit-sync] [--hot N] [--pace] [--warm] [--wav out.wav]
 //! ```
 //!
 //! Loads the cached play snapshot (the engine must have booted this package once), then runs the
@@ -9,7 +9,9 @@
 //! cycles (a program change every 12 s through several patches, among them 40 and 360, with 16th
 //! notes, chords, pitch bend and mod wheel), so the output depends only on the emulation. Every
 //! 10 s of emulated time it prints the running SHA-256 of all samples so far; the last line is the
-//! hash to compare. With the async JIT the compile timing differs from run to run, which is the
+//! hash to compare. `--pace` sleeps so that emulated time follows the wall clock (as in a host), and
+//! `--warm` queues the cached warm list of the engine first, so the compile load looks like a live
+//! session; neither changes the output. With the async JIT the compile timing differs from run to run, which is the
 //! point: the hash must not change.
 #![allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "script arithmetic")]
 
@@ -68,15 +70,26 @@ fn script(total: f64) -> Vec<(f64, Vec<u8>)> {
     ev
 }
 
+/// The engine's cached warm list (`warm.rs`): magic, count, then PC and key bits per entry.
+fn warm_keys(cache_dir: &Path, hash: &str) -> Vec<(u32, sh4_jit::Key)> {
+    let path = cache_dir.join(format!("{hash}-v{}-jit-hot64.keys", machine::SNAPSHOT_VERSION));
+    let bytes = std::fs::read(path).expect("warm list in the cache");
+    bytes[12..]
+        .chunks_exact(5)
+        .map(|c| (u32::from_le_bytes([c[0], c[1], c[2], c[3]]), sh4_jit::Key::from_bits(c[4])))
+        .collect()
+}
+
 fn main() {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     if raw.len() < 3 {
-        eprintln!("usage: det_render <package.zip> <cache-dir> <seconds> [--no-jit] [--jit-sync] [--hot N] [--wav out.wav]");
+        eprintln!("usage: det_render <package.zip> <cache-dir> <seconds> [--no-jit] [--jit-sync] [--hot N] [--pace] [--warm] [--wav out.wav]");
         std::process::exit(2);
     }
     let (package, cache_dir, total): (&str, &str, f64) = (&raw[0], &raw[1], raw[2].parse().expect("seconds"));
     let mut opts = Options::default();
     let mut wav: Option<String> = None;
+    let (mut pace, mut warm) = (false, false);
     let mut i = 3;
     while i < raw.len() {
         match raw[i].as_str() {
@@ -86,6 +99,8 @@ fn main() {
                 i += 1;
                 opts.jit_hot_after = raw[i].parse().expect("--hot N");
             }
+            "--pace" => pace = true,
+            "--warm" => warm = true,
             "--wav" => {
                 i += 1;
                 wav = Some(raw[i].clone());
@@ -112,6 +127,19 @@ fn main() {
     m.board.irl_sources.clear();
     setup::enable_audio(&mut m, opts.audio_period);
     m.board.audio_capture.clear();
+    if warm && opts.jit {
+        // What the engine does at start: queue the cached entry points, then tier the JIT.
+        let keys = warm_keys(Path::new(cache_dir), &hash);
+        let machine::Machine { board, jit, .. } = &mut m;
+        if let Some(jit) = jit.as_deref_mut() {
+            jit.set_hot_after(1);
+            for &(pc, key) in &keys {
+                let _ = jit.lookup(board, pc, key);
+            }
+            jit.set_hot_after(opts.jit_hot_after);
+        }
+        eprintln!("warm list: {} entry points queued", keys.len());
+    }
 
     let events = script(total);
     let origin = m.cycles;
@@ -142,6 +170,12 @@ fn main() {
             }
         }
         let emu = (m.cycles - origin) as f64 / CPU_HZ as f64;
+        if pace {
+            let due = std::time::Duration::from_secs_f64(emu);
+            if let Some(wait) = due.checked_sub(t0.elapsed()) {
+                std::thread::sleep(wait);
+            }
+        }
         if emu >= next_report {
             next_report += 10.0;
             let h = sha.clone().finalize();
