@@ -77,7 +77,7 @@ fn au_version(version: &str) -> Option<u32> {
     Some((u32::from(major) << 16) | (u32::from(minor) << 8) | u32::from(patch))
 }
 
-fn au_info_plist(version: &str, au_version: u32) -> String {
+fn au_info_plist(version: &str, packed: u32) -> String {
     let mut p = String::new();
     p.push_str(concat!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
@@ -86,10 +86,13 @@ fn au_info_plist(version: &str, au_version: u32) -> String {
     ));
     let _ = write!(
         p,
-        "\t<key>CFBundleExecutable</key>\n\t<string>{NAME}</string>\n\
+        "\t<key>CFBundleDevelopmentRegion</key>\n\t<string>English</string>\n\
+         \t<key>CFBundleExecutable</key>\n\t<string>{NAME}</string>\n\
          \t<key>CFBundleIdentifier</key>\n\t<string>dev.vxt.emulator.component</string>\n\
+         \t<key>CFBundleInfoDictionaryVersion</key>\n\t<string>6.0</string>\n\
          \t<key>CFBundleName</key>\n\t<string>{NAME}</string>\n\
          \t<key>CFBundlePackageType</key>\n\t<string>BNDL</string>\n\
+         \t<key>CFBundleSignature</key>\n\t<string>????</string>\n\
          \t<key>CFBundleShortVersionString</key>\n\t<string>{version}</string>\n\
          \t<key>CFBundleVersion</key>\n\t<string>{version}</string>\n\
          \t<key>AudioComponents</key>\n\t<array>\n\t\t<dict>\n\
@@ -99,7 +102,7 @@ fn au_info_plist(version: &str, au_version: u32) -> String {
          \t\t\t<key>name</key>\n\t\t\t<string>VXT: {NAME}</string>\n\
          \t\t\t<key>subtype</key>\n\t\t\t<string>Vsxt</string>\n\
          \t\t\t<key>type</key>\n\t\t\t<string>aumu</string>\n\
-         \t\t\t<key>version</key>\n\t\t\t<integer>{au_version}</integer>\n\
+         \t\t\t<key>version</key>\n\t\t\t<integer>{packed}</integer>\n\
          \t\t\t<key>tags</key>\n\t\t\t<array>\n\t\t\t\t<string>Synthesizer</string>\n\t\t\t</array>\n\
          \t\t</dict>\n\t</array>\n",
     );
@@ -164,6 +167,9 @@ mod tests {
             "<integer>259</integer>",
             "<string>0.1.3</string>",
             "<string>BNDL</string>",
+            "<string>????</string>",
+            "<key>CFBundleInfoDictionaryVersion</key>\n\t<string>6.0</string>",
+            "<key>CFBundleDevelopmentRegion</key>\n\t<string>English</string>",
             "<string>Synthesizer</string>",
         ] {
             assert!(p.contains(s), "missing {s}");

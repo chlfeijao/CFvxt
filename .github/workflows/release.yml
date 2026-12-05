@@ -80,7 +80,9 @@ jobs:
 
       - name: Test plugin
         working-directory: crates/plugin
-        run: cargo test --lib
+        run: |
+          cargo test --lib
+          cargo test -p xtask
 
       - name: Test engine
         run: cargo test -p vxt-engine --lib
@@ -92,9 +94,11 @@ jobs:
 
       - name: Validate AU (macOS)
         if: runner.os == 'macOS'
+        timeout-minutes: 10
         working-directory: crates/plugin
         run: |
           set -euo pipefail
+          codesign --verify --deep --strict "target/bundled/VXT Emulator.component"
           dest="$HOME/Library/Audio/Plug-Ins/Components"
           mkdir -p "$dest"
           rm -rf "$dest/VXT Emulator.component"
@@ -106,6 +110,13 @@ jobs:
           auval -v aumu Vsxt VXTe 2>&1 | tee "$log"
           if ! grep -q 'AU VALIDATION SUCCEEDED' "$log"; then
             echo "auval did not report AU VALIDATION SUCCEEDED"
+            exit 1
+          fi
+          # The runner is arm64, so the arm64 run above loads only that slice; run the x86_64 slice too.
+          log_x86="$RUNNER_TEMP/auval-x86_64.log"
+          arch -x86_64 auval -v aumu Vsxt VXTe 2>&1 | tee "$log_x86"
+          if ! grep -q 'AU VALIDATION SUCCEEDED' "$log_x86"; then
+            echo "x86_64 auval did not report AU VALIDATION SUCCEEDED"
             exit 1
           fi
 

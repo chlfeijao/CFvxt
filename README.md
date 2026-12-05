@@ -2,7 +2,7 @@
 
 ![The HD editor's HOME page](docs/media/hd-home.png)
 
-A Roland V-Synth XT as a VST3 and CLAP plugin. It emulates the hardware (the SH-4 CPU and the ESP effects chips) closely enough that Roland's own OS boots inside it and makes the sound. The plugin ships none of Roland's code: you give it the OS update ZIP from Roland's website, and it runs that.
+A Roland V-Synth XT as a VST3 and CLAP plugin, and an Audio Unit on macOS. It emulates the hardware (the SH-4 CPU and the ESP effects chips) closely enough that Roland's own OS boots inside it and makes the sound. The plugin ships none of Roland's code: you give it the OS update ZIP from Roland's website, and it runs that.
 
 The VC-1 (D-50) and VC-2 (vocoder) cards that come with the XT OS work too.
 
@@ -57,7 +57,7 @@ You need Rust 1.97 or newer. The plugin is its own Cargo workspace:
 ```sh
 cd crates/plugin
 cargo test --lib
-cargo xtask bundle vxt-plugin --release    # target/bundled/VXT Emulator.{vst3,clap}
+cargo xtask bundle vxt-plugin --release    # target/bundled/VXT Emulator.{vst3,clap}, plus .component on macOS
 ```
 
 On Linux you also need the usual X11, OpenGL, ALSA and JACK headers; the release workflow (`.github/workflows/release.yml`) lists them. [crates/plugin/README.md](crates/plugin/README.md) covers the plugin's internals, and [docs/jit.md](docs/jit.md) the CPU JIT.

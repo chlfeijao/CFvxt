@@ -27,6 +27,7 @@ The bundles are written to `target/bundled/`:
 
 - `target/bundled/VXT Emulator.vst3`
 - `target/bundled/VXT Emulator.clap`
+- `target/bundled/VXT Emulator.component` (macOS only: the Audio Unit)
 
 ## Install
 
@@ -35,6 +36,7 @@ Copy the bundles to the plugin folders (not done by the build):
 ```sh
 cp -R "target/bundled/VXT Emulator.vst3" ~/Library/Audio/Plug-Ins/VST3/
 cp -R "target/bundled/VXT Emulator.clap" ~/Library/Audio/Plug-Ins/CLAP/
+cp -R "target/bundled/VXT Emulator.component" ~/Library/Audio/Plug-Ins/Components/   # macOS
 ```
 
 Rescan plugins in your DAW afterwards.
@@ -179,6 +181,7 @@ LOADING, READY (green, red when there are dropouts) or ERROR, with the speed, dr
   Google Inc. SIL Open Font License 1.1, text in `assets/fonts/OFL-RobotoCondensed.txt`.
 - Geist (`assets/fonts/Geist-Regular-Variable.ttf`) and Geist Mono (`assets/fonts/GeistMono-Regular-Variable.ttf`):
   Copyright 2024 The Geist Project Authors. SIL Open Font License 1.1, text in `assets/fonts/OFL-Geist.txt`.
+- On macOS the binary also includes Apple's AudioUnitSDK (Apache-2.0) and free-audio's clap-wrapper with fmt and ghc::filesystem (MIT), through the clap-wrapper crate (MIT or Apache-2.0).
 
 ## Known limits (phase 1)
 
