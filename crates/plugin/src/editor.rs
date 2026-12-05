@@ -135,8 +135,6 @@ pub struct State {
     pub(crate) cpu_load: Option<f64>,
     /// The package file dialog while it is open. Polled once per frame, never blocked on.
     pub(crate) pending_pick: Mutex<Option<PickFuture>>,
-    /// The package path typed or pasted into the SETUP popover.
-    pub(crate) package_text: String,
     /// Level knob gestures made this frame, applied through the host in [`update`].
     pub(crate) gain_edits: Vec<GainEdit>,
     /// Controller gestures made this frame (the MATRIX strip), applied through the host in [`update`].
@@ -177,7 +175,6 @@ impl State {
             speed: None,
             cpu_load: None,
             pending_pick: Mutex::new(None),
-            package_text: String::new(),
             gain_edits: Vec::new(),
             controller_edits: Vec::new(),
         }
@@ -873,7 +870,7 @@ fn setup_window(ctx: &egui::Context, state: &mut State, snap: &Snapshot) {
     state.setup_open = state.setup_open && open;
 }
 
-/// The PACKAGE row: the file name and CHOOSE, and the path field with USE PATH under it.
+/// The PACKAGE row: the file name and CHOOSE.
 fn package_section(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
     row(ui, "PACKAGE", |ui| {
         ui.allocate_ui_with_layout(Vec2::new(CONTROL_WIDTH, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -897,36 +894,6 @@ fn package_section(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
                 start_choose_package(state);
             }
         });
-    });
-    ui.add_space(6.0);
-    ui.allocate_ui_with_layout(Vec2::new(POPOVER_WIDTH, 26.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        if outline_button(ui, "USE PATH", true) {
-            let typed = state.package_text.trim().trim_matches(['"', '\'']).to_owned();
-            if !typed.is_empty() {
-                apply_package(state, Path::new(&typed));
-            }
-        }
-        let field_id = ui.id().with("package_path");
-        let focused = ui.memory(|m| m.has_focus(field_id));
-        let stroke = if focused { theme::ACCENT } else { theme::HAIRLINE };
-        egui::Frame::NONE
-            .fill(theme::VOID)
-            .stroke(egui::Stroke::new(1.0_f32, stroke))
-            .corner_radius(4)
-            .inner_margin(egui::Margin::symmetric(8, 4))
-            .show(ui, |ui| {
-                let width = ui.available_width();
-                let font = skin::geist_mono(ui.painter(), 11.0);
-                let hint = RichText::new("or paste the path to the package ZIP").color(theme::INK_MUTED);
-                let edit = egui::TextEdit::singleline(&mut state.package_text)
-                    .id(field_id)
-                    .frame(false)
-                    .font(font)
-                    .text_color(theme::INK)
-                    .hint_text(hint)
-                    .desired_width(width);
-                ui.add(edit);
-            });
     });
 }
 
@@ -1230,7 +1197,6 @@ fn apply_package(state: &mut State, path: &Path) {
     if let Ok(mut saved) = state.params.package_path.lock() {
         *saved = path.to_string_lossy().into_owned();
     }
-    state.package_text = path.to_string_lossy().into_owned();
     state.hub.set_package(path);
 }
 
