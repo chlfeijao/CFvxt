@@ -270,7 +270,9 @@ and `poc --jit` keeps the synchronous path.
   the job in progress; queued jobs are not compiled. A panic in code generation fails that request
   only (`catch_unwind`); the block stays interpreted.
 * **Threads.** `SH4_JIT_WORKERS` compile threads (default 2), each with its own module; requests
-  are dealt to them in turn. A reset (flush) starts a new module on every thread.
+  are dealt to them in turn. A reset (flush) starts a new module on every thread. The engine narrows
+  to one thread once the warm-up queue has drained (`Jit::set_compile_threads`); the idle threads
+  keep their code.
 * **Covered PCs.** While a request is pending, the PCs of its steps are *covered*: a lookup at one
   of them is answered "interpret" without a new request. Without this, every interpreted step
   requested a block at its own PC, which is 2–3× the compiles the synchronous path makes.
@@ -292,6 +294,11 @@ and `poc --jit` keeps the synchronous path.
   installed as the workers finish them, while audio plays. (The alternative, waiting for the queue
   to drain before the engine reports ready, is 2 s instead of 0.3 s and was not better for dropouts
   under load; see *Measurements*.)
+  The learned list (`{hash}-v{SNAPSHOT_VERSION}-jit-learned.keys` in the cache directory) holds the
+  entry points the live JIT compiled in earlier sessions, such as program changes in the user's own
+  sounds, which the scripted session does not reach. The worker saves it every 60 s while playing
+  (when the JIT has compiled since the last save) and when the engine stops, merged with the previous
+  file and capped at 32,768 entries. The next start precompiles it after the scripted list.
 * `Jit::wait_pending` blocks until every job sent to the workers has been answered and handled.
   Tests and tools use it; the emulation thread does not.
 

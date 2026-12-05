@@ -446,6 +446,15 @@ impl Jit {
         Ok(())
     }
 
+    /// Send new compile requests to the first `n` compile threads (at least one). The others stay
+    /// idle and keep the code they made. `set_async` starting the worker again uses all threads.
+    /// No effect without the worker.
+    pub fn set_compile_threads(&mut self, n: usize) {
+        if let Some(worker) = self.worker.as_mut() {
+            worker.set_active(n);
+        }
+    }
+
     /// Whether compilation runs on the worker thread.
     #[must_use]
     pub fn is_async(&self) -> bool {

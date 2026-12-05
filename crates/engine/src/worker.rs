@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -52,6 +52,11 @@ const HOST_IDLE_AFTER: Duration = Duration::from_millis(250);
 
 /// Extra external input frames kept beyond one chunk's worth, so a chunk never runs short of input.
 const EXT_INPUT_MARGIN_FRAMES: usize = 256;
+
+/// Compile threads once the warm-up queue has drained. Two threads drain the warm list at start (one
+/// thread tripled the startup dropout at the Lowest buffer); after that one thread spreads the
+/// program-change compile bursts out, which lowers the process's CPU peaks.
+const STEADY_COMPILE_THREADS: usize = 1;
 
 /// A MIDI message with the machine cycle at which it takes effect.
 struct Scheduled {
@@ -130,6 +135,8 @@ pub(crate) fn run(
         if stop.load(Ordering::Relaxed) {
             return Ok(());
         }
+        let learner = (config.card == CardMode::VSynth && config.options.warm_jit)
+            .then(|| Learner::new(crate::warm::learned_path(&config.cache_dir, &hash), &m));
         // Publish static catalog (512 patches + PCM waveforms), initial live synth state, and an
         // initial 320×240 LCD frame before reporting Ready so frame 1 is instantaneous in both skins.
         let mut synth_sync = SynthSync::init(&m, shared, &config.framebuffer);
@@ -152,7 +159,7 @@ pub(crate) fn run(
             panel: inputs.panel,
             state: state_queue,
         };
-        play(&mut m, origin, config, shared, stop, queues, ring, &mut synth_sync, &mut card);
+        play(&mut m, origin, config, shared, stop, queues, ring, &mut synth_sync, &mut card, learner);
         Ok(())
     })();
     if let Err(e) = outcome {
@@ -473,6 +480,65 @@ impl SynthSync {
     }
 }
 
+/// How often the worker saves the learned warm list while playing, when the JIT has compiled anything
+/// since the last save; once more when the engine stops.
+const LEARN_EVERY: Duration = Duration::from_mins(1);
+
+/// Saves the live JIT's entry points for the next start's warm-up (`warm::save_learned`).
+struct Learner {
+    path: PathBuf,
+    last: Instant,
+    compiled: u64, // jit.stats.compiled at the last save
+    writer: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Learner {
+    fn new(path: PathBuf, m: &Machine) -> Self {
+        let compiled = m.jit.as_ref().map_or(0, |jit| jit.stats.compiled);
+        Self { path, last: Instant::now(), compiled, writer: None }
+    }
+
+    /// Start a save in the background if it is due and the JIT has compiled since the last one.
+    fn step(&mut self, m: &Machine) {
+        if self.last.elapsed() < LEARN_EVERY {
+            return;
+        }
+        self.last = Instant::now();
+        if self.writer.as_ref().is_some_and(|h| !h.is_finished()) {
+            return;
+        }
+        let Some(jit) = m.jit.as_ref() else {
+            return;
+        };
+        if jit.stats.compiled == self.compiled {
+            return;
+        }
+        let keys = jit.block_keys();
+        self.compiled = jit.stats.compiled;
+        let path = self.path.clone();
+        // A failed save only means the next start compiles those blocks live.
+        let spawned = std::thread::Builder::new().name("vxt-learn".into()).spawn(move || {
+            let _ = crate::warm::save_learned(&path, keys);
+        });
+        if let Ok(handle) = spawned {
+            self.writer = Some(handle);
+        }
+    }
+
+    /// Wait for a running save, then save again if the JIT has compiled since the last one.
+    fn finish(mut self, m: &Machine) {
+        if let Some(handle) = self.writer.take() {
+            let _ = handle.join();
+        }
+        let Some(jit) = m.jit.as_ref() else {
+            return;
+        };
+        if jit.stats.compiled != self.compiled {
+            let _ = crate::warm::save_learned(&self.path, jit.block_keys());
+        }
+    }
+}
+
 /// Keep the ring filled until stopped. Produces whole chunks until the ring reaches the target
 /// fill, then sleeps briefly; the audio side drains it at the sample rate.
 #[allow(clippy::too_many_arguments, reason = "internal worker loop state")]
@@ -486,6 +552,7 @@ fn play(
     ring: Ring,
     synth_sync: &mut SynthSync,
     card: &mut CardSync,
+    mut learner: Option<Learner>,
 ) {
     let Queues { frames, in_frames, midi, panel, state } = queues;
     let opts = &config.options;
@@ -493,6 +560,8 @@ fn play(
     let mut last_fb: Option<Instant> = None;
     let mut last_dsp: Option<Instant> = None;
     let mut prerolled = false;
+    // Set once the compile threads have been narrowed to `STEADY_COMPILE_THREADS`.
+    let mut narrowed = false;
     // When the ring last became full without the worker having to make audio. `None` while the
     // worker is producing audio.
     let mut full_since: Option<Instant> = None;
@@ -591,6 +660,15 @@ fn play(
             let end = m.cycles + opts.chunk_cycles;
             let busy = Instant::now();
             run_chunk(m, end, &mut pending, !prerolled);
+            if !narrowed && prerolled && m.jit.as_ref().is_some_and(|jit| jit.pending_count() == 0) {
+                narrowed = true;
+                if let Some(jit) = m.jit.as_deref_mut() {
+                    jit.set_compile_threads(STEADY_COMPILE_THREADS);
+                }
+            }
+            if prerolled && let Some(l) = learner.as_mut() {
+                l.step(m);
+            }
             Shared::add(&shared.busy_nanos, busy.elapsed().as_nanos() as u64);
             state::serve(m, &state);
             card.pump(m, shared);
@@ -614,6 +692,9 @@ fn play(
             publish_display(m, shared, &config.framebuffer, synth_sync, &mut last_fb);
         }
         publish_display(m, shared, &config.framebuffer, synth_sync, &mut last_fb);
+    }
+    if let Some(l) = learner {
+        l.finish(m);
     }
 }
 

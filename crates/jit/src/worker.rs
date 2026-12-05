@@ -86,6 +86,8 @@ pub(crate) struct Worker {
     cancel: Arc<AtomicBool>,
     handles: Vec<JoinHandle<()>>,
     next: usize,
+    /// How many of the threads take new requests (the first `active`).
+    active: usize,
 }
 
 impl Worker {
@@ -113,20 +115,30 @@ impl Worker {
             jobs.push(tx);
             handles.push(handle);
         }
-        Ok(Self { jobs, rx, cancel, handles, next: 0 })
+        let active = jobs.len();
+        Ok(Self { jobs, rx, cancel, handles, next: 0, active })
     }
 
-    /// Queue a request on the next thread.
+    /// Deal new requests to the first `n` threads (at least one, at most all). The others keep
+    /// running and keep the code they compiled: their modules own it, so they are not dropped.
+    pub(crate) fn set_active(&mut self, n: usize) {
+        if self.jobs.is_empty() {
+            return;
+        }
+        self.active = n.clamp(1, self.jobs.len());
+    }
+
+    /// Queue a request on the next active thread.
     pub(crate) fn submit(&mut self, job: Job) {
         if self.jobs.is_empty() {
             return;
         }
-        let i = self.next % self.jobs.len();
+        let i = self.next % self.active;
         self.next = self.next.wrapping_add(1);
         let _ = self.jobs[i].send(Msg::Job(job));
     }
 
-    /// Start a new module on every thread (after a flush).
+    /// Start a new module on every thread (after a flush), including the idle ones.
     pub(crate) fn reset(&self) {
         for tx in &self.jobs {
             let _ = tx.send(Msg::Reset);
@@ -207,3 +219,19 @@ fn background_qos() {
 
 #[cfg(not(target_os = "macos"))]
 fn background_qos() {}
+
+#[cfg(test)]
+mod tests {
+    use super::Worker;
+
+    #[test]
+    fn set_active_clamps_to_the_thread_count() {
+        let mut worker = Worker::spawn(3).expect("a compile thread");
+        worker.set_active(0);
+        assert_eq!(worker.active, 1);
+        worker.set_active(9);
+        assert_eq!(worker.active, 3);
+        worker.set_active(2);
+        assert_eq!(worker.active, 2);
+    }
+}
