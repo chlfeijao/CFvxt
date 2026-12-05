@@ -55,6 +55,7 @@ fn component_on_macos() -> std::io::Result<()> {
     if !cfg!(target_os = "macos") {
         return Ok(());
     }
+    // Relative to crates/plugin: main sets the working directory there.
     let manifest = std::fs::read_to_string("Cargo.toml")?;
     let version = manifest
         .lines()
@@ -73,7 +74,7 @@ fn au_version(version: &str) -> Option<u32> {
     if parts.next().is_some() {
         return None;
     }
-    Some(u32::from(major) << 16 | u32::from(minor) << 8 | u32::from(patch))
+    Some((u32::from(major) << 16) | (u32::from(minor) << 8) | u32::from(patch))
 }
 
 fn au_info_plist(version: &str, au_version: u32) -> String {
@@ -108,7 +109,13 @@ fn au_info_plist(version: &str, au_version: u32) -> String {
 
 /// Builds `<bundled>/VXT Emulator.component` from the CLAP bundle's binary and ad-hoc signs it.
 fn write_component(bundled: &Path, version: &str) -> std::io::Result<()> {
-    let binary = std::fs::read(bundled.join(format!("{NAME}.clap/Contents/MacOS/{NAME}")))?;
+    let source = bundled.join(format!("{NAME}.clap/Contents/MacOS/{NAME}"));
+    let binary = std::fs::read(&source).map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            format!("cannot read '{}': {e}; run the bundle step first to create the CLAP bundle", source.display()),
+        )
+    })?;
     let packed = au_version(version)
         .ok_or_else(|| std::io::Error::other(format!("version '{version}' is not major.minor.patch")))?;
     let bundle = bundled.join(format!("{NAME}.component"));
@@ -167,7 +174,29 @@ mod tests {
     fn write_component_needs_the_clap_bundle() {
         let dir = std::env::temp_dir().join(format!("vxt-au-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        assert!(write_component(&dir, "0.1.3").is_err());
+        let err = write_component(&dir, "0.1.3").unwrap_err();
+        assert!(err.to_string().contains("VXT Emulator.clap"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_component_lays_out_the_bundle() {
+        let dir = std::env::temp_dir().join(format!("vxt-au-layout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let macos = dir.join("VXT Emulator.clap/Contents/MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        std::fs::write(macos.join("VXT Emulator"), b"fake binary").unwrap();
+        write_component(&dir, "0.1.3").unwrap();
+        let contents = dir.join("VXT Emulator.component/Contents");
+        let exe = contents.join("MacOS/VXT Emulator");
+        assert_eq!(std::fs::read(&exe).unwrap(), b"fake binary");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_ne!(std::fs::metadata(&exe).unwrap().permissions().mode() & 0o111, 0);
+        }
+        assert_eq!(std::fs::read_to_string(contents.join("PkgInfo")).unwrap(), "BNDL????");
+        assert!(std::fs::read_to_string(contents.join("Info.plist")).unwrap().contains("<string>0.1.3</string>"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
