@@ -423,6 +423,9 @@ fn main() {
             let mut first_note_at: Option<f64> = None;
             let mut underrun_after_note: u64 = 0;
             let mut worst_block = Duration::ZERO;
+            // Lowest ring fill seen right after a callback, per second and over the run.
+            let mut min_fill = usize::MAX;
+            let mut min_fill_run = usize::MAX;
             let mut last_cb: Option<Instant> = None;
             let mut jitter_max = Duration::ZERO;
             let end_frames = (secs * rate) as u64;
@@ -444,7 +447,8 @@ fn main() {
                 while next_ev < events.len() && events[next_ev].at < block_end {
                     let e = &events[next_ev];
                     let offset = ((e.at - t_host).max(0.0) * ENGINE_RATE) as u64;
-                    let at = audio.consumed() + offset;
+                    // The plugin's stamp: the machine runs `target_fill` frames ahead of the audio side.
+                    let at = audio.consumed() + offset + audio.target_fill() as u64;
                     let _queued = audio.send_midi(at, &e.bytes[..e.len]);
                     if first_note_at.is_none() && e.bytes[0] & 0xF0 == 0x90 {
                         first_note_at = Some(e.at);
@@ -459,6 +463,10 @@ fn main() {
                     }
                 }
                 let spent = cb_start.elapsed();
+                if sec_no > 0 {
+                    min_fill = min_fill.min(audio.available());
+                    min_fill_run = min_fill_run.min(audio.available());
+                }
                 worst_block = worst_block.max(spent);
                 recorded.extend_from_slice(&out_block);
                 analyse(&out_block, &mut prev, &mut run, &mut sec);
@@ -481,7 +489,7 @@ fn main() {
                         }
                     }
                     eprintln!(
-                        "t={:4.0}s underrun {:6} fill {:6} ({:5.0} ms) speed {:5.2}x busy {:4.0}% interp {:4.1}% skip {:4.1}% jit-compiled +{:4} produced {:6} peak {:.3} jumps {:4} maxjump {:.3} dropouts {:3} ({:5} fr) cb-max {:5.2} ms cb-gap-max {:5.1} ms",
+                        "t={:4.0}s underrun {:6} fill {:6} ({:5.0} ms) speed {:5.2}x busy {:4.0}% interp {:4.1}% skip {:4.1}% jit-compiled +{:4} produced {:6} peak {:.3} jumps {:4} maxjump {:.3} dropouts {:3} ({:5} fr) cb-max {:5.2} ms cb-gap-max {:5.1} ms fill-min {:5} ({:4.0} ms)",
                         sec_no as f64,
                         uf,
                         audio.available(),
@@ -503,15 +511,23 @@ fn main() {
                         sec.dropout_frames,
                         worst_block.as_secs_f64() * 1e3,
                         jitter_max.as_secs_f64() * 1e3,
+                        min_fill,
+                        min_fill as f64 * 1000.0 / ENGINE_RATE,
                     );
                     last_stats = stats;
                     last_wall = Instant::now();
                     sec = Second::default();
                     worst_block = Duration::ZERO;
+                    min_fill = usize::MAX;
                     jitter_max = Duration::ZERO;
                 }
             }
             let final_stats = engine.stats();
+            eprintln!(
+                "lowest ring fill after a callback: {min_fill_run} frames ({:.1} ms), target {}",
+                min_fill_run as f64 * 1000.0 / ENGINE_RATE,
+                audio.target_fill()
+            );
             (recorded, underrun_after_note, first_note_at, final_stats, engine)
         })
         .expect("audio thread");

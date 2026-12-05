@@ -34,8 +34,9 @@ pub struct Options {
     pub boot_cycles: u64,
     /// Audio interrupt period in CPU cycles (`--irl 13:P --dma-latency P`).
     pub audio_period: u64,
-    /// Stereo frames (44.1 kHz) the worker keeps queued ahead of the audio side. This is the steady
-    /// latency: 4096 frames is about 93 ms, enough for the worker's usual 50-120 ms stalls.
+    /// Stereo frames (44.1 kHz) the worker keeps queued ahead of the audio side at the start. This
+    /// is the steady latency: 4096 frames is about 93 ms. The host can change it while the engine
+    /// runs (`AudioPort::set_target_fill`).
     pub target_fill_frames: usize,
     /// Frames the worker must queue before the audio side starts, so a cold JIT or a slow chunk
     /// does not reach the host as silence. The worker holds up to this much after the start.
@@ -245,7 +246,7 @@ impl Engine {
     /// Fails only if the thread cannot be spawned.
     pub fn start(config: Config) -> io::Result<EngineHandle> {
         let pixels = config.framebuffer.pixels();
-        let shared = Arc::new(Shared::new(pixels));
+        let shared = Arc::new(Shared::new(pixels, config.options.target_fill_frames));
         let stop = Arc::new(AtomicBool::new(false));
         let target = config.options.target_fill_frames;
         let bound = (config.options.chunk_cycles * machine::dsp::SAMPLE_RATE / machine::dsp::CPU_HZ) as usize
@@ -332,7 +333,7 @@ impl EngineHandle {
     /// A handle that can request state without borrowing the engine, for use on other threads.
     #[must_use]
     pub fn state_requester(&self) -> StateRequester {
-        StateRequester::new(self.state.clone())
+        StateRequester::new(self.state.clone(), Arc::clone(&self.shared))
     }
 
     /// Whether the saved state given in [`Config::restore`] was used, or why it was not.

@@ -1,6 +1,6 @@
 //! State shared between the worker thread, the audio side and the handle.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::Status;
@@ -85,13 +85,23 @@ pub(crate) struct Shared {
     pub card_names: Mutex<Option<PatchNames>>,
     /// Messages waiting in the worker's `SysEx` outbox, as of the worker's last update (Release).
     pub sysex_queued: AtomicU64,
+    /// Fill (engine frames) the host asks the worker to keep queued. The worker reads it every
+    /// iteration, so a change applies without restarting the machine.
+    pub fill_setting: AtomicUsize,
+    /// Fill the worker is keeping now: the setting, or more while it rides out underruns. MIDI is
+    /// stamped this far ahead, because that is how far the machine runs ahead of the audio side.
+    pub fill_live: AtomicUsize,
+    /// The buffer the worker encodes a state payload into: filled once before the engine reports
+    /// ready (so its pages are resident), and handed back after every request. Kept here, not in
+    /// a requester, because the plugin makes a new requester for each save.
+    pub state_buffer: Mutex<Option<Vec<u8>>>,
     /// Messages handed to `send_midi_raw` that the worker has not yet taken off its channel. Counted
     /// before the send, so it covers messages the worker has not reached yet.
     pub pending_in: AtomicU64,
 }
 
 impl Shared {
-    pub fn new(pixels: usize) -> Self {
+    pub fn new(pixels: usize, fill: usize) -> Self {
         Self {
             status: Mutex::new(Status::Starting),
             underrun_calls: AtomicU64::new(0),
@@ -123,6 +133,9 @@ impl Shared {
             card_names: Mutex::new(None),
             sysex_queued: AtomicU64::new(0),
             pending_in: AtomicU64::new(0),
+            fill_setting: AtomicUsize::new(fill),
+            fill_live: AtomicUsize::new(fill),
+            state_buffer: Mutex::new(None),
         }
     }
 
