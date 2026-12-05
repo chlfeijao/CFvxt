@@ -1106,6 +1106,7 @@ pub(crate) mod tests {
             package_path: std::sync::Mutex::new(String::new()),
             backlight: std::sync::Mutex::new(String::new()),
             skin: std::sync::Mutex::new("lcd".into()),
+            daw_sync: std::sync::Mutex::new(String::new()),
             card: crate::state::CardField::new(std::sync::Arc::clone(&hub)),
             editor_state: nih_plug_egui::EguiState::from_size(crate::panels::xt::XT_SIZE.0, crate::panels::xt::XT_SIZE.1),
             machine_state: crate::state::MachineState::new(std::sync::Arc::clone(&hub)),

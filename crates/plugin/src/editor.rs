@@ -1057,6 +1057,17 @@ fn setup_contents(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
         });
         ui.add_space(10.0);
 
+        row(ui, "DAW SYNC", |ui| {
+            let on = daw_sync_on(&state.params);
+            let labels = ["ON".to_owned(), "OFF".to_owned()];
+            if let Some(i) = segment_row(ui, "daw_sync", &labels, usize::from(!on))
+                && let Ok(mut saved) = state.params.daw_sync.lock()
+            {
+                (if i == 0 { "on" } else { "off" }).clone_into(&mut saved);
+            }
+        });
+        ui.add_space(10.0);
+
         update_section(ui);
         rule(ui);
 
@@ -1064,6 +1075,11 @@ fn setup_contents(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
         rule(ui);
         adc_section(ui, state);
     });
+}
+
+/// Whether DAW SYNC is on: the saved setting, on unless it says `off`.
+fn daw_sync_on(params: &VxtParams) -> bool {
+    params.daw_sync.lock().map_or(true, |name| name.as_str() != "off")
 }
 
 /// The BANK popover: BANK down and up, and NUM 1 to 10 (the palette keys).
@@ -1323,6 +1339,7 @@ mod tests {
             package_path: std::sync::Mutex::new(String::new()),
             backlight: std::sync::Mutex::new(String::new()),
             skin: std::sync::Mutex::new(String::new()),
+            daw_sync: std::sync::Mutex::new(String::new()),
             card: crate::state::CardField::new(Arc::clone(&hub)),
             editor_state: nih_plug_egui::EguiState::from_size(crate::EDITOR_SIZE.0, crate::EDITOR_SIZE.1),
             machine_state: crate::state::MachineState::new(Arc::clone(&hub)),
@@ -1362,6 +1379,7 @@ mod tests {
             package_path: std::sync::Mutex::new(String::new()),
             backlight: std::sync::Mutex::new(String::new()),
             skin: std::sync::Mutex::new(String::new()),
+            daw_sync: std::sync::Mutex::new(String::new()),
             card: crate::state::CardField::new(Arc::clone(&hub)),
             editor_state: nih_plug_egui::EguiState::from_size(size.0, size.1),
             machine_state: crate::state::MachineState::new(Arc::clone(&hub)),
@@ -1438,6 +1456,7 @@ mod tests {
             package_path: std::sync::Mutex::new(String::new()),
             backlight: std::sync::Mutex::new("green".into()),
             skin: std::sync::Mutex::new("lcd".into()),
+            daw_sync: std::sync::Mutex::new(String::new()),
             card,
             editor_state: nih_plug_egui::EguiState::from_size(crate::EDITOR_SIZE.0, crate::EDITOR_SIZE.1),
             machine_state: crate::state::MachineState::new(Arc::clone(&hub)),
