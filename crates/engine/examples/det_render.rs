@@ -150,6 +150,7 @@ fn main() {
     let mut wav_data: Vec<[i32; 2]> = Vec::new();
     let mut next_report = 10.0;
     let t0 = Instant::now();
+    let mut busy = std::time::Duration::ZERO;
     while m.cycles < end {
         while let Some((at, bytes)) = events.get(next) {
             if origin + secs(*at) > m.cycles {
@@ -160,7 +161,9 @@ fn main() {
         }
         let event_at = events.get(next).map_or(end, |(at, _)| origin + secs(*at));
         let target = event_at.min(m.cycles + opts.chunk_cycles).min(end).max(m.cycles + 1);
+        let b0 = Instant::now();
         m.run_cycles(target);
+        busy += b0.elapsed();
         for [l, r] in m.board.dsp.take_capture() {
             sha.update(l.to_le_bytes());
             sha.update(r.to_le_bytes());
@@ -196,6 +199,17 @@ fn main() {
     println!("FINAL frames={frames} cycles={} steps={} sha256={hex}", m.cycles - origin, m.steps);
     println!("jit {j:?}");
     println!("wall {:.1} s for {total} s emulated", t0.elapsed().as_secs_f64());
+    // The emulation thread's busy share and speed factor (emulated time per busy time), and the
+    // compile threads' time inside the code generator, as a share of a core over the run.
+    println!(
+        "emu busy {:.1} s ({:.1} %), speed factor {:.2}; compile {:.1} s ({:.1} % of a core), {:.0} blocks/min",
+        busy.as_secs_f64(),
+        100.0 * busy.as_secs_f64() / t0.elapsed().as_secs_f64(),
+        total / busy.as_secs_f64(),
+        j.compile_nanos as f64 / 1e9,
+        100.0 * j.compile_nanos as f64 / 1e9 / t0.elapsed().as_secs_f64(),
+        j.compiled as f64 * 60.0 / t0.elapsed().as_secs_f64()
+    );
     if let Some(path) = wav {
         let mut f = std::io::BufWriter::new(std::fs::File::create(path).expect("wav"));
         for [l, r] in wav_data {
