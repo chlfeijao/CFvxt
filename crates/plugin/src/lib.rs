@@ -9,6 +9,7 @@
 //! the engine's ring and converts them to the host rate. Boot, snapshot load and resampler
 //! construction happen in `initialize` or on the editor's thread.
 
+mod buffer;
 mod config;
 pub mod editor;
 mod controller;
@@ -31,7 +32,7 @@ use std::sync::{Arc, Mutex};
 use nih_plug::prelude::*;
 use nih_plug_egui::{create_egui_editor, EguiState};
 use vxt_engine::controllers::Controller;
-use vxt_engine::{AudioPort, CardMode, HostResampler, InputResampler, Options, ENGINE_RATE};
+use vxt_engine::{AudioPort, CardMode, HostResampler, InputResampler, ENGINE_RATE};
 
 use crate::hub::Hub;
 use crate::mute::OutputMute;
@@ -104,6 +105,8 @@ pub struct VxtEmulator {
     scratch: Vec<[f32; 2]>,
     in_scratch: Vec<[f32; 2]>,
     sample_rate: f64,
+    /// The fill (engine frames) last reported to the host as latency.
+    reported_fill: usize,
     /// Mutes the output with click-free ramps while the editor writes a random patch (see `mute`).
     mute: OutputMute,
     /// Audio-callback timing, logged to `perf.log` (see `perf`).
@@ -142,6 +145,9 @@ pub struct VxtParams {
     /// Visual skin: `hd` (default: the graphite face with the native editor) or `lcd` (the hardware-copy panel around the original 320×240 LCD).
     #[persist = "skin"]
     pub skin: Mutex<String>,
+    /// Latency: `normal` (default), `low` or `lowest`. See `buffer`.
+    #[persist = "buffer"]
+    pub buffer: buffer::BufferField,
     /// Active V-Card OS: `vsynth` (default, V-Synth 2.0), `vc1` (D-50), or `vc2` (Vocal Designer).
     #[persist = "card"]
     pub card: state::CardField,
@@ -181,6 +187,7 @@ impl Default for VxtEmulator {
                 package_path: Mutex::new(String::new()),
                 backlight: Mutex::new(String::new()),
                 skin: Mutex::new(String::new()),
+                buffer: buffer::BufferField::new(Arc::clone(&hub)),
                 card: state::CardField::new(Arc::clone(&hub)),
                 editor_state: {
                     let (width, height) = default_editor_size(SkinMode::Hd);
@@ -198,6 +205,7 @@ impl Default for VxtEmulator {
             scratch: Vec::new(),
             in_scratch: Vec::new(),
             sample_rate: ENGINE_RATE,
+            reported_fill: 0,
             mute: OutputMute::new(ENGINE_RATE as f32),
         }
     }
@@ -316,16 +324,12 @@ impl Plugin for VxtEmulator {
                 }
             }
         };
+        self.hub.set_fill_floor(buffer::floor_frames(max_block, self.sample_rate));
         self.start_engine();
         self.hub.start_refresher();
         self.perf.start_logger();
         // Latency: the frames the engine keeps queued ahead of the audio side, plus the converter.
-        let fill = Options::default().target_fill_frames;
-        let fill_host = (fill as f64 * self.sample_rate / ENGINE_RATE).round() as usize;
-        let delay = self.resampler.as_ref().map_or(0, HostResampler::delay_frames);
-        let latency = fill_host + delay;
-        self.hub.set_latency_ms((latency as f64 * 1000.0 / self.sample_rate) as f32);
-        context.set_latency_samples(latency as u32);
+        self.report_latency(self.hub.fill_frames(), |samples| context.set_latency_samples(samples));
         true
     }
 
@@ -348,6 +352,7 @@ impl Plugin for VxtEmulator {
             self.relay.new_port();
         }
 
+        self.apply_buffer(context);
         let t_exchange = t0.elapsed();
         // PANIC from the editor releases every note before this block's events are queued.
         if self.hub.take_all_notes_off() {

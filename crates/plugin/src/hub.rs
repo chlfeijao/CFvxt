@@ -88,6 +88,8 @@ pub struct Hub {
     generation: AtomicU64,
     /// Latency reported to the host, in milliseconds, as `f32` bits.
     latency_ms: AtomicU32,
+    /// The BUFFER choice and the host block's floor under it (see `buffer`).
+    buffer: crate::buffer::Setting,
     /// Set by the editor's PANIC key; the audio thread sends all-notes-off and clears it.
     all_notes_off: AtomicBool,
     /// The saved state: the newest delta, the one waiting for the next start, the refresher's
@@ -124,6 +126,7 @@ impl Hub {
             hd_wanted: AtomicBool::new(true),
             generation: AtomicU64::new(0),
             latency_ms: AtomicU32::new(0),
+            buffer: crate::buffer::Setting::new(),
             all_notes_off: AtomicBool::new(false),
             saved: {
                 // Start the saved state's clock here, not on the audio thread's first MIDI message.
@@ -216,7 +219,7 @@ impl Hub {
 
         let pending = self.saved.take_pending();
         let restore = if discard_pending_restore { None } else { pending };
-        match Self::start(package, card, restore) {
+        match Self::start(package, card, restore, self.fill_frames()) {
             Ok(mut handle) => {
                 handle.set_framebuffer_enabled(self.framebuffer_wanted.load(Ordering::Relaxed));
                 handle.set_hd_enabled(self.hd_wanted.load(Ordering::Relaxed));
@@ -299,9 +302,10 @@ impl Hub {
         self.parked.load(Ordering::Acquire)
     }
 
-    fn start(package: &Path, card: CardMode, restore: Option<Vec<u8>>) -> Result<EngineHandle, String> {
+    fn start(package: &Path, card: CardMode, restore: Option<Vec<u8>>, fill: usize) -> Result<EngineHandle, String> {
         let cache = config::cache_dir().ok_or("no application support folder for the snapshot cache")?;
-        let config = Config { card, options: Options::default(), restore, ..Config::new(package, cache) };
+        let options = Options { target_fill_frames: fill, ..Options::default() };
+        let config = Config { card, options, restore, ..Config::new(package, cache) };
         Engine::start(config).map_err(|e| format!("could not start the engine thread: {e}"))
     }
 
@@ -516,6 +520,25 @@ impl Hub {
         self.generation.load(Ordering::Relaxed)
     }
 
+    /// The BUFFER choice (see `buffer`). Applied to the engine by the next audio block.
+    pub fn set_buffer(&self, buffer: crate::buffer::Buffer) {
+        self.buffer.set_buffer(buffer);
+    }
+
+    pub fn buffer(&self) -> crate::buffer::Buffer {
+        self.buffer.buffer()
+    }
+
+    /// Record the host's block size as a floor under the BUFFER choice (see `buffer::floor_frames`).
+    pub fn set_fill_floor(&self, frames: usize) {
+        self.buffer.set_floor(frames);
+    }
+
+    /// Engine frames the engine should keep queued: the choice, not below the floor.
+    pub fn fill_frames(&self) -> usize {
+        self.buffer.fill_frames()
+    }
+
     pub fn set_latency_ms(&self, ms: f32) {
         self.latency_ms.store(ms.to_bits(), Ordering::Relaxed);
     }
@@ -635,6 +658,7 @@ mod tests {
             package_path: Mutex::new(String::new()),
             backlight: Mutex::new(String::new()),
             skin: Mutex::new(String::new()),
+            buffer: crate::buffer::BufferField::new(Arc::clone(hub)),
             card: crate::state::CardField::new(Arc::clone(hub)),
             editor_state: nih_plug_egui::EguiState::from_size(crate::EDITOR_SIZE.0, crate::EDITOR_SIZE.1),
             machine_state: crate::state::MachineState::new(Arc::clone(hub)),
