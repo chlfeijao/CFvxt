@@ -722,6 +722,37 @@ fn async_drop_with_queued_requests_joins_the_worker() {
     drop(jit);
 }
 
+/// Stepping on through the middle of a live block (what the host does after an event boundary
+/// stops a run) does not compile the rest of that block again, but entries that come from compiled
+/// runs still count in full.
+#[test]
+fn lookups_inside_a_live_block_after_interpreted_steps_do_not_compile_a_tail() {
+    let mut bus = TestBus::new();
+    bus.load(0x0001_0000, &[NOP, NOP, NOP, NOP, NOP, 0x000B, NOP]);
+    let mut host = TestHost { bus, advances: Vec::new() };
+    let mut jit = Jit::new().expect("cranelift host");
+    jit.set_hot_after(2);
+    let mut cpu = Cpu::new();
+    cpu.set_sr(sr::MD);
+    let key = Key::of_cpu(&cpu);
+    assert!(jit.lookup(&mut host.bus, 0x0001_0000, key).is_none(), "first lookup is cold");
+    let head = jit.lookup(&mut host.bus, 0x0001_0000, key).expect("second lookup compiles");
+    for _ in 0..200 {
+        for pc in [0x0001_0004, 0x0001_0006, 0x0001_0008] {
+            assert!(jit.lookup(&mut host.bus, pc, key).is_none());
+        }
+    }
+    assert_eq!(jit.stats.compiled, 1, "no tail from interpreted continuation");
+    for round in 0..2 {
+        cpu.pc = 0x0001_0000;
+        let chain = Chain { cycle_limit: u64::MAX, step_limit: 100 };
+        jit.run(head, &mut cpu, &mut host, Start { cycles: 0, steps: 0 }, chain);
+        let tail = jit.lookup(&mut host.bus, 0x0001_0004, key);
+        assert_eq!(tail.is_some(), round == 1, "entries after compiled runs count in full");
+    }
+    assert_eq!(jit.stats.compiled, 2);
+}
+
 #[test]
 fn delayed_slot_fpscr_change_does_not_chain_under_old_key() {
     // fadd; bra back to it with `lds r0,fpscr` in the slot. r0 sets PR, which the next

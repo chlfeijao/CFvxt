@@ -174,6 +174,16 @@ pub struct Stats {
 const DIRECT_SLOTS: usize = 4096;
 /// Live blocks before the cache is flushed.
 const MAX_LIVE: usize = 1 << 16;
+/// What a lookup counts toward `hot_after * ENTRY_WEIGHT` when it enters code by a branch, a chain
+/// or a return (a compiled run has finished since the previous lookup). A lookup at a PC inside a
+/// live block that follows interpreted steps counts 1 instead. That is the host interpreting on
+/// from the middle of a block that an event boundary or a step limit stopped: the next steps are
+/// looked up one by one, at a different place each time, and each PC reached that way used to be
+/// compiled as its own block, a copy of the rest of a block that already exists. Measured: those
+/// tails were two thirds of all compiles, every instruction was compiled 6 to 7 times, and they
+/// run only after such a stop. Interpreting the rest of the block costs a few steps per stop; a tail
+/// that the stops land on thousands of times still gets compiled.
+const ENTRY_WEIGHT: u32 = 1024;
 /// Marks an empty direct-cache slot.
 const EMPTY: u32 = u32::MAX;
 /// Chain attempts into a block before it is turned into a region (0 turns regions off, the default:
@@ -265,6 +275,12 @@ pub struct Jit {
     /// reached inside a pending block is interpreted, not requested: the interpreter runs the
     /// block's steps, and only the block's successors are looked up (as a chain would).
     covered: HashMap<u32, u32>,
+    /// Step PCs of the live blocks other than each block's entry, with the number of blocks that
+    /// hold each. A lookup at one of these PCs right after interpreted steps is a block being
+    /// interpreted from the middle (see [`ENTRY_WEIGHT`]).
+    interior: HashMap<u32, u32>,
+    /// A compiled run has finished since the last lookup (see [`ENTRY_WEIGHT`]).
+    ran: bool,
     /// Compile threads for async mode (`SH4_JIT_WORKERS`, default 2).
     workers: usize,
     /// Counters.
@@ -324,6 +340,8 @@ impl Jit {
             next_req: 0,
             in_flight: 0,
             covered: HashMap::new(),
+            interior: HashMap::new(),
+            ran: false,
             workers: std::env::var("SH4_JIT_WORKERS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2),
             stats: Stats::default(),
         })
@@ -470,6 +488,7 @@ impl Jit {
     /// # Panics
     /// Never, unless the cache's own bookkeeping is broken (an indexed entry is not live).
     pub fn lookup<B: Bus>(&mut self, bus: &mut B, pc: u32, key: Key) -> Option<BlockId> {
+        let from_run = std::mem::take(&mut self.ran);
         if self.worker.is_some() {
             self.install_ready(bus);
         }
@@ -480,10 +499,10 @@ impl Jit {
         } else if let Some(id) = self.regions.get(&(pc, key)).or_else(|| self.index.get(&(pc, key))).copied() {
             id
         } else if self.worker.is_some() {
-            self.request_async(bus, pc, key);
+            self.request_async(bus, pc, key, from_run);
             return None;
         } else {
-            if !self.tier_up(pc, key) {
+            if !self.tier_up(pc, key, from_run) {
                 return None;
             }
             self.compile(bus, pc, key)?
@@ -510,15 +529,23 @@ impl Jit {
         Some(BlockId(id))
     }
 
-    /// Count a lookup of an entry that is not compiled. True once it has run `hot_after` times, so
+    /// How much a lookup at `pc` counts toward compiling an entry there (see [`ENTRY_WEIGHT`]).
+    /// `from_run`: a compiled run finished since the previous lookup.
+    fn entry_weight(&self, pc: u32, from_run: bool) -> u32 {
+        if !from_run && self.interior.contains_key(&pc) { 1 } else { ENTRY_WEIGHT }
+    }
+
+    /// Count a lookup of an entry that is not compiled. True once it has run `hot_after` times (a
+    /// lookup in the middle of an interpreted block counts for much less, see [`ENTRY_WEIGHT`]), so
     /// it should be compiled now; false while the host should interpret it.
-    fn tier_up(&mut self, pc: u32, key: Key) -> bool {
+    fn tier_up(&mut self, pc: u32, key: Key, from_run: bool) -> bool {
         if self.hot_after <= 1 {
             return true;
         }
+        let weight = self.entry_weight(pc, from_run);
         let seen = self.cold.entry((pc, key)).or_insert(0);
-        *seen += 1;
-        if *seen < self.hot_after {
+        *seen = seen.saturating_add(weight);
+        if *seen < self.hot_after.saturating_mul(ENTRY_WEIGHT) {
             return false;
         }
         self.cold.remove(&(pc, key));
@@ -527,12 +554,12 @@ impl Jit {
 
     /// Queue the compile of `(pc, key)` on the worker. Marks its pages as code pages at once, so a
     /// write to them is seen and cancels the request.
-    fn request_async<B: Bus>(&mut self, bus: &mut B, pc: u32, key: Key) {
+    fn request_async<B: Bus>(&mut self, bus: &mut B, pc: u32, key: Key, from_run: bool) {
         if self.pending.contains_key(&(pc, key)) || self.covered.contains_key(&pc) {
             self.stats.pending_lookups += 1;
             return;
         }
-        if self.failed.contains(&(pc, key)) || !self.tier_up(pc, key) {
+        if self.failed.contains(&(pc, key)) || !self.tier_up(pc, key, from_run) {
             return;
         }
         let steps = discover::discover_with_stops(bus, pc, key, &self.extra_stops);
@@ -672,6 +699,7 @@ impl Jit {
         if outcome.exit & runtime::EXIT_EXC != 0 {
             self.stats.exit_exception += 1;
         }
+        self.ran = true;
         let entry = self.entries[id.0 as usize].as_mut().expect("block id is live");
         entry.runs += 1;
         if outcome.exit == 0 {
@@ -744,6 +772,9 @@ impl Jit {
         }
         let info = BlockInfo { steps: head.steps.len() as u32, max_cycles: head.max_cycles };
         let steps: Vec<StepInfo> = region.units.iter().flat_map(|u| u.steps.iter().copied()).collect();
+        for st in steps.iter().skip(1) {
+            *self.interior.entry(st.pc).or_default() += 1;
+        }
         if self.loop_stops {
             for pc in codegen::loop_heads(&steps) {
                 set_stop(&mut self.base_stops, pc);
@@ -791,6 +822,14 @@ impl Jit {
             return;
         };
         let key = (entry.pc, entry.key);
+        for st in entry.steps.iter().skip(1) {
+            if let Some(n) = self.interior.get_mut(&st.pc) {
+                *n -= 1;
+                if *n == 0 {
+                    self.interior.remove(&st.pc);
+                }
+            }
+        }
         let map = if entry.region { &mut self.regions } else { &mut self.index };
         if map.get(&key) == Some(&id) {
             map.remove(&key);
@@ -835,6 +874,7 @@ impl Jit {
         self.by_page.clear();
         self.pending.clear();
         self.covered.clear();
+        self.interior.clear();
         self.failed.clear();
         self.direct.fill(Direct { pc: 0, key: Key(0), id: EMPTY });
         self.links.fill(Link::default());

@@ -274,6 +274,17 @@ and `poc --jit` keeps the synchronous path.
 * **Covered PCs.** While a request is pending, the PCs of its steps are *covered*: a lookup at one
   of them is answered "interpret" without a new request. Without this, every interpreted step
   requested a block at its own PC, which is 2–3× the compiles the synchronous path makes.
+* **Entries inside live blocks.** A lookup at a PC that is a step of a live block (not its entry),
+  made right after interpreted steps (no compiled run finished since the previous lookup), counts
+  1 toward `hot_after * ENTRY_WEIGHT` (1024); every other lookup counts `ENTRY_WEIGHT`, so `hot_after`
+  of them compile an entry as before. This is the host interpreting on from the middle of a block
+  that an event boundary or a step limit stopped (the budget check in `next_block` returns "interpret"
+  when the block's worst case would reach the next device event): each following step is looked up
+  in turn, and each PC reached that way used to be compiled as a block of its own, a copy of the
+  rest of a block that was already compiled. The interpreter finishes the block's remaining steps
+  (a few steps per stop, 64 at most); a tail that stops land on thousands of times is still compiled.
+  Exactness does not depend on it: it only changes when an entry is compiled. It is not applied
+  when `hot_after` is 1 (the warm-up).
 * **Regions** are not formed in this mode (`region_hot` has no effect while the worker is on).
   Region formation runs on the calling thread, and the point of this mode is to keep compiles off it.
 * **Warm-up.** `engine::warm::precompile` calls `lookup` for every entry point of the warm list.
@@ -314,6 +325,31 @@ cache the first start takes 48.5 s (boot, and the unpaced session on the fork th
 points); the synchronous mode was not timed without the cache. The earlier build (one worker, no
 covered PCs) is the row with the cold-start underruns; the two changes that fixed them, the second
 worker and the covered PCs, went in together, so their separate effect is not measured.
+
+### Recompilation (measured)
+
+`det_render --pace --warm` (`crates/engine/examples/det_render.rs`) renders a fixed MIDI script (a
+patch change every 12 s through 14 patches, among them 40 and 360, 16th notes, a chord, pitch bend
+and mod wheel) offline and prints a running SHA-256 of the audio; `--pace` keeps emulated time on the
+wall clock and `--warm` queues the engine's warm list, so the compile load looks like a live session.
+Where the compiles of a 300 s run came from (counted when a block was requested, with temporary
+counters in the JIT, since removed):
+
+| cause | blocks | share |
+|---|---|---|
+| entry never seen, PC never part of a block | 9 961 | 30.1 % |
+| entry in the middle of a live block (22 028 of 23 102 right after interpreted steps) | 23 102 | 69.9 % |
+| same entry compiled again after a code-page write, flush or flash write | 0 | 0 % |
+| same PC compiled under a second key | 0 | 0 % |
+
+No store or DMA hit a code page in the run (14 patches, program changes and notes), the cache never
+reached `MAX_LIVE` (33 063 live blocks), and every PC had one key. Each instruction was compiled 7.4
+times on average (536 k steps compiled over 72 k distinct step PCs). With the tails counted as above
+the same 300 s run compiles 14 970 blocks instead of 33 030 (6 606 to 2 994 a minute), the compile
+threads' share of a core falls from 10.6 % to 4.4 % (the first 150 s: 18.5 % to 7.7 %), and the audio
+hash is the same. The emulation thread's speed factor (emulated time per busy time) is unchanged
+within the spread between runs (1.95 before and 1.89 after over 300 s; three runs of the old build
+over 150 s gave 1.78, 1.83 and 1.96), and the interpreter runs 3 % more steps (128.3 M to 131.8 M).
 
 Engine JIT counters per run are in `crates/engine` (`Status`); the compile workers' share of CPU was
 not measured separately.
