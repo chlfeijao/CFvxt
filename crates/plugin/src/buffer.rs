@@ -17,6 +17,9 @@ use crate::VxtEmulator;
 /// margin for the worker's chunk: the fill never goes below one host block plus these.
 const PULL_FRAMES: usize = 256;
 const CHUNK_MARGIN: usize = 64;
+/// Host block assumed before the first one arrives. The host's `max_buffer_size` is only an upper
+/// bound (often 4096 or 8192 while the real blocks are 128), so the floor follows the blocks seen.
+pub const FIRST_BLOCK_GUESS: usize = 512;
 
 /// A latency choice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -229,8 +232,18 @@ impl VxtEmulator {
         self.reported_fill = fill;
     }
 
-    /// Audio thread, once per block: pass a changed BUFFER setting to the engine and the host.
-    pub(crate) fn apply_buffer(&mut self, context: &mut impl ProcessContext<Self>) {
+    /// Raise the BUFFER floor when `block` is larger than any block seen since `initialize`.
+    fn note_block(&mut self, block: usize) {
+        if block > self.largest_block {
+            self.largest_block = block;
+            self.hub.set_fill_floor(floor_frames(block.max(FIRST_BLOCK_GUESS), self.sample_rate));
+        }
+    }
+
+    /// Audio thread, once per block of `block` frames: raise the floor when the host sends a larger
+    /// block than before, and pass a changed BUFFER setting to the engine and the host.
+    pub(crate) fn apply_buffer(&mut self, block: usize, context: &mut impl ProcessContext<Self>) {
+        self.note_block(block);
         let want = self.hub.fill_frames();
         if let Some(port) = self.audio.as_ref()
             && port.fill_setting() != want
@@ -288,6 +301,22 @@ mod tests {
             Buffer::DEFAULT,
             "an unknown name falls back to the default"
         );
+    }
+
+    /// A host that announces 8192-frame blocks but sends 128 keeps the chosen BUFFER; one that
+    /// really sends 8192 lifts it.
+    #[test]
+    fn the_floor_follows_the_blocks_the_host_sends_not_its_maximum() {
+        let mut plugin = VxtEmulator::default();
+        plugin.sample_rate = 48_000.0;
+        plugin.hub.set_buffer(Buffer::Low);
+        plugin.hub.set_fill_floor(floor_frames(8192_usize.min(FIRST_BLOCK_GUESS), 48_000.0));
+        plugin.note_block(128);
+        assert_eq!(plugin.hub.fill_frames(), Buffer::Low.frames());
+        plugin.note_block(8192);
+        assert_eq!(plugin.hub.fill_frames(), floor_frames(8192, 48_000.0));
+        plugin.note_block(128);
+        assert_eq!(plugin.hub.fill_frames(), floor_frames(8192, 48_000.0), "the floor does not drop back");
     }
 
     #[test]

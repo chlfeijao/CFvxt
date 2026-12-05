@@ -119,6 +119,8 @@ pub struct VxtEmulator {
     sample_rate: f64,
     /// The fill (engine frames) last reported to the host as latency.
     reported_fill: usize,
+    /// The largest block the host has sent since `initialize`; the BUFFER floor follows it.
+    largest_block: usize,
     /// Mutes the output with click-free ramps while the editor writes a random patch (see `mute`).
     mute: OutputMute,
     /// Audio-callback timing, logged to `perf.log` (see `perf`).
@@ -225,6 +227,7 @@ impl Default for VxtEmulator {
             in_scratch: Vec::new(),
             sample_rate: ENGINE_RATE,
             reported_fill: 0,
+            largest_block: 0,
             mute: OutputMute::new(ENGINE_RATE as f32),
         }
     }
@@ -379,7 +382,10 @@ impl Plugin for VxtEmulator {
                 }
             }
         };
-        self.hub.set_fill_floor(buffer::floor_frames(max_block, self.sample_rate));
+        // The floor starts from a typical block, not the host's upper bound, and rises in `process`
+        // if a larger block arrives (see `apply_buffer`).
+        self.largest_block = 0;
+        self.hub.set_fill_floor(buffer::floor_frames(max_block.min(buffer::FIRST_BLOCK_GUESS), self.sample_rate));
         self.start_engine();
         self.hub.start_refresher();
         self.perf.start_logger();
@@ -407,7 +413,7 @@ impl Plugin for VxtEmulator {
             self.relay.new_port();
         }
 
-        self.apply_buffer(context);
+        self.apply_buffer(buffer.samples(), context);
         let t_exchange = t0.elapsed();
         // PANIC from the editor releases every note before this block's events are queued.
         if self.hub.take_all_notes_off() {
