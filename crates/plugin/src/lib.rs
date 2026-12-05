@@ -478,6 +478,8 @@ impl Vst3Plugin for VxtEmulator {
 
 nih_export_clap!(VxtEmulator);
 nih_export_vst3!(VxtEmulator);
+#[cfg(target_os = "macos")]
+clap_wrapper::export_auv2!();
 
 #[cfg(test)]
 mod tests {
