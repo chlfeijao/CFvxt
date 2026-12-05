@@ -28,12 +28,12 @@ const ASPECT_TOLERANCE: f32 = 0.02;
 const GRIP: f32 = 16.0;
 
 /// The scale `skin` opens at, and the grip's double-click returns to: the HD screen at 125 %
-/// (800 x 600), the LCD skin's wide panel at 100 %.
+/// (800 x 600), the LCD skin's wide panel at two thirds (1040 x 381), so it fits beside a DAW.
 #[must_use]
 pub const fn default_scale(skin: SkinMode) -> f32 {
     match skin {
         SkinMode::Hd => 1.25,
-        SkinMode::Lcd => 1.0,
+        SkinMode::Lcd => 2.0 / 3.0,
     }
 }
 

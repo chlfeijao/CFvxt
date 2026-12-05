@@ -543,8 +543,11 @@ pub(crate) fn set_skin_mode(state: &mut State, mode: SkinMode) {
     if state.skin == mode {
         return;
     }
-    // The new skin opens at the scale the window has now.
-    let scale = crate::window_scale::current_scale(&state.params.editor_state, state.skin);
+    // The new skin keeps the zoom the window has against the old skin's default, so a window at
+    // its default opens the other skin at that skin's default (the two defaults differ).
+    let scale = crate::window_scale::current_scale(&state.params.editor_state, state.skin)
+        / crate::window_scale::default_scale(state.skin)
+        * crate::window_scale::default_scale(mode);
     state.skin = mode;
     if let Ok(mut saved) = state.params.skin.lock() {
         mode.name().clone_into(&mut saved);

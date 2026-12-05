@@ -575,7 +575,7 @@ mod tests {
     fn the_editor_size_follows_the_persisted_skin() {
         let params = VxtEmulator::default().params.clone();
         pin_editor_size(&params.editor_state, SkinMode::Lcd);
-        assert_eq!(params.editor_state.size(), panels::xt::XT_SIZE);
+        assert_eq!(params.editor_state.size(), default_editor_size(SkinMode::Lcd));
         pin_editor_size(&params.editor_state, SkinMode::Hd);
         assert_eq!(params.editor_state.size(), default_editor_size(SkinMode::Hd));
         assert_eq!(editor_size(SkinMode::Lcd), panels::xt::XT_SIZE);
@@ -593,11 +593,11 @@ mod tests {
         assert_eq!(params.editor_state.size(), scaled);
     }
 
-    /// The HD window opens at 125 %, 800 x 600.
+    /// The HD window opens at 125 %, 800 x 600; the LCD skin at two thirds of its panel's width.
     #[test]
     fn the_default_editor_size_is_the_screen_at_its_default_scale() {
         let params = VxtEmulator::default().params.clone();
         assert_eq!(params.editor_state.size(), (800, 600));
-        assert_eq!(default_editor_size(SkinMode::Lcd), panels::xt::XT_SIZE);
+        assert_eq!(default_editor_size(SkinMode::Lcd), (1040, 381));
     }
 }
