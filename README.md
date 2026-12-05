@@ -44,7 +44,8 @@ The LCD skin is the front panel, with the synth's own screen, for when you'd rat
 
 ## Good to know
 
-- Latency is about 93 ms plus the resampler. Fine for pads and textures; you'll feel it on fast parts.
+- Latency is set under SETUP → BUFFER: about 93 ms on NORMAL, 46 ms on LOW and 23 ms on LOWEST, plus the resampler. The lower settings can drop out on a busy machine; after a dropout the plugin adds a little margin by itself.
+- In Logic Pro and GarageBand, reload the plugin after changing BUFFER. The Audio Unit can't tell Logic about the new latency while it runs, so Logic keeps compensating for the old one until then.
 - The emulator has to run faster than real time, so an older machine may struggle.
 - macOS on Apple silicon is where this gets played and tested day to day. The Windows and Linux builds come straight from CI and have had much less use, so bug reports are welcome.
 - Once a day the plugin asks GitHub for the latest release, and a dot on the SETUP gear tells you when a newer one is out. That request is the only network traffic and sends nothing about you. Turn it off under SETUP → UPDATES.
@@ -62,7 +63,7 @@ cargo xtask bundle vxt-plugin --release    # target/bundled/VXT Emulator.{vst3,c
 
 On Linux you also need the usual X11, OpenGL, ALSA and JACK headers; the release workflow (`.github/workflows/release.yml`) lists them. [crates/plugin/README.md](crates/plugin/README.md) covers the plugin's internals, and [docs/jit.md](docs/jit.md) the CPU JIT.
 
-Releases happen by themselves. Bump `version` in `crates/plugin/Cargo.toml` and push to `main`: CI builds all three systems, tags `v<version>` and publishes the release. A push that doesn't change the version only runs the builds.
+Releases happen by themselves. Bump `version` in `crates/plugin/Cargo.toml` and push to `main`: CI builds all three systems, runs Apple's `auval` on the Audio Unit, tags `v<version>` and publishes the release. A push that doesn't change the version only runs the builds.
 
 ## License and credits
 

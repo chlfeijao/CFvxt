@@ -1,6 +1,6 @@
 # VXT Emulator (plugin)
 
-An instrument plugin (CLAP and VST3, plus a standalone for testing) that runs **your own** V-Synth XT
+An instrument plugin (CLAP and VST3, an Audio Unit on macOS, plus a standalone for testing) that runs **your own** V-Synth XT
 OS package in the emulator engine (`crates/engine`, crate `vxt-engine`) and plays its sound through
 the host. No Roland firmware, data or artwork is included in this repository or in the bundles.
 
@@ -75,10 +75,14 @@ useful to check start-up and logging only.
   play screen (about 46 to 51 s on the development machine) and writes the snapshot; later starts
   load it (about 0.3 s).
 - The plugin is silent until the engine has queued about one second of audio.
-- Latency reported to the host: about 93 ms (4096 frames at 44.1 kHz) plus the resampler's delay.
-  MIDI is applied at the engine's current position, so it is not sample-accurate within a host
-  buffer; it takes effect about one fill's worth of audio later than the note's position in the
-  buffer.
+- Latency reported to the host: the SETUP → BUFFER fill (4096, 2048 or 1024 frames at 44.1 kHz, so
+  about 93, 46 or 23 ms) plus the resampler's delay. The fill never goes below the largest block the
+  host has sent plus 320 frames. A change is reported from `process` with `set_latency_samples`. VST3
+  and CLAP hosts pick it up; the Audio Unit doesn't, because nih-plug asks for a restart while
+  processing and clap-wrapper's AUv2 wrapper ignores restart requests, so an AU host keeps the old
+  value until the plugin is reloaded.
+- MIDI is stamped one fill past the playback position, so a message keeps its offset within the host
+  buffer and sounds exactly the reported latency later.
 - The first note played in each process takes about 2 s to sound, while the emulated CPU JIT-compiles
   the code path that the note uses. This happens once per process. The JIT cache is not saved.
 - MIDI in: note on/off, poly and channel pressure, CC, pitch bend and program change, on channel 1 to 16.
