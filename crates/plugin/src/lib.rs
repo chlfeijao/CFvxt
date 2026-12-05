@@ -10,6 +10,7 @@
 //! construction happen in `initialize` or on the editor's thread.
 
 mod buffer;
+mod clock;
 mod config;
 pub mod editor;
 mod controller;
@@ -89,6 +90,12 @@ pub fn pin_editor_size(state: &Arc<EguiState>, skin: SkinMode) {
     }
 }
 
+/// Whether clock ticks keep going at the host tempo while the transport is stopped. With the XT on
+/// MIDI clock its arpeggio does not run without ticks (measured on the firmware), so a player using
+/// it live with the transport stopped needs them; they also keep tempo-synced effects on the host
+/// tempo.
+const FREE_RUN_CLOCK: bool = true;
+
 /// The plugin. The engine runs in a [`Hub`] shared with the editor; it is started in `initialize`
 /// and stopped when the plugin is dropped.
 pub struct VxtEmulator {
@@ -100,6 +107,11 @@ pub struct VxtEmulator {
     relay: midi::Relay,
     /// The last controller values sent to the engine, so each is sent only when it changes.
     controller_sender: controller::Sender,
+    /// MIDI clock from the host transport, while DAW SYNC is on.
+    clock: clock::ClockGen,
+    clock_block: clock::Block,
+    /// Whether DAW SYNC is on, as of the last block that could read the setting.
+    daw_sync: bool,
     resampler: Option<HostResampler>,
     in_resampler: Option<InputResampler>,
     scratch: Vec<[f32; 2]>,
@@ -148,6 +160,9 @@ pub struct VxtParams {
     /// Latency: `normal` (default), `low` or `lowest`. See `buffer`.
     #[persist = "buffer"]
     pub buffer: buffer::BufferField,
+    /// Follow the host's tempo and transport with MIDI clock: `on` (default, also when empty) or `off`.
+    #[persist = "daw-sync"]
+    pub daw_sync: Mutex<String>,
     /// Active V-Card OS: `vsynth` (default, V-Synth 2.0), `vc1` (D-50), or `vc2` (Vocal Designer).
     #[persist = "card"]
     pub card: state::CardField,
@@ -188,6 +203,7 @@ impl Default for VxtEmulator {
                 backlight: Mutex::new(String::new()),
                 skin: Mutex::new(String::new()),
                 buffer: buffer::BufferField::new(Arc::clone(&hub)),
+                daw_sync: Mutex::new(String::new()),
                 card: state::CardField::new(Arc::clone(&hub)),
                 editor_state: {
                     let (width, height) = default_editor_size(SkinMode::Hd);
@@ -199,6 +215,9 @@ impl Default for VxtEmulator {
             audio: None,
             relay: midi::Relay::new(),
             controller_sender: controller::Sender::default(),
+            clock: clock::ClockGen::new(FREE_RUN_CLOCK),
+            clock_block: clock::Block::default(),
+            daw_sync: true,
             perf: Arc::new(perf::Perf::default()),
             resampler: None,
             in_resampler: None,
@@ -212,6 +231,36 @@ impl Default for VxtEmulator {
 }
 
 impl VxtEmulator {
+    /// Work out this block's clock bytes from the host transport, and tell the engine whether the
+    /// XT should take its tempo from them. With DAW SYNC off, or a host that reports no tempo, the
+    /// XT keeps its own clock and a running receiver is stopped.
+    #[allow(clippy::cast_possible_truncation, reason = "a block is far below 2^32 frames")]
+    fn prepare_clock(&mut self, transport: &Transport, samples: usize) {
+        if let Ok(setting) = self.params.daw_sync.try_lock() {
+            self.daw_sync = setting.as_str() != "off";
+        }
+        let tempo = if self.daw_sync { transport.tempo } else { None };
+        let transport = clock::Transport { tempo, playing: transport.playing, pos_beats: transport.pos_beats() };
+        self.clock_block.clear();
+        self.clock.block(transport, samples as u32, self.sample_rate, &mut self.clock_block);
+        if let Some(a) = self.audio.as_ref() {
+            a.set_external_clock(tempo.is_some());
+        }
+    }
+
+    /// Queue the clock messages from index `from` on that are due at or before block frame `until`.
+    /// Returns the index of the first one left.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "offsets are non-negative frames")]
+    fn relay_clock(&mut self, from: usize, until: u32, to_engine: f64) -> usize {
+        let due = self.clock_block.as_slice();
+        let mut i = from;
+        while let Some(m) = due.get(i).filter(|m| m.offset <= until) {
+            self.relay.push((f64::from(m.offset) * to_engine) as u64, m.bytes, usize::from(m.len));
+            i += 1;
+        }
+        i
+    }
+
     /// The package path from the persisted state, or the environment or config file.
     fn start_engine(&self) {
         let skin = persisted_skin(&self.params);
@@ -276,6 +325,12 @@ impl Plugin for VxtEmulator {
             editor::update,
         )?;
         Some(Box::new(editor::Monitor::new(inner, Arc::clone(&self.hub), Arc::clone(&self.params))))
+    }
+
+    /// The host moved the transport without playing it (or restarted processing): the next playing
+    /// block starts the clock afresh instead of reading its position as a jump.
+    fn reset(&mut self) {
+        self.clock.reset();
     }
 
     /// The host has stopped processing: take the state now, off the audio thread, so the save that
@@ -363,9 +418,14 @@ impl Plugin for VxtEmulator {
         // MIDI: every event is queued in order, stamped with its offset in engine frames from the
         // start of this block. Nothing is dropped here: the relay keeps what the engine refuses.
         let to_engine = ENGINE_RATE / self.sample_rate;
+        self.prepare_clock(context.transport(), buffer.samples());
+        let mut clock_sent = 0;
         let mut events = 0u64;
         while let Some(event) = context.next_event() {
             events += 1;
+            // Clock bytes due at or before this event go first, so the two stay in time order. They
+            // are not state changes: no refresh is requested for them.
+            clock_sent = self.relay_clock(clock_sent, event.timing(), to_engine);
             if let Some((bytes, len)) = midi::encode(&event) {
                 let offset = (f64::from(event.timing()) * to_engine) as u64;
                 self.relay.push(offset, bytes, len);
@@ -375,6 +435,7 @@ impl Plugin for VxtEmulator {
                 self.hub.saved.note_midi(&bytes[..len]);
             }
         }
+        self.relay_clock(clock_sent, u32::MAX, to_engine);
         // The controller values follow the host's automation, as CCs after this block's MIDI. Only the
         // V-Synth OS has them assigned (`controllers_assigned`), so a card OS gets none, and a V-Synth OS
         // that starts again gets all five values once its assignments are back.

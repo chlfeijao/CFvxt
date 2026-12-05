@@ -506,11 +506,26 @@ fn play(
     let ext_keep = (opts.chunk_cycles * SAMPLE_RATE / CPU_HZ) as usize + EXT_INPUT_MARGIN_FRAMES;
     card.start(m);
     let mut os_watch = OsWatch::starting(crate::synth_state::is_vsynth_os_active(m), m.cycles);
+    // The clock source last queued for the V-Synth OS, once it has been.
+    let mut clock_sent: Option<bool> = None;
     while !stop.load(Ordering::Relaxed) {
+        let clock_external = shared.clock_external.load(Ordering::Relaxed);
         match os_watch.step(crate::synth_state::is_vsynth_os_active(m), m.cycles) {
             OsEdge::None => {}
-            OsEdge::Assign => card.assign_controllers(m, crate::controllers::setup_messages()),
-            OsEdge::Clear => card.clear_controllers(shared),
+            OsEdge::Assign => {
+                let mut setup = crate::controllers::setup_messages();
+                setup.push(crate::controllers::clock_source_message(clock_external));
+                card.assign_controllers(m, setup);
+                clock_sent = Some(clock_external);
+            }
+            OsEdge::Clear => {
+                card.clear_controllers(shared);
+                clock_sent = None;
+            }
+        }
+        if clock_sent.is_some_and(|sent| sent != clock_external) {
+            card.set_clock_source(m, clock_external);
+            clock_sent = Some(clock_external);
         }
         let hd_on = shared.hd_enabled.load(Ordering::Relaxed);
         if hd_on != synth_sync.was_hd {
@@ -674,6 +689,15 @@ impl CardSync {
             self.midi_raw(m, msg.clone());
         }
         self.keep = messages;
+    }
+
+    /// The host's clock source changed after the setup: queue the new setting. The setting still
+    /// waiting in `keep` for the old value is replaced, so a Program Change cannot revive it.
+    fn set_clock_source(&mut self, m: &mut Machine, external: bool) {
+        let msg = crate::controllers::clock_source_message(external);
+        self.keep.retain(|k| k.get(..10) != msg.get(..10));
+        self.keep.push(msg.clone());
+        self.midi_raw(m, msg);
     }
 
     /// The V-Synth OS went away: its System RAM is lost, so the assignments are no longer
@@ -1098,6 +1122,20 @@ mod tests {
         assert!(!card.outbox.contains(&[0xF0, 0x41, 0xF7]));
         card.clear_controllers(&shared);
         assert!(card.keep.is_empty());
+    }
+
+    #[test]
+    fn a_new_clock_source_replaces_the_one_kept_for_program_changes() {
+        let shared = Shared::new(0, 4096);
+        let mut card = CardSync::new(CardMode::VSynth);
+        card.keep = vec![crate::controllers::clock_source_message(false)];
+        card.keep.extend(setup_messages());
+        let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
+        card.set_clock_source(&mut m, true);
+        let clocks: Vec<&Vec<u8>> = card.keep.iter().filter(|k| k.get(6..10) == Some(&[0x02, 0x00, 0x00, 0x08][..])).collect();
+        assert_eq!(clocks, vec![&crate::controllers::clock_source_message(true)]);
+        card.drop_pending_sysex(&shared);
+        assert!(card.outbox.contains(&crate::controllers::clock_source_message(true)));
     }
 
     #[test]
