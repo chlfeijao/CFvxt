@@ -83,6 +83,12 @@ impl AudioPort {
         self.shared.controllers_assigned.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Choose the XT's clock source: MIDI clock (the caller sends `F8` ticks) when `external`, else
+    /// its own. Takes effect on the V-Synth OS only. Lock-free.
+    pub fn set_external_clock(&self, external: bool) {
+        self.shared.clock_external.store(external, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Stereo frames waiting in the ring.
     #[must_use]
     pub fn available(&self) -> usize {

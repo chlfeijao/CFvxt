@@ -101,6 +101,28 @@ pub fn setup_messages() -> Vec<Vec<u8>> {
         .collect()
 }
 
+/// Parameter id of the System clock source: `0` = the XT's own clock, `1` = MIDI clock. With MIDI
+/// clock the arpeggio, tempo-synced LFOs, delays and oscillators run at the tempo the incoming `F8`
+/// ticks give, and the arpeggio stops when no ticks arrive. It is a System common parameter: `DT1`
+/// address `02 00 00 xx`, `xx = pid - 0x39`.
+pub const CLOCK_SOURCE_PID: usize = 0x41;
+
+/// First parameter id of the System common block (offset 0 of its `DT1` address).
+const SYSTEM_COMMON_FIRST_PID: usize = 0x39;
+
+/// `DT1` address of System common parameter `pid` (`02 00 00 xx`).
+#[must_use]
+pub const fn addr_system_common(pid: usize) -> [u8; 4] {
+    [0x02, 0x00, 0x00, (pid - SYSTEM_COMMON_FIRST_PID) as u8]
+}
+
+/// The `DT1` that sets the clock source: MIDI clock when `external`, else the XT's own. RAM only,
+/// like [`setup_messages`], so it is sent after every boot, snapshot load or state restore.
+#[must_use]
+pub fn clock_source_message(external: bool) -> Vec<u8> {
+    dt1_u7(addr_system_common(CLOCK_SOURCE_PID), u8::from(external))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,6 +146,16 @@ mod tests {
         let values: BTreeSet<u8> = messages.iter().map(|m| m[10]).collect();
         let expected: BTreeSet<u8> = Controller::ALL.iter().map(|&c| cc(c)).collect();
         assert_eq!(values, expected);
+    }
+
+    #[test]
+    fn the_clock_source_message_writes_system_common_offset_8() {
+        assert_eq!(addr_system_common(CLOCK_SOURCE_PID), [0x02, 0x00, 0x00, 0x08]);
+        let on = clock_source_message(true);
+        let off = clock_source_message(false);
+        assert_eq!(&on[6..11], &[0x02, 0x00, 0x00, 0x08, 0x01]);
+        assert_eq!(&off[6..11], &[0x02, 0x00, 0x00, 0x08, 0x00]);
+        assert!(!setup_messages().contains(&on), "the clock source is not part of the controller setup");
     }
 
     #[test]
