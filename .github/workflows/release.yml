@@ -90,6 +90,25 @@ jobs:
         working-directory: crates/plugin
         run: cargo xtask bundle-universal vxt-plugin --release
 
+      - name: Validate AU (macOS)
+        if: runner.os == 'macOS'
+        working-directory: crates/plugin
+        run: |
+          set -euo pipefail
+          dest="$HOME/Library/Audio/Plug-Ins/Components"
+          mkdir -p "$dest"
+          rm -rf "$dest/VXT Emulator.component"
+          cp -R "target/bundled/VXT Emulator.component" "$dest/"
+          # Drop the stale registry so auval sees the freshly copied component.
+          killall -9 AudioComponentRegistrar || true
+          log="$RUNNER_TEMP/auval.log"
+          # pipefail makes a non-zero auval exit fail the step.
+          auval -v aumu Vsxt VXTe 2>&1 | tee "$log"
+          if ! grep -q 'AU VALIDATION SUCCEEDED' "$log"; then
+            echo "auval did not report AU VALIDATION SUCCEEDED"
+            exit 1
+          fi
+
       - name: Bundle
         if: runner.os != 'macOS'
         working-directory: crates/plugin
@@ -108,12 +127,14 @@ jobs:
           cp -a "crates/plugin/target/bundled/VXT Emulator.vst3" "crates/plugin/target/bundled/VXT Emulator.clap" "$stage/"
           case "$LABEL" in
             macOS)
+              cp -a "crates/plugin/target/bundled/VXT Emulator.component" "$stage/"
               cat > "$stage/INSTALL.txt" <<'EOF'
           VXT Emulator (macOS)
 
           Copy the bundles to:
             VST3: ~/Library/Audio/Plug-Ins/VST3/
             CLAP: ~/Library/Audio/Plug-Ins/CLAP/
+            AU:   ~/Library/Audio/Plug-Ins/Components/
           If macOS quarantines a bundle, run: xattr -dr com.apple.quarantine "<path to the bundle>"
           You need VSYNTHXTv202.zip (Roland's V-Synth XT OS package), from:
           https://www.roland.com/global/support/by_product/v-synth_xt/updates_drivers/

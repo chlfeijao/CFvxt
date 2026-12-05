@@ -12,14 +12,16 @@ Grab the zip for your system from [Releases](../../releases):
 
 | System | File | Put the plugins in |
 | --- | --- | --- |
-| macOS, Apple silicon or Intel | `VXT-Emulator-…-macOS.zip` | `~/Library/Audio/Plug-Ins/VST3` and `~/Library/Audio/Plug-Ins/CLAP` |
+| macOS, Apple silicon or Intel | `VXT-Emulator-…-macOS.zip` | `~/Library/Audio/Plug-Ins/VST3`, `~/Library/Audio/Plug-Ins/CLAP` and `~/Library/Audio/Plug-Ins/Components` |
 | Windows, 64-bit | `VXT-Emulator-…-Windows.zip` | `C:\Program Files\Common Files\VST3` and `C:\Program Files\Common Files\CLAP` |
 | Linux, x86-64 | `VXT-Emulator-…-Linux.zip` | `~/.vst3` and `~/.clap` |
+
+The macOS zip also has an Audio Unit (`VXT Emulator.component`) for Logic Pro and GarageBand.
 
 The macOS build isn't notarized. If your DAW refuses to load it, clear the download flag once:
 
 ```sh
-xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/"VXT Emulator.vst3" ~/Library/Audio/Plug-Ins/CLAP/"VXT Emulator.clap"
+xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/"VXT Emulator.vst3" ~/Library/Audio/Plug-Ins/CLAP/"VXT Emulator.clap" ~/Library/Audio/Plug-Ins/Components/"VXT Emulator.component"
 ```
 
 ## Get the OS
