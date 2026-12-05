@@ -36,6 +36,10 @@ pub fn draw_picker_overlay(
         .fixed_pos(body_rect.min)
         .movable(false)
         .show(ui.ctx(), |ui| {
+            // The layer's area is what egui hit-tests the pointer against. A child Ui takes no space,
+            // so without this the area is empty, the pointer counts as over the page below, and the
+            // list's scroll area never sees the wheel.
+            ui.expand_to_include_rect(body_rect);
             let mut layer = ui.new_child(egui::UiBuilder::new().max_rect(body_rect));
             layer.set_clip_rect(body_rect);
             picker_layer(&mut layer, body_rect, state, catalog, picker, &mut close, &mut chosen);

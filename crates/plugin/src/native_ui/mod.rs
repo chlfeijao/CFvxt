@@ -883,6 +883,50 @@ pub(crate) mod tests {
         st.picker = None;
     }
 
+    /// MATRIX control 1's source (`source`) or destination 1 after a wheel scroll of `lines` over that
+    /// open picker and then a click at the same spot.
+    fn pick_after_wheel(source: bool, lines: f32) -> u8 {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::skin::fonts());
+        let (mut st, catalog) = sample_state();
+        set_view(&mut st, Page::Matrix, OscSel::One, CosmSel::One);
+        st.picker = Some(if source { ActivePicker::MatrixSource { slot: 0 } } else { ActivePicker::MatrixDest { slot: 0, second: false } });
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0));
+        let at = Pos2::new(200.0, 300.0);
+        let mut frame = |st: &mut NativeUiState, events: Vec<egui::Event>| {
+            let raw = egui::RawInput { screen_rect: Some(screen), events, predicted_dt: 1.0 / 60.0, ..Default::default() };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                    let _ = draw(ui, screen, st, Some(&catalog));
+                });
+            });
+        };
+        for _ in 0..3 {
+            frame(&mut st, vec![egui::Event::PointerMoved(at)]);
+        }
+        if lines != 0.0 {
+            let wheel = egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: Vec2::new(0.0, -lines), modifiers: egui::Modifiers::NONE };
+            frame(&mut st, vec![egui::Event::PointerMoved(at), wheel]);
+            for _ in 0..60 {
+                frame(&mut st, vec![egui::Event::PointerMoved(at)]);
+            }
+        }
+        let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        frame(&mut st, vec![press(true)]);
+        frame(&mut st, vec![press(false)]);
+        assert!(st.picker.is_none(), "the click picked an entry");
+        if source { st.local.matrix[0].source } else { st.local.matrix[0].dest1 }
+    }
+
+    #[test]
+    fn the_mouse_wheel_scrolls_the_matrix_source_and_destination_pickers() {
+        for source in [true, false] {
+            let still = pick_after_wheel(source, 0.0);
+            let scrolled = pick_after_wheel(source, 10.0);
+            assert_ne!(still, scrolled, "source={source}: a click after the wheel picks an entry further down the list");
+        }
+    }
+
     #[test]
     fn all_native_ui_pages_render_headlessly_without_panicking() {
         let ctx = egui::Context::default();
