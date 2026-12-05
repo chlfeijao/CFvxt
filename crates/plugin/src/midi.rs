@@ -91,7 +91,9 @@ impl Relay {
     /// Hand queued messages to `port` in order, until it refuses one. Call once per block, before
     /// rendering, with the port the block will read from.
     pub fn flush(&mut self, port: &mut AudioPort) {
-        let now = port.consumed();
+        // The machine runs `target_fill` frames ahead of what the host hears, so a message stamped
+        // this far past the playback position meets its audio, whatever its offset in the block.
+        let now = port.consumed() + port.target_fill() as u64;
         loop {
             self.fill_resync();
             let Some(&m) = self.queue.front() else { break };
@@ -244,6 +246,38 @@ mod relay_tests {
         let want: Vec<[u8; 3]> = (0..10u8).map(|i| [0x90, 60 + i, 100]).collect();
         assert_eq!(got, want);
         assert_eq!(relay.pending(), 0);
+    }
+
+    #[test]
+    fn stamps_keep_their_block_offsets_and_sit_a_fill_past_playback() {
+        let (mut port, mut tap) = AudioPort::with_midi_tap(64);
+        let fill = port.target_fill() as u64;
+        let mut relay = Relay::new();
+        for (i, offset) in [0u64, 37, 255, 511].into_iter().enumerate() {
+            relay.push(offset, [0xB0, 1, i as u8], 3);
+        }
+        relay.flush(&mut port);
+        let mut stamps = Vec::new();
+        while let Some((frame, _, _)) = tap.pop() {
+            stamps.push(frame);
+        }
+        // Every message is the same distance past playback plus its own offset.
+        assert_eq!(stamps, vec![fill, fill + 37, fill + 255, fill + 511]);
+    }
+
+    #[test]
+    fn a_later_message_never_goes_before_an_earlier_one() {
+        let (mut port, mut tap) = AudioPort::with_midi_tap(64);
+        let mut relay = Relay::new();
+        relay.push(300, [0xB0, 1, 1], 3);
+        relay.flush(&mut port);
+        // The next block's message at offset 0 would be stamped before the first one's offset
+        // allows, since playback has not moved; the relay keeps the order.
+        relay.push(0, [0xB0, 1, 2], 3);
+        relay.flush(&mut port);
+        let first = tap.pop().expect("first").0;
+        let second = tap.pop().expect("second").0;
+        assert!(second >= first);
     }
 
     #[test]

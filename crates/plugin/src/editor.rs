@@ -27,6 +27,7 @@ use nih_plug::prelude::{Editor, GuiContext, ParamSetter, ParentWindowHandle};
 use nih_plug_egui::egui::{
     self, Align2, Color32, ColorImage, Pos2, Rect, RichText, Sense, TextureHandle, TextureOptions, Vec2,
 };
+use crate::buffer::Buffer;
 use vxt_engine::{CardMode, PanelInput, Stats, Status, Switch, SynthCatalog, ENGINE_RATE};
 use vxt_engine::controllers::Controller;
 
@@ -1027,6 +1028,15 @@ fn setup_contents(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
         update_section(ui);
         rule(ui);
 
+        row(ui, "BUFFER", |ui| {
+            let labels: Vec<String> = Buffer::ALL.iter().map(|b| b.name().to_uppercase()).collect();
+            let selected = Buffer::ALL.iter().position(|&b| b == state.params.buffer.get()).unwrap_or(0);
+            if let Some(i) = segment_row(ui, "buffer", &labels, selected) {
+                state.params.buffer.choose(Buffer::ALL[i]);
+            }
+        });
+        ui.add_space(10.0);
+
         engine_section(ui, state, snap);
         rule(ui);
         adc_section(ui, state);
@@ -1289,6 +1299,7 @@ mod tests {
             package_path: std::sync::Mutex::new(String::new()),
             backlight: std::sync::Mutex::new(String::new()),
             skin: std::sync::Mutex::new(String::new()),
+            buffer: crate::buffer::BufferField::new(Arc::clone(&hub)),
             card: crate::state::CardField::new(Arc::clone(&hub)),
             editor_state: nih_plug_egui::EguiState::from_size(crate::EDITOR_SIZE.0, crate::EDITOR_SIZE.1),
             machine_state: crate::state::MachineState::new(Arc::clone(&hub)),
@@ -1328,6 +1339,7 @@ mod tests {
             package_path: std::sync::Mutex::new(String::new()),
             backlight: std::sync::Mutex::new(String::new()),
             skin: std::sync::Mutex::new(String::new()),
+            buffer: crate::buffer::BufferField::new(Arc::clone(&hub)),
             card: crate::state::CardField::new(Arc::clone(&hub)),
             editor_state: nih_plug_egui::EguiState::from_size(size.0, size.1),
             machine_state: crate::state::MachineState::new(Arc::clone(&hub)),
@@ -1404,6 +1416,7 @@ mod tests {
             package_path: std::sync::Mutex::new(String::new()),
             backlight: std::sync::Mutex::new("green".into()),
             skin: std::sync::Mutex::new("lcd".into()),
+            buffer: crate::buffer::BufferField::new(Arc::clone(&hub)),
             card,
             editor_state: nih_plug_egui::EguiState::from_size(crate::EDITOR_SIZE.0, crate::EDITOR_SIZE.1),
             machine_state: crate::state::MachineState::new(Arc::clone(&hub)),

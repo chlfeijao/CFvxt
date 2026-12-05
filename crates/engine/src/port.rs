@@ -95,6 +95,26 @@ impl AudioPort {
         self.consumed
     }
 
+    /// Frames the worker keeps queued ahead of this port: the fill it is holding now. A message
+    /// stamped `consumed() + target_fill()` takes effect when the audio it belongs to is played.
+    #[must_use]
+    pub fn target_fill(&self) -> usize {
+        self.shared.fill_live.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The fill last asked for with [`set_target_fill`](Self::set_target_fill), or the engine's
+    /// starting one.
+    #[must_use]
+    pub fn fill_setting(&self) -> usize {
+        self.shared.fill_setting.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Ask the worker to keep `frames` queued ahead (clamped by the worker to its ring). Applies
+    /// within an iteration of the worker, without restarting the machine. Lock-free.
+    pub fn set_target_fill(&self, frames: usize) {
+        self.shared.fill_setting.store(frames, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Fill `out` with the next frames from the engine. Returns how many were real frames. The rest
     /// of `out` is a gap: it is counted as an underrun and filled by the fade (the held last frame,
     /// faded to zero), never with a hard cut to silence.
@@ -173,7 +193,7 @@ impl AudioPort {
         drop(frame_tx);
         let (in_tx, _in_rx) = rtrb::RingBuffer::new(1);
         let (midi_tx, midi_rx) = rtrb::RingBuffer::new(midi_capacity);
-        let shared = Arc::new(Shared::new(0));
+        let shared = Arc::new(Shared::new(0, 4096));
         shared.ready.store(true, std::sync::atomic::Ordering::Release);
         (Self::new(frame_rx, in_tx, midi_tx, shared), MidiTap { midi: midi_rx })
     }
@@ -185,7 +205,7 @@ impl AudioPort {
         let (frame_tx, frame_rx) = rtrb::RingBuffer::new(capacity);
         let (in_tx, _in_rx) = rtrb::RingBuffer::new(capacity.max(1));
         let (midi_tx, _midi_rx) = rtrb::RingBuffer::new(16);
-        let shared = Arc::new(Shared::new(0));
+        let shared = Arc::new(Shared::new(0, 4096));
         shared.ready.store(true, std::sync::atomic::Ordering::Release);
         (Self::new(frame_rx, in_tx, midi_tx, shared), frame_tx)
     }
@@ -218,6 +238,15 @@ mod tests {
         // The four accepted messages are intact; once the queue has room, the caller can resend.
         assert_eq!(tap.pop(), Some((0, [0x80, 0, 0], 3)));
         assert!(port.send_midi(0, &[0x80, 9, 0]));
+    }
+
+    #[test]
+    fn the_fill_the_host_asks_for_does_not_move_the_live_fill_until_the_worker_takes_it() {
+        let (port, _tap) = AudioPort::with_midi_tap(4);
+        assert_eq!((port.fill_setting(), port.target_fill()), (4096, 4096));
+        port.set_target_fill(2048);
+        assert_eq!(port.fill_setting(), 2048);
+        assert_eq!(port.target_fill(), 4096, "the worker publishes the fill it keeps");
     }
 
     #[test]

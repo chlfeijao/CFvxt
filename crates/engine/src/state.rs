@@ -20,6 +20,8 @@ use machine::Machine;
 use machine::delta::{self, DeltaError};
 
 use crate::engine::Options;
+use crate::shared::Shared;
+
 
 /// The decompressed boot snapshot a delta is made against, kept between requests.
 ///
@@ -126,6 +128,18 @@ pub(crate) struct StateQueue<'a> {
     pub snap: PathBuf,
 }
 
+/// Do the first state encode now, before the engine reports ready, and keep its buffer for the
+/// requests. The first encode into a new buffer ran 20 to 80 ms against 13 ms for the later ones
+/// (the buffer grew by doubling and every page of it and of the machine was touched for the first
+/// time); once the worker is making audio that stall is an underrun.
+pub(crate) fn prepare(m: &Machine, shared: &Shared) {
+    let len = m.payload_len();
+    // The state varies a little between saves; the slack keeps a larger one from reallocating.
+    let mut buffer = Vec::with_capacity(len + len / 64 + (1 << 20));
+    m.payload_into(&mut buffer);
+    *spare_lock(&shared.state_buffer) = Some(buffer);
+}
+
 /// Answer every queued request with the machine's current state. Called by the worker between
 /// chunks, where the state is consistent. Does nothing when nobody asks.
 pub(crate) fn serve(m: &Machine, queue: &StateQueue<'_>) {
@@ -153,14 +167,14 @@ fn spare_lock(m: &Mutex<Option<Vec<u8>>>) -> MutexGuard<'_, Option<Vec<u8>>> {
 #[derive(Clone)]
 pub struct StateRequester {
     tx: mpsc::Sender<StateRequest>,
-    /// The payload buffer of the last request, kept for the next one. Shared by the clones, so a
-    /// refresher keeps one buffer alive instead of allocating (and faulting in) ~200 MB per refresh.
-    spare: Arc<Mutex<Option<Vec<u8>>>>,
+    /// Holds the payload buffer (`Shared::state_buffer`), so a refresher reuses one buffer instead
+    /// of allocating (and faulting in) ~200 MB per refresh.
+    shared: Arc<Shared>,
 }
 
 impl StateRequester {
-    pub(crate) fn new(tx: mpsc::Sender<StateRequest>) -> Self {
-        Self { tx, spare: Arc::new(Mutex::new(None)) }
+    pub(crate) fn new(tx: mpsc::Sender<StateRequest>, shared: Arc<Shared>) -> Self {
+        Self { tx, shared }
     }
 
     /// The delta of the engine's current state against its cached boot snapshot. The whole call,
@@ -180,8 +194,8 @@ impl StateRequester {
     pub fn request_timed(&self, timeout: Duration) -> Result<(Vec<u8>, StateTiming), String> {
         let deadline = std::time::Instant::now() + timeout;
         let (reply, captured) = mpsc::channel();
+        let buffer = spare_lock(&self.shared.state_buffer).take().unwrap_or_default();
         let sent = std::time::Instant::now();
-        let buffer = spare_lock(&self.spare).take().unwrap_or_default();
         self.tx.send(StateRequest { reply, buffer }).map_err(|_| "the engine has stopped".to_string())?;
         let captured = captured.recv_timeout(timeout).map_err(|e| match e {
             mpsc::RecvTimeoutError::Timeout => "the engine did not pause in time".to_string(),
@@ -195,7 +209,7 @@ impl StateRequester {
         // worker, on a utility-class thread so they never compete with the audio threads. This call
         // waits for them only as long as the remaining time allows.
         let (done, result) = mpsc::channel();
-        let spare = Arc::clone(&self.spare);
+        let shared = Arc::clone(&self.shared);
         std::thread::Builder::new()
             .name("vxt-delta".into())
             .spawn(move || {
@@ -207,7 +221,7 @@ impl StateRequester {
                     .map(|(base, crc)| delta::encode_delta_with_base_crc(&base, crc, &payload, &package));
                 let delta_time = started.elapsed();
                 // The payload buffer goes back for the next request, whatever the outcome.
-                *spare_lock(&spare) = Some(payload);
+                *spare_lock(&shared.state_buffer) = Some(payload);
                 let _gone = done.send(outcome.map(|d| (d, delta_time)));
             })
             .map_err(|e| format!("could not start the delta thread: {e}"))?;

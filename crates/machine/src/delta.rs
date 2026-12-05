@@ -181,6 +181,20 @@ impl Machine {
         bincode::serde::encode_into_std_write(&self.board.dsp, &mut *out, cfg).expect("the DSP encodes");
     }
 
+    /// Length in bytes of [`payload`](Self::payload), counted without building it. A caller that
+    /// will encode into a buffer sizes the buffer from this, so the encode does not grow it.
+    ///
+    /// # Panics
+    /// Never in practice: the encoding of the machine's own types cannot fail.
+    #[must_use]
+    pub fn payload_len(&self) -> usize {
+        let cfg = bincode::config::standard();
+        let mut size = bincode::enc::write::SizeWriter::default();
+        bincode::serde::encode_into_writer(self, &mut size, cfg).expect("the machine encodes");
+        bincode::serde::encode_into_writer(&self.board.dsp, &mut size, cfg).expect("the DSP encodes");
+        size.bytes_written
+    }
+
     /// The delta that turns `base` into this machine's state. `base` is the payload of the base
     /// snapshot (see [`snapshot_payload`]); `package` identifies the package the state belongs to
     /// and is stored in the delta.

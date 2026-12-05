@@ -278,6 +278,7 @@ mod tests {
             package_path: Mutex::new(String::new()),
             backlight: Mutex::new(String::new()),
             skin: Mutex::new("lcd".into()),
+            buffer: crate::buffer::BufferField::new(std::sync::Arc::clone(&hub)),
             card: crate::state::CardField::new(std::sync::Arc::clone(&hub)),
             editor_state: nih_plug_egui::EguiState::from_size(XT_SIZE.0, XT_SIZE.1),
             machine_state: crate::state::MachineState::new(std::sync::Arc::clone(&hub)),

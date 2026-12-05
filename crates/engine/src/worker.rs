@@ -135,6 +135,7 @@ pub(crate) fn run(
         let mut synth_sync = SynthSync::init(&m, shared, &config.framebuffer);
         let mut card = CardSync::new(config.card);
         let origin = m.cycles;
+        state::prepare(&m, shared);
         shared.set_restore(report);
         shared.set_status(Status::Ready { from_cache, elapsed: started.elapsed() });
         let ring = Ring {
@@ -351,11 +352,69 @@ struct Ring {
     max_target: usize,
 }
 
-/// Fill added after an underrun, and the least time between two such increases.
-const FILL_STEP: usize = 4096;
+/// The fill grows in steps of this many frames after an underrun, and shrinks by `FILL_SHRINK_STEP`.
+const FILL_GROW_STEP: usize = 512;
+const FILL_SHRINK_STEP: usize = 256;
+/// The least time between two increases.
 const FILL_GROW_INTERVAL: Duration = Duration::from_millis(250);
 /// The margin shrinks back by one step after this long without an underrun.
 const FILL_DECAY_AFTER: Duration = Duration::from_secs(15);
+
+/// The fill the worker keeps queued: the host's setting, plus what it has added to ride out
+/// underruns. Pure bookkeeping, so the steps can be tested without an engine.
+struct FillControl {
+    /// The host's setting; the fill never shrinks below it.
+    base: usize,
+    /// The fill kept now.
+    target: usize,
+    /// Largest fill the ring can hold.
+    max: usize,
+    /// Frames the audio side lacked since the last increase.
+    shortfall: usize,
+    last_grow: Instant,
+    quiet_since: Instant,
+}
+
+impl FillControl {
+    fn new(base: usize, max: usize, now: Instant) -> Self {
+        let base = base.min(max);
+        Self { base, target: base, max, shortfall: 0, last_grow: now, quiet_since: now }
+    }
+
+    /// The host changed its setting. A higher setting lifts the fill to it at once; a lower one
+    /// drops what underruns had added too, since the host asked for less latency.
+    fn set_base(&mut self, base: usize) {
+        let base = base.min(self.max);
+        if base != self.base {
+            self.target = if base > self.base { self.target.max(base) } else { base };
+            self.base = base;
+        }
+    }
+
+    /// One look at the audio side. `lacked` is how many frames it was short since the last look.
+    /// An underrun grows the fill by what was missing, rounded up to a step, at most once per
+    /// `FILL_GROW_INTERVAL` (what is missing in between is added up); a quiet spell shrinks it.
+    fn step(&mut self, lacked: usize, prerolled: bool, now: Instant) {
+        if prerolled {
+            self.shortfall += lacked;
+        }
+        if lacked > 0 {
+            self.quiet_since = now;
+        }
+        if self.shortfall > 0 {
+            if now.duration_since(self.last_grow) >= FILL_GROW_INTERVAL {
+                let by = self.shortfall.div_ceil(FILL_GROW_STEP).max(1) * FILL_GROW_STEP;
+                self.target = (self.target + by).min(self.max);
+                self.shortfall = 0;
+                self.last_grow = now;
+                self.quiet_since = now;
+            }
+        } else if self.target > self.base && now.duration_since(self.quiet_since) >= FILL_DECAY_AFTER {
+            self.quiet_since = now;
+            self.target = self.target.saturating_sub(FILL_SHRINK_STEP).max(self.base);
+        }
+    }
+}
 
 /// Live synth state & LCD publisher owned by the worker thread.
 ///
@@ -439,10 +498,8 @@ fn play(
     let mut full_since: Option<Instant> = None;
     // The fill the worker keeps. It grows after each underrun (the host is then short of frames
     // and a longer margin absorbs the next slow chunk) and shrinks back when the audio is quiet.
-    let mut target = ring.target;
+    let mut fill = FillControl::new(ring.target, ring.max_target, Instant::now());
     let mut seen_underruns = shared.underrun_frames.load(Ordering::Relaxed);
-    let mut last_grow = Instant::now();
-    let mut quiet_since = Instant::now();
     // External input kept queued in the machine: one chunk's frames plus a margin. Host input beyond
     // that is the stale backlog (the host sends a frame for every host frame, but underrun gaps use
     // no engine frame), so it is dropped to keep the input latency from growing.
@@ -477,19 +534,13 @@ fn play(
         }
         card.pump(m, shared);
         state::serve(m, &state);
+        fill.set_base(shared.fill_setting.load(Ordering::Relaxed));
         let underruns = shared.underrun_frames.load(Ordering::Relaxed);
-        if prerolled && underruns > seen_underruns && last_grow.elapsed() >= FILL_GROW_INTERVAL {
-            seen_underruns = underruns;
-            last_grow = Instant::now();
-            quiet_since = last_grow;
-            target = (target + FILL_STEP).min(ring.max_target);
-        } else if underruns > seen_underruns {
-            seen_underruns = underruns;
-            quiet_since = Instant::now();
-        } else if target > ring.target && quiet_since.elapsed() >= FILL_DECAY_AFTER {
-            quiet_since = Instant::now();
-            target = target.saturating_sub(FILL_STEP).max(ring.target);
-        }
+        let lacked = usize::try_from(underruns.saturating_sub(seen_underruns)).unwrap_or(usize::MAX);
+        seen_underruns = underruns;
+        fill.step(lacked, prerolled, Instant::now());
+        shared.fill_live.store(fill.target, Ordering::Relaxed);
+        let target = fill.target;
         let goal = if prerolled { target } else { ring.preroll.max(target) };
         if ring.capacity - frames.slots() >= goal {
             if !prerolled {
@@ -895,6 +946,83 @@ mod tests {
     use super::*;
     use crate::controllers::setup_messages;
 
+    fn fill(base: usize, max: usize) -> (FillControl, Instant) {
+        let t0 = Instant::now();
+        (FillControl::new(base, max, t0), t0)
+    }
+
+    #[test]
+    fn an_underrun_grows_the_fill_by_the_shortfall_rounded_up_to_a_step() {
+        let (mut f, t0) = fill(2048, 22_050);
+        let later = t0 + FILL_GROW_INTERVAL;
+        f.step(37, true, later);
+        assert_eq!(f.target, 2048 + 512, "a small shortfall still costs one step");
+        let later = later + FILL_GROW_INTERVAL;
+        f.step(513, true, later);
+        assert_eq!(f.target, 2048 + 512 + 1024, "513 frames round up to two steps");
+        f.step(1024, true, later + FILL_GROW_INTERVAL);
+        assert_eq!(f.target, 2048 + 512 + 1024 + 1024, "an exact multiple is not rounded further");
+    }
+
+    #[test]
+    fn shortfalls_inside_the_interval_are_added_up_and_applied_once() {
+        let (mut f, t0) = fill(2048, 22_050);
+        f.step(400, true, t0 + FILL_GROW_INTERVAL);
+        let after_first = f.target;
+        let soon = t0 + FILL_GROW_INTERVAL + Duration::from_millis(10);
+        f.step(300, true, soon);
+        f.step(300, true, soon + Duration::from_millis(10));
+        assert_eq!(f.target, after_first, "no second increase before the interval has passed");
+        f.step(0, true, t0 + FILL_GROW_INTERVAL * 2);
+        assert_eq!(f.target, after_first + 1024, "the 600 frames lacked in between make two steps");
+    }
+
+    #[test]
+    fn growth_stops_at_the_ring_and_waits_for_the_preroll() {
+        let (mut f, t0) = fill(2048, 3000);
+        f.step(5000, false, t0 + FILL_GROW_INTERVAL);
+        assert_eq!(f.target, 2048, "underruns before the audio side starts do not count");
+        f.step(5000, true, t0 + FILL_GROW_INTERVAL * 2);
+        assert_eq!(f.target, 3000);
+    }
+
+    #[test]
+    fn the_fill_shrinks_a_step_per_quiet_interval_and_never_below_the_setting() {
+        let (mut f, t0) = fill(2048, 22_050);
+        f.step(1500, true, t0 + FILL_GROW_INTERVAL);
+        assert_eq!(f.target, 2048 + 1536);
+        let mut now = t0 + FILL_GROW_INTERVAL;
+        let mut seen = vec![f.target];
+        for _ in 0..8 {
+            now += FILL_DECAY_AFTER;
+            f.step(0, true, now);
+            seen.push(f.target);
+        }
+        assert_eq!(&seen[..3], &[3584, 3328, 3072]);
+        assert_eq!(seen.last().copied(), Some(2048));
+        assert!(seen.windows(2).all(|w| w[0] - w[1] <= FILL_SHRINK_STEP));
+        // Not before the interval has passed.
+        let (mut g, u0) = fill(2048, 22_050);
+        g.step(100, true, u0 + FILL_GROW_INTERVAL);
+        g.step(0, true, u0 + FILL_GROW_INTERVAL + Duration::from_secs(14));
+        assert_eq!(g.target, 2048 + 512);
+    }
+
+    #[test]
+    fn a_new_setting_lifts_the_fill_at_once_and_a_lower_one_drops_the_growth() {
+        let (mut f, t0) = fill(1024, 22_050);
+        f.step(100, true, t0 + FILL_GROW_INTERVAL);
+        assert_eq!(f.target, 1536);
+        f.set_base(4096);
+        assert_eq!((f.base, f.target), (4096, 4096));
+        f.step(100, true, t0 + FILL_GROW_INTERVAL * 2);
+        assert_eq!(f.target, 4096 + 512);
+        f.set_base(2048);
+        assert_eq!((f.base, f.target), (2048, 2048), "a lower setting wins over what underruns added");
+        f.set_base(1_000_000);
+        assert_eq!(f.base, 22_050, "the setting is held to what the ring can queue");
+    }
+
     #[test]
     fn the_assignments_count_as_sent_only_once_they_leave_the_outbox() {
         let keep = setup_messages();
@@ -955,7 +1083,7 @@ mod tests {
 
     #[test]
     fn a_program_change_keeps_the_queued_controller_setup() {
-        let shared = Shared::new(0);
+        let shared = Shared::new(0, 4096);
         let mut card = CardSync::new(CardMode::VSynth);
         let setup = setup_messages();
         for msg in &setup {
