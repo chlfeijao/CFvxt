@@ -94,15 +94,18 @@ jobs:
             | tee "$RUNNER_TEMP/out/report-${{ runner.os }}.txt"
 
       - name: JIT bench
-        # The emulator flat out while chords play, block timing (as the engine runs) against exact
-        # timing, alternated, on the snapshot the measure step wrote.
+        # The emulator flat out while chords play, on the snapshot the measure step wrote: block
+        # timing (as the engine runs) with regions off and on (`SH4_JIT_REGION_HOT`), alternated,
+        # then exact timing.
         continue-on-error: true
         run: |
           set -euo pipefail
           cargo build --release -p vxt-engine --example jit_bench
-          for mode in block exact block exact; do
+          for mode in block regions block regions exact; do
+            echo "== mode: $mode"
             if [ "$mode" = exact ]; then export JIT_BENCH_EXACT=1; else unset JIT_BENCH_EXACT; fi
-            target/release/examples/jit_bench "$RUNNER_TEMP/os/VSYNTHXTv202.zip" "$RUNNER_TEMP/cache" 5 4
+            if [ "$mode" = regions ]; then export SH4_JIT_REGION_HOT=262144; else unset SH4_JIT_REGION_HOT; fi
+            target/release/examples/jit_bench "$RUNNER_TEMP/os/VSYNTHXTv202.zip" "$RUNNER_TEMP/cache" 8 4
           done | tee "$RUNNER_TEMP/out/bench-${{ runner.os }}.txt"
 
       - name: Install samply
