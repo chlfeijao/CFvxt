@@ -101,11 +101,16 @@ pub(crate) struct Shared {
     /// Messages handed to `send_midi_raw` that the worker has not yet taken off its channel. Counted
     /// before the send, so it covers messages the worker has not reached yet.
     pub pending_in: AtomicU64,
+    /// Machine-level counters, refreshed by the worker each chunk (profiling builds only).
+    #[cfg(feature = "profiling")]
+    pub profile: Mutex<crate::engine::ProfileCounters>,
 }
 
 impl Shared {
     pub fn new(pixels: usize, fill: usize) -> Self {
         Self {
+            #[cfg(feature = "profiling")]
+            profile: Mutex::new(crate::engine::ProfileCounters::default()),
             status: Mutex::new(Status::Starting),
             underrun_calls: AtomicU64::new(0),
             underrun_frames: AtomicU64::new(0),

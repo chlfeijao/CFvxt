@@ -77,6 +77,11 @@ jobs:
         # The `profiling` feature holds the sampler and the example; release builds never enable it.
         run: cargo build --release --features profiling --example cpu_soak
 
+      - name: JIT tests
+        # The JIT's differential tests on each runner, Windows x86_64 included, which no other
+        # workflow runs.
+        run: cargo test --release -p sh4-jit
+
       - name: Measure
         working-directory: crates/plugin
         env:

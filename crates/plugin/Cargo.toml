@@ -28,9 +28,9 @@ name = "cpu_soak"
 required-features = ["profiling"]
 
 [features]
-# Profiling code for the cpu-profile CI workflow: the Windows CPU sampler in src/threads.rs and the
-# cpu_soak example. Off by default and never enabled for releases.
-profiling = ["dep:windows-sys"]
+# Profiling code for the cpu-profile CI workflow: the Windows CPU sampler in src/threads.rs, the
+# cpu_soak example and the engine's dispatch counters. Off by default and never enabled for releases.
+profiling = ["dep:windows-sys", "vxt-engine/profiling"]
 
 [dependencies]
 log = "0.4"

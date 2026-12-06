@@ -2,9 +2,10 @@
 //!
 //! The block JIT compiles a block at about a millisecond each. Left to the worker, the first notes
 //! and program changes stall it for a second or more, and the host hears that as silence. Two
-//! measures keep that from happening. The live JIT is tiered (`Options::jit_hot_after`): a block is
-//! interpreted until it has run a few times, so code that runs once never costs a compile. And the
-//! engine learns which blocks a short scripted session runs often, on a fork of the machine that
+//! measures keep that from happening. The live JIT compiles on the compile threads, and can be
+//! tiered (`Options::jit_hot_after`): above 1, a block is interpreted until it has run that many
+//! times, so code that runs once never costs a compile (the default, 1, compiles on first use). And
+//! the engine learns which blocks a short scripted session runs often, on a fork of the machine that
 //! runs unpaced, and queues the same entry points on the live machine's compile workers. The
 //! workers install them while audio already plays; a block that is not installed yet runs
 //! interpreted, which is exact. Waiting for the warm list before reporting ready would take seconds

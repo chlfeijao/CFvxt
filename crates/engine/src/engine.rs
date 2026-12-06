@@ -59,9 +59,10 @@ pub struct Options {
     /// Largest fill (stereo frames) the worker may grow to after underruns. Growth is not reported
     /// to the host as latency; the default latency is `target_fill_frames`.
     pub max_fill_frames: usize,
-    /// Executions a block needs before the JIT compiles it. Colder code is interpreted, which costs
-    /// a few microseconds per block instead of about a millisecond to compile. At 32 there are
-    /// about 13% fewer compiles of lukewarm blocks than at 8, at the same emulation speed.
+    /// Executions a block needs before the JIT compiles it. The default, 1, compiles a block on
+    /// first use (on the compile threads, with `jit_async`): an interpreted step costs far more
+    /// than a compiled one. Compiled code stops exactly at the next device event, so the tail of a
+    /// block that a run resumes in the middle is compiled once and then runs compiled.
     pub jit_hot_after: u32,
     /// Compile on a worker thread, so the emulation thread never generates code. A block is
     /// interpreted until its compile is installed (see `sh4_jit::Jit::set_async`).
@@ -82,7 +83,7 @@ impl Default for Options {
             worker_qos: true,
             warm_jit: true,
             max_fill_frames: 22_050,
-            jit_hot_after: 32,
+            jit_hot_after: 1,
             jit_async: true,
         }
     }
@@ -178,6 +179,24 @@ pub enum Status {
     Ready { from_cache: bool, elapsed: Duration },
     /// Startup or a worker error. The engine produces no audio after this.
     Failed(String),
+}
+
+/// Machine-level counters for the cpu-profile workflow (profiling builds only).
+#[cfg(feature = "profiling")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProfileCounters {
+    /// Machine steps executed since reset.
+    pub steps: u64,
+    /// Machine cycles run since reset.
+    pub cycles: u64,
+    /// Cycles jumped over by idle-loop skipping.
+    pub skipped_cycles: u64,
+    /// The JIT's counters (zero when the JIT is off).
+    pub jit: machine::JitStats,
+    /// The idle skipper's counters.
+    pub idle: machine::idle::Stats,
+    /// How the dispatcher spent its units.
+    pub dispatch: machine::DispatchStats,
 }
 
 /// Counters since the engine started.
@@ -380,6 +399,13 @@ impl EngineHandle {
             dsp_compiles: self.shared.dsp_compiles.load(Ordering::Relaxed),
             dsp_failed: self.shared.dsp_failed.load(Ordering::Relaxed),
         }
+    }
+
+    /// Machine-level counters as of the last worker chunk (profiling builds only).
+    #[cfg(feature = "profiling")]
+    #[must_use]
+    pub fn profile_counters(&self) -> ProfileCounters {
+        self.shared.profile.lock().map_or_else(|e| *e.into_inner(), |g| *g)
     }
 
     /// The native DSP kernel gate's last decision, for diagnostics (empty before the first one).

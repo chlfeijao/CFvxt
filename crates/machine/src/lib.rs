@@ -30,7 +30,7 @@ pub use video::Video;
 use std::collections::HashMap;
 
 use sh4::Bus as _;
-use sh4_jit::{BlockId, Chain, Jit, JitHost, Key, Start};
+use sh4_jit::{BlockId, Chain, Jit, JitHost, Key, MAX_STEP_CYCLES, Start};
 
 /// Roland model whose board is being emulated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -90,6 +90,51 @@ pub struct Machine {
     /// same instruction when `observe_and_skip` steps from `run_unit`. Transient.
     #[serde(skip, default = "no_step_limit")]
     hd_observed_step: u64,
+    /// How `run_unit` spent its units (profiling builds only). Transient.
+    #[cfg(feature = "profiling")]
+    #[serde(skip)]
+    pub dispatch: DispatchStats,
+}
+
+/// Counters of the dispatcher in [`Machine::run_unit`] (profiling builds only).
+#[cfg(feature = "profiling")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DispatchStats {
+    /// `run_unit` calls that ran at least one step with the JIT enabled.
+    pub units: u64,
+    /// Units that ran `exec_block`.
+    pub compiled_units: u64,
+    /// Steps the compiled units ran.
+    pub compiled_steps: u64,
+    /// Calls of `observe_and_skip` made from `run_unit`.
+    pub observe_calls: u64,
+    /// Change of `steps` across those calls, skipped steps included.
+    pub observe_steps: u64,
+    /// Fallback units because the CPU was sleeping.
+    pub interp_sleep: u64,
+    /// Fallback units because an interrupt was acceptable.
+    pub interp_irq: u64,
+    /// Fallback units because `jit.lookup` found no block.
+    pub interp_no_block: u64,
+    /// Fallback units because the block's steps exceeded `max_steps`.
+    pub interp_steps_cap: u64,
+    /// Fallback units because the block's first step would reach the next event.
+    pub interp_event_cap: u64,
+}
+
+/// Why `next_block` chose the interpreter for a unit.
+#[derive(Clone, Copy)]
+enum Fallback {
+    /// The CPU is sleeping.
+    Sleep,
+    /// An interrupt is acceptable.
+    Irq,
+    /// `jit.lookup` returned no block.
+    NoBlock,
+    /// The block's steps exceed `max_steps`.
+    StepsCap,
+    /// The block's first step would reach the next event.
+    EventCap,
 }
 
 /// Cycles between front-panel polls (a power of two keeps the check a mask test).
@@ -130,6 +175,8 @@ impl Machine {
             jit: None,
             hd_recorder: None,
             hd_observed_step: u64::MAX,
+            #[cfg(feature = "profiling")]
+            dispatch: DispatchStats::default(),
         }
     }
 
@@ -203,6 +250,13 @@ impl Machine {
     #[must_use]
     pub fn jit_stats(&self) -> Option<JitStats> {
         self.jit.as_ref().map(|j| j.stats)
+    }
+
+    /// Dispatcher counters (profiling builds only).
+    #[cfg(feature = "profiling")]
+    #[must_use]
+    pub fn dispatch_stats(&self) -> DispatchStats {
+        self.dispatch
     }
 
     /// The machine state as the bytes of its snapshot encoding (uncompressed). Two machines in the
@@ -616,8 +670,9 @@ impl Machine {
     ///
     /// Without the JIT this is one [`Machine::step`]. With it, a compiled block runs when the
     /// block cannot observe the difference: no interrupt is acceptable, the CPU is awake, the
-    /// block's worst-case cycles end before the next device event or `stop_at`, and its steps
-    /// fit `max_steps`. Otherwise the unit is one interpreter step. With idle skipping on, a unit
+    /// block's first step ends before the next device event or `stop_at` (every later step checks
+    /// that cap itself and ends the run before it), and its steps fit `max_steps`. Otherwise the
+    /// unit is one interpreter step. With idle skipping on, a unit
     /// is at most [`IDLE_UNIT`] steps, and a unit that starts at a candidate loop head is an
     /// observed iteration (see [`Machine::observe_and_skip`]).
     pub fn run_unit(&mut self, max_steps: u64) -> u64 {
@@ -646,7 +701,16 @@ impl Machine {
             if self.idle.candidate(&self.cpu) {
                 let before = self.steps;
                 self.observe_and_skip();
+                #[cfg(feature = "profiling")]
+                {
+                    self.dispatch.observe_calls += 1;
+                    self.dispatch.observe_steps += self.steps - before;
+                }
                 if self.steps > before {
+                    #[cfg(feature = "profiling")]
+                    {
+                        self.dispatch.units += 1;
+                    }
                     return self.steps - before;
                 }
             }
@@ -666,10 +730,31 @@ impl Machine {
             }
             next_block(jit, cpu, board, *panel_seen, *stop_at, *cycles, max_steps)
         };
-        if let Some((id, cap)) = next {
+        #[cfg(feature = "profiling")]
+        {
+            self.dispatch.units += 1;
+        }
+        if let Ok((id, cap)) = next {
             self.sample();
-            self.exec_block(id, cap, max_steps)
+            let steps = self.exec_block(id, cap, max_steps);
+            #[cfg(feature = "profiling")]
+            {
+                self.dispatch.compiled_units += 1;
+                self.dispatch.compiled_steps += steps;
+            }
+            steps
         } else {
+            #[cfg(feature = "profiling")]
+            if let Err(reason) = next {
+                let d = &mut self.dispatch;
+                match reason {
+                    Fallback::Sleep => d.interp_sleep += 1,
+                    Fallback::Irq => d.interp_irq += 1,
+                    Fallback::NoBlock => d.interp_no_block += 1,
+                    Fallback::StepsCap => d.interp_steps_cap += 1,
+                    Fallback::EventCap => d.interp_event_cap += 1,
+                }
+            }
             if let Some(jit) = self.jit.as_mut() {
                 jit.stats.fallback_steps += 1;
             }
@@ -824,27 +909,27 @@ fn next_block(
     stop_at: u64,
     now: u64,
     max_steps: u64,
-) -> Option<(BlockId, u64)> {
+) -> Result<(BlockId, u64), Fallback> {
     if cpu.is_sleeping() {
-        return None;
+        return Err(Fallback::Sleep);
     }
     if cpu.sr & sh4::cpu::sr::BL == 0
         && let Some((level, _)) = board.pending_interrupt()
         && u32::from(level) > (cpu.sr & sh4::cpu::sr::IMASK) >> 4
     {
-        return None;
+        return Err(Fallback::Irq);
     }
-    let id = jit.lookup(board, cpu.pc, Key::of_cpu(cpu))?;
-    let info = jit.info(id);
-    if u64::from(info.steps) > max_steps {
-        return None;
+    let id = jit.lookup(board, cpu.pc, Key::of_cpu(cpu)).ok_or(Fallback::NoBlock)?;
+    if u64::from(jit.info(id).steps) > max_steps {
+        return Err(Fallback::StepsCap);
     }
-    // Strictly before the next event: the block's devices are advanced only at its end.
+    // Strictly before the next event: the block's devices are advanced only at its end. The first
+    // step must fit; every later step checks the cap itself and ends the run before it.
     let cap = event_cap(board, panel_seen, stop_at, now);
-    if cap != u64::MAX && now.saturating_add(info.max_cycles) >= cap {
-        return None;
+    if cap != u64::MAX && now.saturating_add(MAX_STEP_CYCLES) >= cap {
+        return Err(Fallback::EventCap);
     }
-    Some((id, cap))
+    Ok((id, cap))
 }
 
 /// The host view the JIT runs against: the board and the poll bookkeeping of the machine.

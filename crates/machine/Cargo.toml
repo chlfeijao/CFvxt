@@ -18,6 +18,10 @@ bincode.workspace = true
 flate2.workspace = true
 crc32fast = "1.5"
 
+[features]
+# Dispatch counters for the cpu-profile CI workflow; off by default and never enabled for releases.
+profiling = []
+
 [dev-dependencies]
 ssfdc.workspace = true
 vsynth-pkg.workspace = true

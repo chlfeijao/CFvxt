@@ -687,6 +687,21 @@ fn play(
                 shared.jit_fallback_steps.store(j.fallback_steps, Ordering::Relaxed);
                 shared.jit_compiled.store(j.compiled, Ordering::Relaxed);
             }
+            #[cfg(feature = "profiling")]
+            {
+                let counters = crate::engine::ProfileCounters {
+                    steps: m.steps,
+                    cycles: m.cycles,
+                    skipped_cycles: m.skipped_cycles,
+                    jit: m.jit_stats().unwrap_or_default(),
+                    idle: m.idle.stats,
+                    dispatch: m.dispatch_stats(),
+                };
+                match shared.profile.lock() {
+                    Ok(mut g) => *g = counters,
+                    Err(e) => *e.into_inner() = counters,
+                }
+            }
             shared.skipped_cycles.store(m.skipped_cycles, Ordering::Relaxed);
             publish_dsp(m, shared, &mut last_dsp);
             publish_display(m, shared, &config.framebuffer, synth_sync, &mut last_fb);

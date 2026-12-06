@@ -114,7 +114,8 @@ pub struct Consts {
     pub ram_map: Value,
     /// The code-page bitmap, for inline stores (I64 pointer).
     pub code_bits: Value,
-    /// The run's cycle limit (I64): a unit may be entered only while its worst case ends before it.
+    /// The run's cycle limit (I64): a unit may be entered only while its first step ends before it,
+    /// and every later step runs only when it ends before it.
     pub cycle_limit: Value,
     /// The run's step limit (I64): a unit may be entered only while its steps fit in it.
     pub step_limit: Value,

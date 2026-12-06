@@ -46,8 +46,6 @@ pub struct Unit {
     pub keys: Vec<Key>,
     /// The key after the last step: the key of every successor the unit's end can reach.
     pub end: Key,
-    /// Most cycles any run of the unit can take.
-    pub max_cycles: u64,
 }
 
 impl Unit {
@@ -58,8 +56,7 @@ impl Unit {
             keys.push(cur);
             cur = key_after(*step, cur);
         }
-        let max_cycles = steps.iter().map(|s| if s.delayed { 2 } else { 1 }).sum();
-        Self { pc, key, steps, keys, end: cur, max_cycles }
+        Self { pc, key, steps, keys, end: cur }
     }
 }
 

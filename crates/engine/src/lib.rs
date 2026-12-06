@@ -27,6 +27,8 @@ mod worker;
 
 pub use card_sysex::{CARD_PATCHES, CardImage, PatchNames};
 pub use engine::{CardMode, Config, Engine, EngineHandle, HdFrame, Options, PanelInput, Stats, Status, Switch};
+#[cfg(feature = "profiling")]
+pub use engine::ProfileCounters;
 pub use synth_state::{SynthCatalog, SynthState, SysexImage};
 pub use state::{release_snapshot_base, RestoreReport, StateRequester, StateTiming};
 pub use framebuffer::Framebuffer;

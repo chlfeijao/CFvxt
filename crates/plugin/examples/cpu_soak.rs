@@ -31,7 +31,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
-use vxt_engine::{AudioPort, Config, Engine, EngineHandle, Status};
+use vxt_engine::{AudioPort, Config, Engine, EngineHandle, ProfileCounters, Status};
 use vxt_plugin::threads::{ProcessCpu, ThreadSampler, process_cpu};
 
 /// Sample rate of the engine and of the host, in frames per second.
@@ -186,6 +186,7 @@ struct Reading {
     busy_nanos: u64,
     underruns: u64,
     produced: u64,
+    counters: ProfileCounters,
 }
 
 fn read(engine: &EngineHandle) -> Reading {
@@ -196,6 +197,7 @@ fn read(engine: &EngineHandle) -> Reading {
         busy_nanos: stats.worker_busy_nanos,
         underruns: stats.underrun_frames,
         produced: stats.produced_frames,
+        counters: engine.profile_counters(),
     }
 }
 
@@ -226,6 +228,8 @@ struct Outcome {
     produced: u64,
     expected: u64,
     threads: Vec<(String, f64)>,
+    counters_start: ProfileCounters,
+    counters_end: ProfileCounters,
 }
 
 fn run_case(
@@ -268,6 +272,8 @@ fn run_case(
         produced: end.produced.saturating_sub(start.produced),
         expected: (RATE as f64 * window.as_secs_f64()) as u64,
         threads,
+        counters_start: start.counters,
+        counters_end: end.counters,
     }
 }
 
@@ -293,6 +299,62 @@ fn print_outcome(o: &Outcome) {
         o.expected
     );
     println!("  threads: {}", fmt_threads(&o.threads));
+    print_counters(&o.counters_start, &o.counters_end);
+}
+
+/// Prints the dispatch, JIT and idle counters over the window, per emulated second (240_000_000
+/// cycles); raw counts when no cycles ran.
+fn print_counters(a: &ProfileCounters, b: &ProfileCounters) {
+    let d = |x: u64, y: u64| y.saturating_sub(x);
+    let cycles = d(a.cycles, b.cycles);
+    let scale = if cycles == 0 { 1.0 } else { 240_000_000.0 / cycles as f64 };
+    let n = |x: u64, y: u64| (d(x, y) as f64 * scale).round() as u64;
+    let ratio = |num: u64, den: u64| if den == 0 { 0.0 } else { num as f64 / den as f64 };
+    let (da, db) = (&a.dispatch, &b.dispatch);
+    println!(
+        "  dispatch per emulated s: units {}  compiled {} (steps/unit {:.1})  interpreted {} [sleep {} irq {} no-block {} steps-cap {} event-cap {}]  observe {} (steps {})",
+        n(da.units, db.units),
+        n(da.compiled_units, db.compiled_units),
+        ratio(d(da.compiled_steps, db.compiled_steps), d(da.compiled_units, db.compiled_units)),
+        n(da.interp_sleep, db.interp_sleep)
+            + n(da.interp_irq, db.interp_irq)
+            + n(da.interp_no_block, db.interp_no_block)
+            + n(da.interp_steps_cap, db.interp_steps_cap)
+            + n(da.interp_event_cap, db.interp_event_cap),
+        n(da.interp_sleep, db.interp_sleep),
+        n(da.interp_irq, db.interp_irq),
+        n(da.interp_no_block, db.interp_no_block),
+        n(da.interp_steps_cap, db.interp_steps_cap),
+        n(da.interp_event_cap, db.interp_event_cap),
+        n(da.observe_calls, db.observe_calls),
+        n(da.observe_steps, db.observe_steps),
+    );
+    let (ja, jb) = (&a.jit, &b.jit);
+    println!(
+        "  jit per emulated s: runs {}  entries {} (steps/entry {:.1})  block steps {}  fallback steps {}  exit mmio {}  exit code-page {}  exit exc {}  pending lookups {}  compiled +{}  installs +{}",
+        n(ja.runs, jb.runs),
+        n(ja.block_entries, jb.block_entries),
+        ratio(d(ja.block_steps, jb.block_steps), d(ja.block_entries, jb.block_entries)),
+        n(ja.block_steps, jb.block_steps),
+        n(ja.fallback_steps, jb.fallback_steps),
+        n(ja.exit_mmio, jb.exit_mmio),
+        n(ja.exit_code_page, jb.exit_code_page),
+        n(ja.exit_exception, jb.exit_exception),
+        n(ja.pending_lookups, jb.pending_lookups),
+        n(ja.compiled, jb.compiled),
+        n(ja.async_installs, jb.async_installs),
+    );
+    let (ia, ib) = (&a.idle, &b.idle);
+    println!(
+        "  idle per emulated s: observed {}  accepted {}  cached {}  skipped iterations {}  quiet frames {}  skipped cycles {:.1} %  steps {}",
+        n(ia.observed, ib.observed),
+        n(ia.accepted, ib.accepted),
+        n(ia.cached, ib.cached),
+        n(ia.skipped_iterations, ib.skipped_iterations),
+        n(ia.quiet_frames, ib.quiet_frames),
+        ratio(d(a.skipped_cycles, b.skipped_cycles), cycles) * 100.0,
+        n(a.steps, b.steps),
+    );
 }
 
 fn markdown(os: &str, arch: &str, cores: impl std::fmt::Display, seconds: u64, outcomes: &[Outcome]) -> String {

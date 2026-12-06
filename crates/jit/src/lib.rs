@@ -31,6 +31,11 @@ pub use discover::{MAX_BLOCK_STEPS, StepInfo, discover};
 pub use region::{MAX_REGION_STEPS, MAX_REGION_UNITS, Region};
 pub use runtime::{BlockCtx, Chain, Link};
 
+/// The most cycles one step takes: a delayed branch with its slot. A run may be entered (and a
+/// block chained, looped or joined over a region edge) when its first step fits, that is while
+/// `cycles + MAX_STEP_CYCLES < cycle_limit`; every later step checks the cycle limit itself.
+pub const MAX_STEP_CYCLES: u64 = 2;
+
 /// What the JIT needs from its host to run a block exactly like the interpreter.
 pub trait JitHost {
     /// The system bus the CPU talks to.
@@ -118,8 +123,6 @@ pub struct BlockId(u32);
 pub struct BlockInfo {
     /// Steps in the block.
     pub steps: u32,
-    /// Most cycles any run of the block can take (a delayed branch as last step adds one).
-    pub max_cycles: u64,
 }
 
 /// Counters for reports.
@@ -532,7 +535,6 @@ impl Jit {
             key: u32::from(key.0),
             func: entry.func as usize,
             steps: u64::from(entry.info.steps),
-            max_cycles: entry.info.max_cycles,
             hits,
         };
         Some(BlockId(id))
@@ -779,7 +781,7 @@ impl Jit {
         for &page in &pages {
             bus.mark_code_page(page << 12);
         }
-        let info = BlockInfo { steps: head.steps.len() as u32, max_cycles: head.max_cycles };
+        let info = BlockInfo { steps: head.steps.len() as u32 };
         let steps: Vec<StepInfo> = region.units.iter().flat_map(|u| u.steps.iter().copied()).collect();
         for st in steps.iter().skip(1) {
             *self.interior.entry(st.pc).or_default() += 1;

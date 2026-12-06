@@ -67,8 +67,9 @@ are longer than the branch-to-branch runs of the code:
   the branch as the last step), and the slot does not end the block.
 * BT/S and BF/S stay block enders: their not-taken successor is the slot as its own step.
 
-A block's worst case (`max_cycles`, used by the dispatcher's budget check) is the sum over all its
-steps, since its path can run through all of them.
+A block's path can run through all of its steps, so its step count (`BlockInfo::steps`, used by
+the step budget checks) is all of them. Its cycles are not checked as a whole: each step checks its
+own (see *Exit rule*).
 
 ### Key
 
@@ -96,9 +97,15 @@ at mid-run syncs). That is exact because nothing a step can observe changes insi
 
 1. no interrupt is acceptable now (`SR.BL = 1`, or `pending_interrupt()` is `None` or not above
    IMASK) and the CPU is not sleeping (checked by the dispatcher before a run);
-2. every pass of a run ends strictly before the next device event (`Machine::event_cap`, which
-   includes `stop_at`), and its step count fits the caller's step limit. A run is a chain of
-   blocks and native loop passes; each entry checks its worst case against the remaining budget.
+2. every step of a run ends strictly before the next device event (`Machine::event_cap`, which
+   includes `stop_at`), and the run's step count fits the caller's step limit. A run is a chain of
+   blocks and native loop passes. Each entry (the dispatcher's, a chain, a region edge, a loop
+   pass) checks that its first step fits, `cycles + MAX_STEP_CYCLES < cycle_limit` (2 cycles, a
+   delayed branch with its slot), and that all its steps fit the step limit. Every later step of
+   the unit checks the cycle limit itself before it runs: when `cycles + its cycles >=
+   cycle_limit`, the run leaves there, with the CPU exactly as after the previous step. So a run
+   stops at the last step that ends before the event, and the dispatcher interprets only the step
+   that crosses it (or, after an entry check, a one-cycle step that would end one cycle before it).
 
 A run **exits after the current step** when that step:
 
@@ -128,14 +135,17 @@ at compile time from the last step:
 * **Native loop.** When the last step is a branch with a static target (BT/BF/BT.S/BF.S, BRA,
   BSR) and the target is the start of an earlier step of the same block, with the same key at
   that step, the block jumps back to that step's code when the CPU's PC is the target and the
-  budget allows another pass (`cycles + pass cycles < cycle_limit`, `steps + pass steps <=
-  step_limit`, the same rule as chaining). A pass re-runs the steps from the target to the end.
+  budget allows another pass (`cycles + MAX_STEP_CYCLES < cycle_limit`, `steps + pass steps <=
+  step_limit`, the same rule as chaining). A pass re-runs the steps from the target to the end;
+  the back-edge enters that step's own cycle check, so every step of the pass still checks the
+  limit.
 * **Chain.** Otherwise the block looks up the link for the CPU's PC under its exit key in the
   direct-mapped table (`Link`), and returns that block's entry when it is linked and the same
   budgets allow it. The trampoline in `runtime::execute` calls it.
 
-Both paths use the same budget rule, so a pass is never taken where the interpreter would stop.
-A mid-block conditional (see *Superblocks*) is a side exit with the chain rule above.
+Both paths use the same budget rule, and every step after a unit's first checks its own cycles, so
+no step runs where the interpreter would stop. A mid-block conditional (see *Superblocks*) is a side
+exit with the chain rule above; its not-taken path reaches the next step's cycle check.
 
 ### Cycle and step accounting
 
@@ -151,6 +161,16 @@ While a block runs, the run totals (`cycles`, `steps`, `last_pc` in the context)
 written back (`Vars::store`) before every helper call and before a chain or the return, and read
 back (`Vars::load`) after a helper call and at block entry. So memory is always exact at the
 points where something else can look at it.
+
+### Calling convention
+
+Compiled blocks and the step helper (`jit_step`) use the System V convention on Windows x86_64
+(`codegen::jit_call_conv`; `BlockFn` and `jit_step` are `extern "sysv64"` there), the host default
+elsewhere. The Windows x64 convention makes XMM6-XMM15, RSI and RDI callee-saved, and blocks keep
+guest FR registers in XMM registers, so each block saved and restored them: compiling the JIT's FPU
+test blocks for `x86_64-pc-windows-msvc` gave 7.8 XMM saves per function (plus RSI/RDI) against 0.7
+for `x86_64-unknown-linux-gnu`. With System V the Windows code is byte-for-byte the Linux size.
+Blocks are entered about 11 million times per emulated second.
 
 ### Register cache
 
@@ -280,13 +300,14 @@ and `poc --jit` keeps the synchronous path.
   made right after interpreted steps (no compiled run finished since the previous lookup), counts
   1 toward `hot_after * ENTRY_WEIGHT` (1024); every other lookup counts `ENTRY_WEIGHT`, so `hot_after`
   of them compile an entry as before. This is the host interpreting on from the middle of a block
-  that an event boundary or a step limit stopped (the budget check in `next_block` returns "interpret"
-  when the block's worst case would reach the next device event): each following step is looked up
+  that a step limit stopped (or, before compiled code stopped exactly at the cycle limit, an event
+  boundary: `next_block` returned "interpret" when the block's worst case would reach the next
+  device event): each following step is looked up
   in turn, and each PC reached that way used to be compiled as a block of its own, a copy of the
   rest of a block that was already compiled. The interpreter finishes the block's remaining steps
   (a few steps per stop, 64 at most); a tail that stops land on thousands of times is still compiled.
   Exactness does not depend on it: it only changes when an entry is compiled. It is not applied
-  when `hot_after` is 1 (the warm-up).
+  when `hot_after` is 1 (the warm-up, and the engine's default `Options::jit_hot_after`).
 * **Regions** are not formed in this mode (`region_hot` has no effect while the worker is on).
   Region formation runs on the calling thread, and the point of this mode is to keep compiles off it.
 * **Warm-up.** `engine::warm::precompile` calls `lookup` for every entry point of the warm list.
@@ -656,8 +677,8 @@ Built: `region.rs` forms a region from a hot block by breadth-first search over 
 (side exits of BT/BF, both sides of BT/S and BF/S, BRA/BSR targets, fall-through, and the return
 point of every BSR, JSR and BSRF). A region is one Cranelift function of up to 64 units and 1024
 steps; each unit is a block keyed by (pc, key). Inside the function a unit's successor is a jump to
-that unit's head when the CPU's PC matches and the successor's worst case fits both budgets (the
-chain rule). Otherwise the unit leaves as before (flush, store, chain). An RTS compares its target
+that unit's head when the CPU's PC matches and the successor fits both budgets (the chain rule:
+its first step fits the cycle limit, all its steps fit the step limit). Otherwise the unit leaves as before (flush, store, chain). An RTS compares its target
 against the return points of the region. The hot trigger counts chain attempts in the link slot
 (`Link::hits`); the attempt that reaches the threshold leaves for the dispatcher, which forms the
 region. A page written by a store or DMA discards every region that has a unit on it. Blocks are

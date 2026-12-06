@@ -37,8 +37,6 @@ pub struct Link {
     pub func: usize,
     /// Steps of the block.
     pub steps: u64,
-    /// Most cycles any run of the block can take.
-    pub max_cycles: u64,
     /// Chain attempts that named this slot's PC (counted by compiled code and by the dispatcher).
     pub hits: u64,
 }
@@ -60,7 +58,9 @@ pub struct BlockCtx {
     pub cycles: u64,
     /// Completed steps of this run.
     pub steps: u64,
-    /// A block may be chained into only while `cycles + its max_cycles < cycle_limit`.
+    /// A block may be chained into only while its first step fits, `cycles +
+    /// crate::MAX_STEP_CYCLES < cycle_limit`, and a step runs only while `cycles + its cycles <
+    /// cycle_limit` (it ends strictly before the limit).
     pub cycle_limit: u64,
     /// A block may be chained into only while `steps + its steps <= step_limit`.
     pub step_limit: u64,
@@ -116,7 +116,12 @@ pub fn ram_map(ram: &[RamRegion; 2]) -> [*mut u8; RAM_MAP_LEN] {
 }
 
 /// Signature of a compiled block: one pointer to its [`BlockCtx`]. Returns the entry of the next
-/// block to run in this run, or zero.
+/// block to run in this run, or zero. Compiled blocks use System V on Windows x86_64 (see
+/// `codegen::jit_call_conv`) and the C convention elsewhere.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub type BlockFn = unsafe extern "sysv64" fn(*mut BlockCtx) -> usize;
+/// See the System V variant above.
+#[cfg(not(all(windows, target_arch = "x86_64")))]
 pub type BlockFn = unsafe extern "C" fn(*mut BlockCtx) -> usize;
 
 /// Step function: runs one step at `pc` and returns `(cycles << 1) | exit`.
@@ -280,18 +285,42 @@ unsafe extern "C" fn step_thunk<H: JitHost>(env: *mut c_void, pc: u32) -> u32 {
     env.step(pc)
 }
 
+/// The body of [`jit_step`]: runs the step through the context's thunk.
+///
+/// # Safety
+/// `ctx` must point at the [`BlockCtx`] that [`execute`] passed to a running block, and the
+/// block must be running inside that `execute` call.
+#[inline(always)]
+unsafe fn step_from(ctx: *mut BlockCtx, pc: u32) -> u32 {
+    // SAFETY: per the contract above, `ctx` is valid and not otherwise borrowed during the call.
+    let (thunk, env) = unsafe { ((*ctx).thunk, (*ctx).env) };
+    // SAFETY: `thunk` and `env` were set together by `execute` for the same host type, and the
+    // environment is live for the whole run.
+    unsafe { thunk(env, pc) }
+}
+
+/// Called by compiled code for each step it does not inline: `ctx` is the run's context, `pc`
+/// the step's PC. System V on Windows x86_64, to match the compiled code's convention.
+///
+/// # Safety
+/// `ctx` must point at the [`BlockCtx`] that [`execute`] passed to a running block, and the
+/// block must be running inside that `execute` call.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub unsafe extern "sysv64" fn jit_step(ctx: *mut BlockCtx, pc: u32) -> u32 {
+    // SAFETY: the contract is the caller's, passed on unchanged.
+    unsafe { step_from(ctx, pc) }
+}
+
 /// Called by compiled code for each step it does not inline: `ctx` is the run's context, `pc`
 /// the step's PC.
 ///
 /// # Safety
 /// `ctx` must point at the [`BlockCtx`] that [`execute`] passed to a running block, and the
 /// block must be running inside that `execute` call.
+#[cfg(not(all(windows, target_arch = "x86_64")))]
 pub unsafe extern "C" fn jit_step(ctx: *mut BlockCtx, pc: u32) -> u32 {
-    // SAFETY: per the contract above, `ctx` is valid and not otherwise borrowed during the call.
-    let (thunk, env) = unsafe { ((*ctx).thunk, (*ctx).env) };
-    // SAFETY: `thunk` and `env` were set together by `execute` for the same host type, and the
-    // environment is live for the whole run.
-    unsafe { thunk(env, pc) }
+    // SAFETY: the contract is the caller's, passed on unchanged.
+    unsafe { step_from(ctx, pc) }
 }
 
 /// Run compiled block `func` against `cpu` and `host`, starting at `start`, and chain into the

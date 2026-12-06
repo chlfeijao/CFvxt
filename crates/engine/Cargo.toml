@@ -19,6 +19,10 @@ rubato = "5.1"
 audioadapter-buffers = "5.2"
 ab_glyph = "0.2.32"
 
+[features]
+# Dispatch counters for the cpu-profile CI workflow; off by default and never enabled for releases.
+profiling = ["machine/profiling"]
+
 [dev-dependencies]
 assert_no_alloc = "1.1"
 png.workspace = true

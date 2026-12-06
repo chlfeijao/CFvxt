@@ -6,7 +6,7 @@
 
 use sh4::{Bus, Cpu, RamRegion, cpu::sr};
 
-use crate::{Chain, Jit, JitHost, Key, Start};
+use crate::{Chain, Jit, JitHost, Key, MAX_STEP_CYCLES, Start};
 
 /// Physical RAM of the test bus (addresses are masked with `0x00FF_FFFF`).
 const RAM: usize = 16 << 20;
@@ -192,9 +192,10 @@ fn run_jit_async(cpu: &mut Cpu, host: &mut TestHost, jit: &mut Jit, steps: u64) 
     total
 }
 
-/// Like `run_jit`, with a moving event cap: a block runs only while its worst case ends before
-/// the cap, which is set a few cycles ahead of the run and moves on after every dispatch, so the
-/// cap stops blocks at every possible point of a program.
+/// Like `run_jit`, with a moving event cap: a block runs only while its first step ends before
+/// the cap (the machine's rule; every later step checks the cap itself), which is set a few cycles
+/// ahead of the run and moves on after every dispatch, so the cap stops blocks at every possible
+/// point of a program.
 fn run_jit_windowed(cpu: &mut Cpu, host: &mut TestHost, jit: &mut Jit, steps: u64, rng: &mut Rng) -> Totals {
     let mut total = Totals { cycles: 0, steps: 0 };
     while total.steps < steps {
@@ -206,11 +207,12 @@ fn run_jit_windowed(cpu: &mut Cpu, host: &mut TestHost, jit: &mut Jit, steps: u6
         let cap = total.cycles + 1 + rng.below(40);
         let block = jit.lookup(&mut host.bus, cpu.pc, Key::of_cpu(cpu));
         match block {
-            Some(id) if u64::from(jit.info(id).steps) <= remaining && total.cycles + jit.info(id).max_cycles < cap => {
+            Some(id) if u64::from(jit.info(id).steps) <= remaining && total.cycles + MAX_STEP_CYCLES < cap => {
                 let chain = Chain { cycle_limit: cap - total.cycles, step_limit: remaining };
                 let out = jit.run(id, cpu, host, Start { cycles: total.cycles, steps: total.steps }, chain);
                 total.steps += out.steps;
                 total.cycles += out.cycles;
+                assert!(total.cycles < cap, "a compiled run reached the cap: {} >= {cap}", total.cycles);
             }
             _ => {
                 total.cycles += u64::from(cpu.step(&mut host.bus));
@@ -242,6 +244,20 @@ fn compare_async(program: &[(u32, Vec<u16>)], setup: impl Fn(&mut Cpu, &mut Test
     compare_mode(program, setup, steps, None, true)
 }
 
+/// The start state of the differential tests: `program` loaded, PC at 0x10000, privileged mode,
+/// then `setup`.
+fn start_state(program: &[(u32, Vec<u16>)], setup: &impl Fn(&mut Cpu, &mut TestBus)) -> (Cpu, TestBus) {
+    let mut bus = TestBus::new();
+    for (addr, code) in program {
+        bus.load(*addr, code);
+    }
+    let mut cpu = Cpu::new();
+    cpu.pc = 0x0001_0000;
+    cpu.set_sr(sr::MD);
+    setup(&mut cpu, &mut bus);
+    (cpu, bus)
+}
+
 fn compare_mode(
     program: &[(u32, Vec<u16>)],
     setup: impl Fn(&mut Cpu, &mut TestBus),
@@ -249,21 +265,10 @@ fn compare_mode(
     window: Option<u64>,
     asynchronous: bool,
 ) -> (Cpu, Jit) {
-    let build = || {
-        let mut bus = TestBus::new();
-        for (addr, code) in program {
-            bus.load(*addr, code);
-        }
-        let mut cpu = Cpu::new();
-        cpu.pc = 0x0001_0000;
-        cpu.set_sr(sr::MD);
-        setup(&mut cpu, &mut bus);
-        (cpu, bus)
-    };
-    let (mut cpu_i, mut bus_i) = build();
+    let (mut cpu_i, mut bus_i) = start_state(program, &setup);
     let totals_i = run_interpreter(&mut cpu_i, &mut bus_i, steps);
 
-    let (mut cpu_j, bus_j) = build();
+    let (mut cpu_j, bus_j) = start_state(program, &setup);
     let mut host = TestHost { bus: bus_j, advances: Vec::new() };
     let mut jit = Jit::new().expect("cranelift host");
     if asynchronous {
@@ -1755,4 +1760,220 @@ fn ram_map_covers_whole_chunks_only() {
     let at = 0x0E00_0000u32;
     let host = ram_map(&[big, RamRegion::EMPTY])[(at >> 24) as usize];
     assert_eq!(host, block.as_mut_ptr().wrapping_add(2 << 24));
+}
+
+/// Run `program` for `steps` steps from its start, once on the interpreter and once through the
+/// test dispatcher under a fixed event cap `cap` (cycles from the start), and compare everything.
+/// The dispatcher enters compiled code only while a step of `MAX_STEP_CYCLES` would end before the
+/// cap (the machine's rule), so after the cap every step is interpreted. Every compiled run must
+/// end strictly before the cap. `region_hot` is the region threshold (0: blocks only).
+///
+/// With `entries`, the first run must also stop exactly: it runs every step that ends strictly
+/// before the cap, except that a run may stop one step early when that step takes one cycle,
+/// ends at `cap - 1` and starts at one of `entries` (a unit start, a native loop's head or a chain
+/// target): there the run is entered again, and an entry requires `MAX_STEP_CYCLES` to fit. Inside
+/// a unit every step checks its own cycles, so nothing else stops early. Returns the outcome of
+/// the first dispatch when it ran compiled code.
+fn compare_capped(
+    program: &[(u32, Vec<u16>)],
+    setup: impl Fn(&mut Cpu, &mut TestBus),
+    cap: u64,
+    steps: u64,
+    region_hot: u64,
+    entries: Option<&[u32]>,
+) -> Option<crate::RunOutcome> {
+    let (mut cpu_i, mut bus_i) = start_state(program, &setup);
+    // The PC of each step and the cycle at its end.
+    let mut pcs = Vec::new();
+    let mut ends = Vec::new();
+    let mut cycles = 0;
+    for _ in 0..steps {
+        pcs.push(cpu_i.pc);
+        cycles += u64::from(cpu_i.step(&mut bus_i));
+        ends.push(cycles);
+    }
+    let totals_i = Totals { cycles, steps };
+
+    let (mut cpu_j, bus_j) = start_state(program, &setup);
+    let mut host = TestHost { bus: bus_j, advances: Vec::new() };
+    let mut jit = Jit::new().expect("cranelift host");
+    jit.set_region_hot(region_hot);
+    let mut total = Totals { cycles: 0, steps: 0 };
+    let mut first = None;
+    while total.steps < steps {
+        let dirty = host.bus.take_dirty_code_pages();
+        if !dirty.is_empty() {
+            jit.invalidate_pages(&dirty);
+        }
+        let remaining = steps - total.steps;
+        let block = jit.lookup(&mut host.bus, cpu_j.pc, Key::of_cpu(&cpu_j));
+        match block {
+            Some(id) if u64::from(jit.info(id).steps) <= remaining && total.cycles + MAX_STEP_CYCLES < cap => {
+                let chain = Chain { cycle_limit: cap - total.cycles, step_limit: remaining };
+                let out = jit.run(id, &mut cpu_j, &mut host, Start { cycles: total.cycles, steps: total.steps }, chain);
+                if total.steps == 0 {
+                    first = Some(out);
+                }
+                total.steps += out.steps;
+                total.cycles += out.cycles;
+                assert!(total.cycles < cap, "cap {cap}: a compiled run ended at cycle {}", total.cycles);
+                assert_eq!(total.cycles, ends[total.steps as usize - 1], "cap {cap}: cycles of the compiled steps");
+            }
+            _ => {
+                total.cycles += u64::from(cpu_j.step(&mut host.bus));
+                total.steps += 1;
+            }
+        }
+    }
+    assert_eq!(totals_i, total, "cap {cap}: cycles and steps differ");
+    assert_eq!(format!("{cpu_i:?}"), format!("{cpu_j:?}"), "cap {cap}: CPU state differs");
+    assert!(bus_i.mem == host.bus.mem, "cap {cap}: RAM differs");
+    if let (Some(out), Some(entries)) = (first, entries) {
+        let fit = ends.iter().take_while(|&&end| end < cap).count();
+        let ran = out.steps as usize;
+        let entry_short = ran + 1 == fit
+            && ends[ran] == cap - 1
+            && (ran == 0 || ends[ran - 1] == cap - 2)
+            && entries.contains(&pcs[ran]);
+        assert!(
+            ran == fit || entry_short,
+            "cap {cap}: the first run ran {ran} steps; {fit} end before the cap (next PC {:#x})",
+            pcs[ran]
+        );
+    }
+    first
+}
+
+/// RTS.
+const RTS: u16 = 0x000B;
+
+/// A straight block of 20 ALU steps and an RTS (to its own start), run under every cycle cap from
+/// 1 to its worst case + 2: the first run stops exactly at the last step that ends before the cap
+/// (inside the block, neither none nor all of its steps), and the CPU matches the interpreter.
+#[test]
+fn block_stops_exactly_at_the_cycle_limit() {
+    let mut code = Vec::new();
+    for i in 0..20u16 {
+        code.push(match i % 4 {
+            0 => 0x7001 | (i % 8) << 8,          // add #1,rn
+            1 => nm(ADD_RM, i % 8, (i + 3) % 8), // add rm,rn
+            2 => nm(0x200A, (i + 1) % 8, i % 8), // xor rm,rn
+            _ => 0x4000 | (i % 8) << 8,          // shll rn
+        });
+    }
+    code.extend([RTS, NOP]);
+    let block_steps = 21u64;
+    let worst = 22u64;
+    let setup = |cpu: &mut Cpu, _: &mut TestBus| {
+        cpu.pr = 0x0001_0000;
+        cpu.r = [3, 5, 7, 11, 13, 17, 19, 23, 0, 0, 0, 0, 0, 0, 0, 0];
+    };
+    for region_hot in [0, TEST_REGION_HOT] {
+        for cap in 1..=worst + 2 {
+            let first = compare_capped(&[(0x1_0000, code.clone())], setup, cap, 100, region_hot, Some(&[0x1_0000]));
+            if cap <= MAX_STEP_CYCLES {
+                assert!(first.is_none(), "cap {cap}: the first step does not fit, so it is interpreted");
+                continue;
+            }
+            let out = first.expect("the first step fits: compiled");
+            if cap <= worst {
+                // The 20 ALU steps take one cycle each, the RTS two (it ends at 22).
+                assert_eq!(out.steps, (cap - 1).min(20), "cap {cap} inside the block");
+                assert!(out.steps > 0 && out.steps < block_steps);
+            } else {
+                assert_eq!(out.steps, block_steps, "cap {cap}: the whole block fits");
+            }
+        }
+    }
+}
+
+/// Native loops under every cycle cap up to three passes: a BRA back to a step after the start
+/// (the back-edge reaches the per-step check of that step), and a BRA back to the start (the loop
+/// test itself checks the first step). The first run stops at the last step that ends before the
+/// cap (see `compare_capped` for the loop head).
+#[test]
+fn native_loop_stops_exactly_at_the_cycle_limit() {
+    let to_step = vec![
+        0xE000,           // mov #0,r0         0x10000
+        0xE100,           // mov #0,r1         0x10002
+        0x7001,           // add #1,r0         0x10004 loop
+        nm(ADD_RM, 1, 0), // add r0,r1
+        nm(0x200A, 1, 0), // xor r0,r1
+        0x7103,           // add #3,r1
+        0xAFFA,           // bra 0x10004       0x1000C
+        NOP,
+    ];
+    let to_start = looped(&[0x7001, nm(ADD_RM, 1, 0), 0x4100, nm(0x200A, 2, 1)]);
+    for (code, head, first_cycles, pass_cycles) in [(to_step, 0x1_0004, 2u64, 6u64), (to_start, 0x1_0000, 0, 6)] {
+        for region_hot in [0, TEST_REGION_HOT] {
+            for cap in 1..=first_cycles + 3 * pass_cycles + 2 {
+                let entries = [0x1_0000, head];
+                let first = compare_capped(&[(0x1_0000, code.clone())], |_, _| {}, cap, 200, region_hot, Some(&entries));
+                if cap <= MAX_STEP_CYCLES {
+                    assert!(first.is_none(), "cap {cap}: interpreted");
+                    continue;
+                }
+                assert!(first.expect("compiled").steps > 0);
+            }
+        }
+    }
+}
+
+/// A mid-block BT side exit (with a helper step before it), taken on some passes and not on
+/// others, under every cycle cap up to about two rounds of the program. With regions the side
+/// exit is a region edge and the first run stops at the last step that ends before the cap (see
+/// `compare_capped` for the unit starts); without, a side exit may leave for an uncompiled target,
+/// and the runs only must match and stay before the cap.
+#[test]
+fn side_exit_stops_exactly_at_the_cycle_limit() {
+    let mut code = vec![
+        0x7001,             // add #1,r0         0x10000
+        nm(MOVB_ST, 4, 0),  // mov.b r0,@r4      helper step
+        0x8803,             // cmp/eq #3,r0
+        0x890B,             // bt 0x10020        0x10006 (mid-block side exit)
+        nm(ADD_RM, 1, 0),   // add r0,r1
+        nm(0x200A, 1, 0),   // xor r0,r1
+        0x7102,             // add #2,r1
+        0xAFF7,             // bra 0x10000       0x1000E
+        NOP,
+    ];
+    code.resize(16, NOP);
+    code.extend([
+        0x7205, // add #5,r2           0x10020
+        0xE000, // mov #0,r0
+        0xAFEC, // bra 0x10000         0x10024
+        NOP,
+    ]);
+    let entries = [0x1_0000, 0x1_0020];
+    for r0 in [0, 2] {
+        let setup = move |cpu: &mut Cpu, _: &mut TestBus| {
+            cpu.r[0] = r0;
+            cpu.r[4] = 0x0020_0000;
+        };
+        for region_hot in [0, TEST_REGION_HOT] {
+            let exact = (region_hot > 0).then_some(&entries[..]);
+            for cap in 1..=60 {
+                let first = compare_capped(&[(0x1_0000, code.clone())], setup, cap, 200, region_hot, exact);
+                if cap <= MAX_STEP_CYCLES {
+                    assert!(first.is_none(), "r0 {r0}, cap {cap}: interpreted");
+                    continue;
+                }
+                assert!(first.expect("compiled").steps > 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn compiled_code_uses_the_expected_call_conv() {
+    // Windows x86_64 compiles blocks and the step helper as System V (the Rust side declares
+    // `extern "sysv64"` there); every other target keeps the ISA default.
+    use cranelift_module::Module;
+    let (module, _) = crate::codegen::new_module().expect("module");
+    let conv = crate::codegen::jit_call_conv(&module);
+    if cfg!(all(windows, target_arch = "x86_64")) {
+        assert_eq!(conv, cranelift_codegen::isa::CallConv::SystemV);
+    } else {
+        assert_eq!(conv, module.isa().default_call_conv());
+    }
 }
