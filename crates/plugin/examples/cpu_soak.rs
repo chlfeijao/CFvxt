@@ -1,0 +1,378 @@
+//! CPU soak runner for the V-Synth XT emulator engine.
+//!
+//! Boots the OS package (or loads its cached boot snapshot), then pulls audio the way a host does
+//! and measures four cases of `seconds` each: `idle` (pulling, no notes), `playing` (a chord every
+//! second), `editor open` (the same, with the framebuffer and HD rendering published and read) and
+//! `host stopped` (no pulls). Per case it reports the process CPU, the engine worker's busy share,
+//! the underrun and produced frames, and the threads that use at least 5 % of a core.
+//!
+//! Usage: `cargo run --release --example cpu_soak -- <package.zip> <cache-dir> [seconds-per-case]`
+//!
+//! Prints a block per case to stdout. When `GITHUB_STEP_SUMMARY` is set, also appends a Markdown
+//! section to that file.
+
+#![allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "CPU and frame counters are turned into percentages for a report"
+)]
+
+use std::error::Error;
+use std::fmt::Write as _;
+use std::fs::OpenOptions;
+use std::io::Write as _;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::{Duration, Instant};
+
+use vxt_engine::{AudioPort, Config, Engine, EngineHandle, Status};
+use vxt_plugin::threads::{ProcessCpu, ThreadSampler, process_cpu};
+
+/// Sample rate of the engine and of the host, in frames per second.
+const RATE: u64 = 44_100;
+/// Frames per host pull.
+const BLOCK: usize = 512;
+const SETTLE: Duration = Duration::from_secs(3);
+const BOOT_TIMEOUT: Duration = Duration::from_mins(15);
+/// Roots of the chords played in `Mode::Play`, cycled in order.
+const ROOTS: [u8; 4] = [48, 53, 55, 60];
+
+/// What the host thread does, set by the runner through an `AtomicU8`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Pull frames and send nothing.
+    Pull,
+    /// Pull frames and play the chord sequence.
+    Play,
+    /// Do not pull: a host with its transport stopped.
+    Stop,
+    /// Release the notes and return.
+    Exit,
+}
+
+impl Mode {
+    fn from_u8(value: u8) -> Self {
+        match value {
+            0 => Self::Pull,
+            1 => Self::Play,
+            2 => Self::Stop,
+            _ => Self::Exit,
+        }
+    }
+}
+
+/// The chord the host plays: on for one second, off for one, the root cycling.
+#[derive(Default)]
+struct Chord {
+    sounding: Option<[u8; 4]>,
+    chords: usize,
+    /// Note-offs the queue refused, in order. Retried on every pull.
+    owed: Vec<u8>,
+}
+
+impl Chord {
+    /// Switches the chord on or off for the host frame `frame`.
+    fn tick(&mut self, port: &mut AudioPort, frame: u64) {
+        let on = (frame / RATE).is_multiple_of(2);
+        if on && self.sounding.is_none() {
+            let root = ROOTS[self.chords % ROOTS.len()];
+            self.chords += 1;
+            let notes = [root, root + 4, root + 7, root + 11];
+            for note in notes {
+                port.send_midi(0, &[0x90, note, 100]);
+            }
+            self.sounding = Some(notes);
+        } else if !on {
+            self.end_chord();
+        }
+    }
+
+    fn end_chord(&mut self) {
+        if let Some(notes) = self.sounding.take() {
+            self.owed.extend(notes);
+        }
+    }
+
+    /// Sends the owed note-offs, stopping at the first one the queue refuses.
+    fn flush(&mut self, port: &mut AudioPort) {
+        while let Some(&note) = self.owed.first() {
+            if !port.send_midi(0, &[0x80, note, 0]) {
+                break;
+            }
+            self.owed.remove(0);
+        }
+    }
+
+    /// Ends the chord and sends every owed note-off, waiting up to a second for a full queue.
+    fn silence(&mut self, port: &mut AudioPort) {
+        self.end_chord();
+        let until = Instant::now() + Duration::from_secs(1);
+        self.flush(port);
+        while !self.owed.is_empty() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+            self.flush(port);
+        }
+    }
+}
+
+/// The host thread: pulls `BLOCK` frames every `BLOCK / RATE` seconds on a deadline clock.
+fn host(port: &mut AudioPort, mode: &AtomicU8) {
+    let period = Duration::from_secs_f64(BLOCK as f64 / RATE as f64);
+    let mut buf = [[0.0_f32; 2]; BLOCK];
+    let mut chord = Chord::default();
+    let mut frame = 0_u64;
+    let mut next = Instant::now();
+    let mut last = Mode::Pull;
+    loop {
+        let current = Mode::from_u8(mode.load(Ordering::Relaxed));
+        if current != last {
+            if last == Mode::Play {
+                chord.silence(port);
+            }
+            last = current;
+        }
+        match current {
+            Mode::Exit => {
+                chord.silence(port);
+                return;
+            }
+            Mode::Stop => {
+                std::thread::sleep(Duration::from_millis(5));
+                next = Instant::now();
+                continue;
+            }
+            Mode::Play => {
+                chord.flush(port);
+                chord.tick(port, frame);
+            }
+            Mode::Pull => chord.flush(port),
+        }
+        port.pop_frames(&mut buf);
+        frame += BLOCK as u64;
+        next += period;
+        let now = Instant::now();
+        if next > now {
+            std::thread::sleep(next - now);
+        } else if now - next > Duration::from_millis(100) {
+            next = now;
+        }
+    }
+}
+
+struct Case {
+    name: &'static str,
+    mode: Mode,
+    editor: bool,
+}
+
+const CASES: [Case; 4] = [
+    Case { name: "idle", mode: Mode::Pull, editor: false },
+    Case { name: "playing", mode: Mode::Play, editor: false },
+    Case { name: "editor open", mode: Mode::Play, editor: true },
+    Case { name: "host stopped", mode: Mode::Stop, editor: false },
+];
+
+/// Engine counters and process CPU at one moment.
+#[derive(Clone, Copy)]
+struct Reading {
+    at: Instant,
+    cpu: Option<ProcessCpu>,
+    busy_nanos: u64,
+    underruns: u64,
+    produced: u64,
+}
+
+fn read(engine: &EngineHandle) -> Reading {
+    let stats = engine.stats();
+    Reading {
+        at: Instant::now(),
+        cpu: process_cpu(),
+        busy_nanos: stats.worker_busy_nanos,
+        underruns: stats.underrun_frames,
+        produced: stats.produced_frames,
+    }
+}
+
+/// Waits for `dur`. With the editor open, reads the framebuffers about every 16 ms, as an editor
+/// would, so the engine has a consumer.
+fn hold(engine: &EngineHandle, editor: bool, hd_gen: &mut u64, dur: Duration) {
+    let until = Instant::now() + dur;
+    loop {
+        if editor {
+            let _ = engine.framebuffer();
+            if let Some(frame) = engine.hd_framebuffer(*hd_gen) {
+                *hd_gen = frame.generation;
+            }
+        }
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(16)));
+    }
+}
+
+struct Outcome {
+    name: &'static str,
+    cpu_pct: Option<f64>,
+    worker_pct: f64,
+    underruns: u64,
+    produced: u64,
+    expected: u64,
+    threads: Vec<(String, f64)>,
+}
+
+fn run_case(
+    engine: &EngineHandle,
+    mode: &AtomicU8,
+    sampler: &mut ThreadSampler,
+    case: &Case,
+    window: Duration,
+) -> Outcome {
+    mode.store(case.mode as u8, Ordering::Relaxed);
+    if case.editor {
+        engine.set_framebuffer_enabled(true);
+        engine.set_hd_enabled(true);
+    }
+    let mut hd_gen = 0;
+    hold(engine, case.editor, &mut hd_gen, SETTLE);
+
+    // The first call only takes the per-thread baseline; the second, at the end, reports the window.
+    sampler.sample(Duration::ZERO);
+    let start = read(engine);
+    hold(engine, case.editor, &mut hd_gen, window);
+    let end = read(engine);
+    let threads = sampler.sample(end.at - start.at);
+
+    if case.editor {
+        engine.set_framebuffer_enabled(false);
+        engine.set_hd_enabled(false);
+    }
+
+    let wall_ns = (end.at - start.at).as_nanos() as f64;
+    let cpu_pct = match (start.cpu, end.cpu) {
+        (Some(a), Some(b)) => Some(b.cpu_ns.saturating_sub(a.cpu_ns) as f64 / wall_ns * 100.0),
+        _ => None,
+    };
+    Outcome {
+        name: case.name,
+        cpu_pct,
+        worker_pct: end.busy_nanos.saturating_sub(start.busy_nanos) as f64 / wall_ns * 100.0,
+        underruns: end.underruns.saturating_sub(start.underruns),
+        produced: end.produced.saturating_sub(start.produced),
+        expected: (RATE as f64 * window.as_secs_f64()) as u64,
+        threads,
+    }
+}
+
+fn fmt_cpu(pct: Option<f64>) -> String {
+    pct.map_or_else(|| "n/a".into(), |p| format!("{p:.1} %"))
+}
+
+fn fmt_threads(threads: &[(String, f64)]) -> String {
+    if threads.is_empty() {
+        return "none at or above 5 %".into();
+    }
+    threads.iter().map(|(name, pct)| format!("{name} {pct:.0}%")).collect::<Vec<_>>().join(", ")
+}
+
+fn print_outcome(o: &Outcome) {
+    println!("{}", o.name);
+    println!(
+        "  process cpu {}  worker busy {:.1} %  underrun frames {}  produced {} / {}",
+        fmt_cpu(o.cpu_pct),
+        o.worker_pct,
+        o.underruns,
+        o.produced,
+        o.expected
+    );
+    println!("  threads: {}", fmt_threads(&o.threads));
+}
+
+fn markdown(os: &str, arch: &str, cores: impl std::fmt::Display, seconds: u64, outcomes: &[Outcome]) -> String {
+    let mut md = String::new();
+    let _ = writeln!(md, "## CPU soak: {os} {arch}, {cores} cores, {seconds} s per case\n");
+    md.push_str("| case | process CPU | worker busy | underrun frames | produced / expected |\n");
+    md.push_str("|---|---:|---:|---:|---:|\n");
+    for o in outcomes {
+        let _ = writeln!(
+            md,
+            "| {} | {} | {:.1} % | {} | {} / {} |",
+            o.name,
+            fmt_cpu(o.cpu_pct),
+            o.worker_pct,
+            o.underruns,
+            o.produced,
+            o.expected
+        );
+    }
+    md.push('\n');
+    for o in outcomes {
+        let _ = writeln!(md, "### {}\n\nthreads: {}\n", o.name, fmt_threads(&o.threads));
+    }
+    md
+}
+
+fn run() -> Result<(), Box<dyn Error>> {
+    // As the plugin does (`quiet_logging` in src/lib.rs): Cranelift logs every compiled function at
+    // info level, hundreds of megabytes a minute, which would swamp both the output and the numbers.
+    if std::env::var_os("VXT_LOG_INFO").is_none() {
+        log::set_max_level(log::LevelFilter::Warn);
+    }
+    let args: Vec<String> = std::env::args().collect();
+    if !(3..=4).contains(&args.len()) {
+        return Err("usage: cpu_soak <package.zip> <cache-dir> [seconds-per-case]".into());
+    }
+    let seconds: u64 = args.get(3).map_or(Ok(60), |s| s.parse())?;
+    let window = Duration::from_secs(seconds);
+    let cores = std::thread::available_parallelism()?;
+    let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+    println!("os {os} arch {arch} cores {cores}");
+
+    let mut engine = Engine::start(Config::new(&args[1], &args[2]))?;
+    match engine.wait_ready(BOOT_TIMEOUT) {
+        Status::Ready { from_cache, elapsed } => {
+            println!("ready: from_cache {from_cache}, elapsed {elapsed:.1?}");
+        }
+        other => return Err(format!("engine not ready: {other:?}").into()),
+    }
+
+    let Some(mut port) = engine.take_audio() else {
+        return Err("the engine has no audio port".into());
+    };
+    let mode = Arc::new(AtomicU8::new(Mode::Pull as u8));
+    let host_mode = Arc::clone(&mode);
+    let host_thread = std::thread::Builder::new()
+        .name("soak-host".into())
+        .spawn(move || host(&mut port, &host_mode))?;
+
+    let mut sampler = ThreadSampler::default();
+    let mut outcomes = Vec::with_capacity(CASES.len());
+    for case in &CASES {
+        let outcome = run_case(&engine, &mode, &mut sampler, case, window);
+        print_outcome(&outcome);
+        outcomes.push(outcome);
+    }
+
+    mode.store(Mode::Exit as u8, Ordering::Relaxed);
+    host_thread.join().map_err(|_| "the soak-host thread panicked")?;
+    drop(engine);
+
+    if let Some(path) = std::env::var_os("GITHUB_STEP_SUMMARY").filter(|p| !p.is_empty()) {
+        let md = markdown(os, arch, cores, seconds, &outcomes);
+        OpenOptions::new().create(true).append(true).open(path)?.write_all(md.as_bytes())?;
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("cpu_soak: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

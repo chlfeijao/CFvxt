@@ -1,14 +1,19 @@
-//! CPU use of the process and of its threads, for the perf log (macOS; other systems get empty
-//! readings).
+//! CPU use of the process and of its threads, for the perf log and the soak runner (macOS and
+//! Windows; other systems get empty readings).
 //!
 //! The host runs in the same process, so the threads listed here include the host's audio and UI
-//! threads, which is what the log is for. Every reading releases the thread ports and the thread
-//! list it was given.
+//! threads, which is what the log is for. Every reading releases the thread handles and lists it
+//! was given.
+
+use std::collections::HashMap;
+use std::time::Duration;
 
 /// The process's CPU time and involuntary context switches, cumulative since it started.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ProcessCpu {
+    /// User plus kernel CPU time of the whole process, in nanoseconds.
     pub cpu_ns: u64,
+    /// Involuntary context switches. macOS only: Windows has no cheap count, so it is always 0.
     pub nivcsw: u64,
 }
 
@@ -17,15 +22,66 @@ const MIN_PERCENT: f64 = 5.0;
 /// At most this many threads are listed per interval.
 const MAX_LISTED: usize = 12;
 
+/// One thread at one moment: its id, its name, and its CPU time since it started.
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code, reason = "no platform reader"))]
+struct Reading {
+    id: u64,
+    name: String,
+    cpu_ns: u64,
+}
+
+/// Keeps each thread's CPU time from the previous reading, to give the time of an interval.
+#[derive(Default)]
+pub struct ThreadSampler {
+    primed: bool,
+    prev: HashMap<u64, u64>,
+}
+
+impl ThreadSampler {
+    /// Reads every thread and returns those that used at least 5 % of `interval` since the previous
+    /// call, busiest first, at most 12 of them, as `(name, percent of one core)`. The first call
+    /// only takes baselines and returns nothing.
+    #[allow(clippy::cast_precision_loss, reason = "percentages for a log line")]
+    pub fn sample(&mut self, interval: Duration) -> Vec<(String, f64)> {
+        let readings = imp::read_threads();
+        let first = !self.primed;
+        self.primed = true;
+        let secs = interval.as_secs_f64();
+        let mut next = HashMap::with_capacity(readings.len());
+        let mut rows = Vec::new();
+        for r in readings {
+            let before = self.prev.get(&r.id).copied().unwrap_or(0);
+            if !first && secs > 0.0 {
+                let pct = r.cpu_ns.saturating_sub(before) as f64 / (secs * 1e9) * 100.0;
+                if pct >= MIN_PERCENT {
+                    rows.push((r.name, pct));
+                }
+            }
+            next.insert(r.id, r.cpu_ns);
+        }
+        // Threads that exited are dropped, so the map holds only live threads.
+        self.prev = next;
+        if first || secs <= 0.0 {
+            return Vec::new();
+        }
+        rows.sort_by(|a, b| b.1.total_cmp(&a.1));
+        rows.truncate(MAX_LISTED);
+        rows
+    }
+}
+
+/// The process's CPU time and involuntary context switches, or `None` where there is no reader.
+#[must_use]
+pub fn process_cpu() -> Option<ProcessCpu> {
+    imp::process_cpu()
+}
+
 #[cfg(target_os = "macos")]
-#[allow(clippy::cast_precision_loss, reason = "percentages for a log line")]
 mod imp {
-    use std::collections::HashMap;
     use std::ffi::CStr;
     use std::os::raw::c_char;
-    use std::time::Duration;
 
-    use super::{MAX_LISTED, MIN_PERCENT, ProcessCpu};
+    use super::{ProcessCpu, Reading};
 
     /// A `timeval` or `time_value_t` (seconds and microseconds) in nanoseconds.
     fn ns(seconds: i64, micros: i64) -> u64 {
@@ -46,13 +102,6 @@ mod imp {
         let cpu_ns = ns(usage.ru_utime.tv_sec, i64::from(usage.ru_utime.tv_usec))
             .saturating_add(ns(usage.ru_stime.tv_sec, i64::from(usage.ru_stime.tv_usec)));
         Some(ProcessCpu { cpu_ns, nivcsw: u64::try_from(usage.ru_nivcsw).unwrap_or(0) })
-    }
-
-    /// One thread at one moment: its id, its name, and its CPU time since it started.
-    struct Reading {
-        id: u64,
-        name: String,
-        cpu_ns: u64,
     }
 
     /// Read one thread through its port. The caller releases the port.
@@ -112,7 +161,7 @@ mod imp {
     }
 
     /// Every thread of the process. All ports and the list are released before returning.
-    fn read_threads() -> Vec<Reading> {
+    pub fn read_threads() -> Vec<Reading> {
         // SAFETY: `mach_task_self` returns the task port of this process; it is not released.
         let task = unsafe { mach2::traps::mach_task_self() };
         let mut list: libc::thread_act_array_t = std::ptr::null_mut();
@@ -139,70 +188,142 @@ mod imp {
         unsafe { libc::vm_deallocate(task, list as libc::vm_address_t, bytes) };
         out
     }
+}
 
-    /// Keeps each thread's CPU time from the previous reading, to give the time of an interval.
-    #[derive(Default)]
-    pub struct ThreadSampler {
-        primed: bool,
-        prev: HashMap<u64, u64>,
+#[cfg(windows)]
+mod imp {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentProcessId, GetProcessTimes, GetThreadDescription, GetThreadTimes,
+        OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
+    };
+
+    use super::{ProcessCpu, Reading};
+
+    /// A zeroed `FILETIME`, for the out-parameters of the time calls.
+    const ZERO_TIME: FILETIME = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+
+    /// A `FILETIME` (100 ns units in two halves) in nanoseconds.
+    fn filetime_ns(t: &FILETIME) -> u64 {
+        ((u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)).saturating_mul(100)
     }
 
-    impl ThreadSampler {
-        pub fn sample(&mut self, interval: Duration) -> Vec<(String, f64)> {
-            let readings = read_threads();
-            let first = !self.primed;
-            self.primed = true;
-            let secs = interval.as_secs_f64();
-            let mut next = HashMap::with_capacity(readings.len());
-            let mut rows = Vec::new();
-            for r in readings {
-                let before = self.prev.get(&r.id).copied().unwrap_or(0);
-                if !first && secs > 0.0 {
-                    let pct = r.cpu_ns.saturating_sub(before) as f64 / (secs * 1e9) * 100.0;
-                    if pct >= MIN_PERCENT {
-                        rows.push((r.name, pct));
-                    }
-                }
-                next.insert(r.id, r.cpu_ns);
-            }
-            // Threads that exited are dropped, so the map holds only live threads.
-            self.prev = next;
-            if first || secs <= 0.0 {
-                return Vec::new();
-            }
-            rows.sort_by(|a, b| b.1.total_cmp(&a.1));
-            rows.truncate(MAX_LISTED);
-            rows
+    /// The process's kernel plus user CPU time. Windows has no cheap involuntary-switch count.
+    pub fn process_cpu() -> Option<ProcessCpu> {
+        let (mut creation, mut exit, mut kernel, mut user) = (ZERO_TIME, ZERO_TIME, ZERO_TIME, ZERO_TIME);
+        // SAFETY: `GetCurrentProcess` returns a pseudo-handle that needs no closing; the four
+        // out-pointers are live `FILETIME`s that the call writes into.
+        let ok = unsafe {
+            GetProcessTimes(
+                GetCurrentProcess(),
+                &raw mut creation,
+                &raw mut exit,
+                &raw mut kernel,
+                &raw mut user,
+            )
+        };
+        if ok == 0 {
+            return None;
         }
+        Some(ProcessCpu { cpu_ns: filetime_ns(&kernel).saturating_add(filetime_ns(&user)), nivcsw: 0 })
+    }
+
+    /// The thread's description, or `None` if it has none or the call fails. The buffer that
+    /// `GetThreadDescription` allocates is freed before returning.
+    fn thread_name(handle: HANDLE) -> Option<String> {
+        let mut raw: *mut u16 = std::ptr::null_mut();
+        // SAFETY: `handle` is an open thread handle with query access; `raw` is a live out-pointer.
+        let hr = unsafe { GetThreadDescription(handle, &raw mut raw) };
+        if raw.is_null() {
+            return None;
+        }
+        let name = if hr >= 0 {
+            let mut len = 0;
+            // SAFETY: on success `raw` points at a NUL-terminated UTF-16 string, valid until freed
+            // below, so every offset up to and including the terminator is readable.
+            while unsafe { *raw.add(len) } != 0 {
+                len += 1;
+            }
+            // SAFETY: the `len` code units before the terminator were just read and are still live.
+            let wide = unsafe { std::slice::from_raw_parts(raw, len) };
+            Some(String::from_utf16_lossy(wide))
+        } else {
+            None
+        };
+        // SAFETY: `raw` was allocated by `GetThreadDescription` (with `LocalAlloc`) and is freed
+        // exactly once, after the last use above.
+        unsafe { LocalFree(raw.cast()) };
+        name.filter(|n| !n.is_empty())
+    }
+
+    /// Read one thread by id, or `None` if it cannot be opened (for example it just exited).
+    fn read_thread(tid: u32) -> Option<Reading> {
+        // SAFETY: plain call; a null return (checked below) means the thread could not be opened.
+        let handle = unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, tid) };
+        if handle.is_null() {
+            return None;
+        }
+        let (mut creation, mut exit, mut kernel, mut user) = (ZERO_TIME, ZERO_TIME, ZERO_TIME, ZERO_TIME);
+        // SAFETY: `handle` is an open thread handle with query access; the out-pointers are live.
+        let ok = unsafe {
+            GetThreadTimes(handle, &raw mut creation, &raw mut exit, &raw mut kernel, &raw mut user)
+        };
+        let reading = (ok != 0).then(|| Reading {
+            id: u64::from(tid),
+            name: thread_name(handle).unwrap_or_else(|| format!("tid{tid}")),
+            cpu_ns: filetime_ns(&kernel).saturating_add(filetime_ns(&user)),
+        });
+        // SAFETY: `handle` came from `OpenThread` above and is closed exactly once.
+        unsafe { CloseHandle(handle) };
+        reading
+    }
+
+    /// Every thread of the process, from a toolhelp snapshot. The snapshot and every thread handle
+    /// are closed before returning.
+    pub fn read_threads() -> Vec<Reading> {
+        // SAFETY: plain call; the result is checked against `INVALID_HANDLE_VALUE` below.
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
+            return Vec::new();
+        }
+        // SAFETY: plain call with no arguments.
+        let pid = unsafe { GetCurrentProcessId() };
+        let size = u32::try_from(std::mem::size_of::<THREADENTRY32>()).unwrap_or(0);
+        let mut entry = THREADENTRY32 { dwSize: size, ..THREADENTRY32::default() };
+        let mut out = Vec::new();
+        // SAFETY: `snapshot` is a valid snapshot handle and `entry.dwSize` is set, as the call requires.
+        let mut more = unsafe { Thread32First(snapshot, &raw mut entry) } != 0;
+        while more {
+            if entry.th32OwnerProcessID == pid
+                && let Some(reading) = read_thread(entry.th32ThreadID)
+            {
+                out.push(reading);
+            }
+            entry.dwSize = size;
+            // SAFETY: as for `Thread32First`; `entry` is the same live, sized structure.
+            more = unsafe { Thread32Next(snapshot, &raw mut entry) } != 0;
+        }
+        // SAFETY: `snapshot` came from `CreateToolhelp32Snapshot` and is closed exactly once.
+        unsafe { CloseHandle(snapshot) };
+        out
     }
 }
 
-#[cfg(target_os = "macos")]
-pub use imp::ThreadSampler;
+/// Other systems have no readings.
+#[cfg(not(any(target_os = "macos", windows)))]
+mod imp {
+    use super::{ProcessCpu, Reading};
 
-/// The process's CPU time and involuntary context switches, or `None` off macOS.
-#[cfg(target_os = "macos")]
-#[must_use]
-pub fn process_cpu() -> Option<ProcessCpu> {
-    imp::process_cpu()
-}
+    /// No process reading on this platform.
+    pub fn process_cpu() -> Option<ProcessCpu> {
+        None
+    }
 
-/// Off macOS there are no readings.
-#[cfg(not(target_os = "macos"))]
-#[must_use]
-pub fn process_cpu() -> Option<ProcessCpu> {
-    None
-}
-
-/// Off macOS the sampler lists no threads.
-#[cfg(not(target_os = "macos"))]
-#[derive(Default)]
-pub struct ThreadSampler;
-
-#[cfg(not(target_os = "macos"))]
-impl ThreadSampler {
-    /// Returns no threads on this platform.
-    pub fn sample(&mut self, _interval: std::time::Duration) -> Vec<(String, f64)> {
+    /// No thread readings on this platform.
+    pub fn read_threads() -> Vec<Reading> {
         Vec::new()
     }
 }
@@ -214,7 +335,7 @@ mod tests {
 
     /// A busy thread shows up by name with most of an interval's CPU. The first call only takes
     /// baselines; the busy thread is alive for the whole sampled interval.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     #[test]
     fn the_sampler_reports_a_busy_named_thread() {
         use std::time::Instant;

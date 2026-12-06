@@ -4200,6 +4200,7 @@ dependencies = [
  "serde_json",
  "ureq",
  "vxt-engine",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

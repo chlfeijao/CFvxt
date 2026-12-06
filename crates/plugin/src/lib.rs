@@ -23,7 +23,8 @@ pub mod native_ui;
 mod perf;
 mod skin;
 mod state;
-mod threads;
+/// CPU use of the process and its threads; also used by the `cpu_soak` example.
+pub mod threads;
 mod update;
 pub mod window_scale;
 
