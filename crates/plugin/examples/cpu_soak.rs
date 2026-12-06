@@ -9,8 +9,8 @@
 //! Usage: `cargo run --release --features profiling --example cpu_soak -- <package.zip> <cache-dir>
 //! [seconds-per-case] [warm-up-seconds]`
 //!
-//! The warm-up (default 0) pulls audio before the first case, so the JIT's start-up compiles are
-//! over before anything is measured.
+//! The warm-up (default 0) pulls audio and plays the chord sequence before the first case, so the
+//! JIT's compiles for idle and play code are over before anything is measured.
 //!
 //! Prints a block per case to stdout. When `GITHUB_STEP_SUMMARY` is set, also appends a Markdown
 //! section to that file.
@@ -331,7 +331,7 @@ fn print_counters(a: &ProfileCounters, b: &ProfileCounters) {
     );
     let (ja, jb) = (&a.jit, &b.jit);
     println!(
-        "  jit per emulated s: runs {}  entries {} (steps/entry {:.1})  block steps {}  fallback steps {}  exit mmio {}  exit code-page {}  exit exc {}  pending lookups {}  compiled +{}  installs +{}",
+        "  jit per emulated s: runs {}  entries {} (steps/entry {:.1})  block steps {}  fallback steps {}  exit mmio {}  exit code-page {}  exit exc {}  pending lookups {}  compiled +{}  installs +{}  regions +{}  compile ms {:.1}",
         n(ja.runs, jb.runs),
         n(ja.block_entries, jb.block_entries),
         ratio(d(ja.block_steps, jb.block_steps), d(ja.block_entries, jb.block_entries)),
@@ -343,6 +343,8 @@ fn print_counters(a: &ProfileCounters, b: &ProfileCounters) {
         n(ja.pending_lookups, jb.pending_lookups),
         n(ja.compiled, jb.compiled),
         n(ja.async_installs, jb.async_installs),
+        n(ja.regions_formed, jb.regions_formed),
+        n(ja.compile_nanos, jb.compile_nanos) as f64 / 1e6,
     );
     let (ia, ib) = (&a.idle, &b.idle);
     println!(
@@ -417,7 +419,9 @@ fn run() -> Result<(), Box<dyn Error>> {
 
     if !warm_up.is_zero() {
         println!("warm-up: {warm_up:?}");
+        mode.store(Mode::Play as u8, Ordering::Relaxed);
         hold(&engine, false, &mut 0, warm_up);
+        mode.store(Mode::Pull as u8, Ordering::Relaxed);
     }
     let mut sampler = ThreadSampler::default();
     let mut outcomes = Vec::with_capacity(CASES.len());
