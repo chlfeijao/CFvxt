@@ -8,14 +8,16 @@
 pub mod cpu;
 pub mod decode;
 mod disasm;
+pub mod effects;
 mod exec_ctrl;
 mod exec_fpu;
 mod exec_int;
 #[cfg(test)]
 pub(crate) mod testutil;
 
-pub use cpu::{Cpu, Exception, Flow, StepResult};
+pub use cpu::{Cpu, Exception, Flow, MayDiffer, StepResult};
 pub use disasm::disassemble;
+pub use effects::{Effects, effects};
 
 /// The system bus as seen by the CPU.
 pub trait Bus {

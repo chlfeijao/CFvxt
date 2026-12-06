@@ -507,6 +507,7 @@ impl Machine {
         let start = self.cpu.clone();
         let (c0, s0, r0) = (self.cycles, self.steps, self.cpu.retired);
         let store0 = self.cpu.store_ops();
+        let (ccn0, exc0) = (self.cpu.ccn_reads(), self.cpu.exceptions());
         let mut obs = idle::Observation::default();
         let mut pcs = Vec::new();
         let mut ends = Vec::new();
@@ -545,12 +546,14 @@ impl Machine {
             }
             Some(Ok(())) => {
                 self.idle.accepted_at(head);
-                let fp = idle::Footprint::of(&obs, &pcs);
+                let fp = idle::Footprint::of(&obs, &pcs, &self.board);
+                let internal = (self.cpu.ccn_reads() - ccn0, self.cpu.exceptions() - exc0);
                 let (n, len, instructions) = (self.steps - s0, self.cycles - c0, self.cpu.retired - r0);
                 self.idle.stats.observed += 1;
                 self.idle.stats.accepted += 1;
                 // The proof is built before the skip, from the bytes the iteration left as it found them.
-                match idle::CachedProof::build(start, pcs.clone(), ends.clone(), (n, len, instructions), fp.clone(), &self.board) {
+                let counts = (n, len, instructions);
+                match idle::CachedProof::build(start, pcs.clone(), ends.clone(), counts, fp.clone(), &self.board, internal) {
                     Some(proof) => {
                         self.skip_proven(&proof.pcs, &proof.ends, &proof.fp, (n, len, instructions));
                         self.idle.keep(proof);
@@ -575,6 +578,8 @@ impl Machine {
             self.steps > before
         };
         if skipped {
+            // The skipped iterations leave the registers they write as the proof's iteration did.
+            proof.restore_written(&mut self.cpu);
             self.idle.accepted_at(head);
             self.idle.stats.cached += 1;
         }
@@ -1049,6 +1054,57 @@ mod idle_skip_tests {
         let b = same_as_stepping(stable_loop(0x0C00_2000), stable_loop(0x0C00_2000), 100_000);
         assert!(b.skipped_cycles > 90_000, "the loop should be skipped: {} cycles", b.skipped_cycles);
         assert!(b.idle.stats.accepted > 0);
+    }
+
+    /// A wait loop like the firmware's: `mov.l @r4,r1; tst r1,r1; bt skip; mov.l @r7,r0;
+    /// mov r0,r6; cmp/eq r6,r5; skip: bra head; nop`. With the flag at `@r4` set it loads the word
+    /// at `@r7` into r0, copies it to r6 and compares it with r5; with the flag clear it leaves r0
+    /// and r6 alone. r5 equals the word, so T is set at the head on both paths.
+    fn wait_loop() -> Machine {
+        let code = [0x6142, 0x2118, 0x8902, 0x6072, 0x6603, 0x3560, bra(HEAD + 12, HEAD), 0x0009];
+        let mut m = machine(&code, 0x0C00_2000);
+        sh4::Bus::write32(&mut m.board, 0x0C00_2000, 1);
+        sh4::Bus::write32(&mut m.board, 0x0C00_2010, 0x1234);
+        (m.cpu.r[5], m.cpu.r[7]) = (0x1234, 0x0C00_2010);
+        m
+    }
+
+    #[test]
+    fn a_proof_is_reused_when_only_overwritten_or_unused_state_differs() {
+        let mut a = wait_loop();
+        let mut b = wait_loop();
+        b.idle_skip = true;
+        a.run_cycles(100_000);
+        b.run_cycles(100_000);
+        assert_eq!(a.state_bytes(), b.state_bytes());
+        assert!(b.idle.stats.accepted > 0, "the loop is proven on its first entry");
+        // Enter again from other code, which leaves different values in r0, r6, FPUL, SPC and
+        // INTEVT and clears the flag: the loop now skips the load. One iteration and the load of
+        // the next run, then the flag is set again (as a DMA transfer or another CPU path would):
+        // the next head visit repeats the previous one, with the stale registers, and the next
+        // iteration takes the loading path of the first entry.
+        for m in [&mut a, &mut b] {
+            m.cpu.pc = HEAD;
+            (m.cpu.r[0], m.cpu.r[6], m.cpu.fpul, m.cpu.spc) = (0xDEAD, 0xBEEF, 0x77, 0x0C00_3000);
+            m.cpu.ccn.intevt = 0x400;
+            sh4::Bus::write32(&mut m.board, 0x0C00_2000, 0);
+            for _ in 0..5 {
+                m.step();
+            }
+            assert_eq!(m.cpu.pc, HEAD + 2, "just after the flag load");
+            sh4::Bus::write32(&mut m.board, 0x0C00_2000, 1);
+        }
+        assert_eq!(a.state_bytes(), b.state_bytes());
+        let cached = b.idle.stats.cached;
+        let stop = a.cycles + 100_000;
+        a.run_cycles(stop);
+        b.run_cycles(stop);
+        assert_eq!(a.state_bytes(), b.state_bytes(), "skipping changed the machine state");
+        assert_eq!((a.steps, a.cycles, a.cpu.retired), (b.steps, b.cycles, b.cpu.retired));
+        assert!(a.cpu.same_architectural_state(&b.cpu));
+        assert_eq!((b.cpu.r[0], b.cpu.r[6], b.cpu.fpul), (0x1234, 0x1234, 0x77));
+        assert!(b.idle.stats.cached > cached, "the second entry reuses the first proof: {:?}", b.idle.stats);
+        assert!(b.skipped_cycles > 180_000, "both entries are skipped: {} cycles", b.skipped_cycles);
     }
 
     #[test]

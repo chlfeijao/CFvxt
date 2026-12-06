@@ -197,18 +197,45 @@ pub struct Cpu {
     /// Stores issued through [`Cpu::write8`], [`Cpu::write16`], [`Cpu::write32`] and PREF
     /// flushes since reset. Transient: used to recognise store-free loops, not part of the state.
     #[serde(skip)]
-    store_ops: StoreOps,
+    store_ops: Transient,
+    /// Loads of the CCN registers (P4 `0xFF00_0000..0xFF00_0040`) through [`Cpu::read8`],
+    /// [`Cpu::read16`] and [`Cpu::read32`] since reset. Transient, like `store_ops`.
+    #[serde(skip)]
+    ccn_reads: Transient,
+    /// General exceptions raised (TRAPA, illegal instructions, address errors, FPU disabled)
+    /// since reset; accepted interrupts are not counted. Transient, like `store_ops`.
+    #[serde(skip)]
+    exceptions: Transient,
 }
 
-/// The transient store counter. Left out of `Debug` so that a restored CPU prints the same
+/// A transient counter. Left out of `Debug` so that a restored CPU prints the same
 /// architectural state as the one it was saved from.
 #[derive(Clone, Copy, Default)]
-pub struct StoreOps(u64);
+pub struct Transient(u64);
 
-impl std::fmt::Debug for StoreOps {
+impl std::fmt::Debug for Transient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("StoreOps")
+        f.write_str("Transient")
     }
+}
+
+/// Parts of the CPU state that [`Cpu::same_state_except`] lets differ. Every other field of
+/// [`Cpu::same_architectural_state`] is compared.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MayDiffer {
+    /// General registers of the visible bank, bit `i` for `Ri`.
+    pub r: u16,
+    /// `fr`, `fpul` and `fpscr`.
+    pub fpu: bool,
+    /// `ssr`, `spc`, `sgr` and `dbr`.
+    pub exc: bool,
+    /// The CCN event registers: `intevt`, `expevt`, `tra` and `tea`.
+    pub events: bool,
+}
+
+impl MayDiffer {
+    /// Nothing may differ: the comparison is [`Cpu::same_architectural_state`].
+    pub const NOTHING: Self = Self { r: 0, fpu: false, exc: false, events: false };
 }
 
 /// Outcome of [`Cpu::step_at`].
@@ -254,7 +281,9 @@ impl Cpu {
             sq: [[0; 8]; 2],
             mmu_warned: false,
             retired: 0,
-            store_ops: StoreOps::default(),
+            store_ops: Transient::default(),
+            ccn_reads: Transient::default(),
+            exceptions: Transient::default(),
         };
         cpu.reset();
         cpu
@@ -279,39 +308,41 @@ impl Cpu {
 
     /// Whether two CPUs hold the same architectural state: every register, control register,
     /// the CCN and store-queue state, the delay-slot and sleep flags. The retired-instruction
-    /// counter and the transient store counter are not part of it.
+    /// counter and the transient counters are not part of it.
     #[must_use]
     pub fn same_architectural_state(&self, other: &Cpu) -> bool {
-        self.r == other.r
+        self.same_state_except(other, MayDiffer::NOTHING)
+    }
+
+    /// [`Cpu::same_architectural_state`], except that the fields in `may` are not compared.
+    #[must_use]
+    pub fn same_state_except(&self, other: &Cpu, may: MayDiffer) -> bool {
+        let gprs = (0..16).all(|i| may.r & (1 << i) != 0 || self.r[i] == other.r[i]);
+        let fpu = may.fpu || (self.fpscr == other.fpscr && self.fpul == other.fpul && self.fr == other.fr);
+        let exc = may.exc
+            || (self.ssr == other.ssr && self.spc == other.spc && self.sgr == other.sgr && self.dbr == other.dbr);
+        let (a, b) = (&self.ccn, &other.ccn);
+        let events =
+            may.events || (a.tra == b.tra && a.expevt == b.expevt && a.intevt == b.intevt && a.tea == b.tea);
+        gprs && fpu && exc && events
             && self.r_bank == other.r_bank
             && self.sr == other.sr
             && self.gbr == other.gbr
             && self.vbr == other.vbr
-            && self.ssr == other.ssr
-            && self.spc == other.spc
-            && self.sgr == other.sgr
-            && self.dbr == other.dbr
             && self.mach == other.mach
             && self.macl == other.macl
             && self.pr == other.pr
             && self.pc == other.pc
-            && self.fpscr == other.fpscr
-            && self.fpul == other.fpul
-            && self.fr == other.fr
-            && self.ccn.pteh == other.ccn.pteh
-            && self.ccn.ptel == other.ccn.ptel
-            && self.ccn.ttb == other.ccn.ttb
-            && self.ccn.tea == other.ccn.tea
-            && self.ccn.mmucr == other.ccn.mmucr
-            && self.ccn.basra == other.ccn.basra
-            && self.ccn.basrb == other.ccn.basrb
-            && self.ccn.ccr == other.ccn.ccr
-            && self.ccn.tra == other.ccn.tra
-            && self.ccn.expevt == other.ccn.expevt
-            && self.ccn.intevt == other.ccn.intevt
-            && self.ccn.ptea == other.ccn.ptea
-            && self.ccn.qacr0 == other.ccn.qacr0
-            && self.ccn.qacr1 == other.ccn.qacr1
+            && a.pteh == b.pteh
+            && a.ptel == b.ptel
+            && a.ttb == b.ttb
+            && a.mmucr == b.mmucr
+            && a.basra == b.basra
+            && a.basrb == b.basrb
+            && a.ccr == b.ccr
+            && a.ptea == b.ptea
+            && a.qacr0 == b.qacr0
+            && a.qacr1 == b.qacr1
             && self.in_slot == other.in_slot
             && self.sleeping == other.sleeping
             && self.sq == other.sq
@@ -430,6 +461,15 @@ impl Cpu {
         }
     }
 
+    /// Internal on-chip read for a load, counted in `ccn_reads` when it reads a CCN register.
+    #[inline]
+    fn internal_load(&mut self, p4: u32) -> Option<u32> {
+        if Self::ccn_index(p4).is_some() {
+            self.ccn_reads.0 += 1;
+        }
+        self.internal_read(p4)
+    }
+
     /// Internal on-chip read; `None` means "pass to the bus".
     fn internal_read(&self, p4: u32) -> Option<u32> {
         if let Some(i) = Self::ccn_index(p4) {
@@ -464,7 +504,7 @@ impl Cpu {
     pub fn read8<B: Bus>(&mut self, bus: &mut B, va: u32) -> ExResult<u8> {
         Ok(match Self::p4(va) {
             None => bus.read8(va & 0x1FFF_FFFF),
-            Some(p4) => match self.internal_read(p4 & !3) {
+            Some(p4) => match self.internal_load(p4 & !3) {
                 Some(w) => (w >> ((p4 & 3) * 8)) as u8,
                 None => bus.read8(p4),
             },
@@ -482,7 +522,7 @@ impl Cpu {
         }
         Ok(match Self::p4(va) {
             None => bus.read16(va & 0x1FFF_FFFF),
-            Some(p4) => match self.internal_read(p4 & !3) {
+            Some(p4) => match self.internal_load(p4 & !3) {
                 Some(w) => (w >> ((p4 & 2) * 8)) as u16,
                 None => bus.read16(p4),
             },
@@ -500,7 +540,7 @@ impl Cpu {
         }
         Ok(match Self::p4(va) {
             None => bus.read32(va & 0x1FFF_FFFF),
-            Some(p4) => self.internal_read(p4).unwrap_or_else(|| bus.read32(p4)),
+            Some(p4) => self.internal_load(p4).unwrap_or_else(|| bus.read32(p4)),
         })
     }
 
@@ -509,6 +549,20 @@ impl Cpu {
     #[inline]
     pub const fn store_ops(&self) -> u64 {
         self.store_ops.0
+    }
+
+    /// Number of CCN register loads since reset (see the `ccn_reads` field).
+    #[must_use]
+    #[inline]
+    pub const fn ccn_reads(&self) -> u64 {
+        self.ccn_reads.0
+    }
+
+    /// Number of general exceptions raised since reset (see the `exceptions` field).
+    #[must_use]
+    #[inline]
+    pub const fn exceptions(&self) -> u64 {
+        self.exceptions.0
     }
 
     /// Write a byte.
@@ -632,6 +686,7 @@ impl Cpu {
     /// Enter a general exception. `pc` is the faulting instruction, `branch_pc` the branch
     /// owning the delay slot when the fault happened in a slot.
     fn raise(&mut self, e: Exception, pc: u32, branch_pc: Option<u32>) {
+        self.exceptions.0 += 1;
         let spc = match e {
             Exception::Trap(_) => pc.wrapping_add(2),
             _ => branch_pc.unwrap_or(pc),

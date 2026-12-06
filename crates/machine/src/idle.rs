@@ -45,20 +45,36 @@
 //!
 //! Proof reuse. The same loop is proven again and again, with the same result. An accepted proof
 //! is therefore kept as a [`CachedProof`] (per head): the start state, the iteration's PCs, cycle
-//! ends and counts, its [`Footprint`], and a copy of every RAM byte in the footprint. The next time
-//! the machine reaches the head, the proof applies when the CPU state equals the stored start state
-//! (`same_architectural_state`), every stored byte still equals the RAM, and no interrupt would be
-//! taken. This is exact because an accepted iteration is a function of the CPU state and of the
-//! bytes it reads, fetches and stores, and by (c) its stores leave every byte as it found it. Both
-//! are compared. A proof whose footprint has any byte outside RAM (flash, say) is never kept. The
-//! skip itself is
-//! unchanged: the same event cap and the same count of whole iterations before it, so no event
-//! falls inside the window. A proof that does not apply, or leaves no whole iteration before the
-//! next event, falls back to executing and proving the iteration.
+//! ends and counts, its [`Footprint`] (every instruction fetch included, the slot of a delayed
+//! branch too), and a copy of every RAM byte in the footprint. The next time the machine reaches
+//! the head, the proof applies when every stored byte still equals the RAM, no interrupt would be
+//! taken, and the CPU state equals the stored start state except for parts the iteration provably
+//! does not depend on. From the opcodes of its steps (read from the stored bytes; see
+//! [`sh4::Effects`]) the proof knows the general registers the iteration reads before writing
+//! them (`live_in`), the ones it writes, and whether it touches the FPU state (`fr`, `fpul`,
+//! `fpscr`), `ssr`/`spc`/`sgr`/`dbr`, or (through a CCN load) the CCN event registers. A general
+//! register outside `live_in` may differ, and so may those other groups when untouched (the CCN
+//! event registers only when `ssr`..`dbr` are untouched too). `sr`, the other register bank and
+//! everything else are always compared. An iteration with an instruction the classification
+//! does not cover (SR writes, RTE, banked registers, TRAPA, SLEEP, illegal opcodes), one that
+//! raised an exception or stored into its own code, or one that started asleep, is *strict*: it
+//! applies only to an equal start state.
+//!
+//! This is exact. An accepted iteration is a function of its live-in registers, the compared
+//! fields and the bytes it reads, fetches and stores (by (c) its stores leave every byte as it
+//! found them); these are equal, so it computes the same values. Fields it neither reads nor
+//! writes keep their values, and fields it writes end where the proof's iteration ended them: at
+//! the proof's start values. So after a reuse that skips at least one iteration the machine sets
+//! every written register to its start value ([`CachedProof::restore_written`]), which is what
+//! executing the iterations would have left. A proof whose footprint has any byte outside RAM
+//! (flash, say) is never kept. The skip itself is unchanged: the same event cap and the same count
+//! of whole iterations before it, so no event falls inside the window. A proof that does not
+//! apply, or leaves no whole iteration before the next event, falls back to executing and proving
+//! the iteration.
 
 use std::collections::BTreeMap;
 
-use sh4::Cpu;
+use sh4::{Cpu, MayDiffer};
 
 use crate::board::{Board, Region};
 
@@ -402,9 +418,11 @@ pub struct Footprint {
 }
 
 impl Footprint {
-    /// The footprint of an observed iteration that fetched its instructions from `pcs`.
+    /// The footprint of an observed iteration whose steps started at `pcs`. A step that is a
+    /// delayed branch (decoded from `board`'s RAM; any step whose code is not in RAM counts as one)
+    /// also fetches its slot at `pc + 2`.
     #[must_use]
-    pub fn of(obs: &Observation, pcs: &[u32]) -> Self {
+    pub fn of(obs: &Observation, pcs: &[u32], board: &Board) -> Self {
         let mut reads = Vec::with_capacity(obs.log.len() + pcs.len());
         let mut writes = Vec::new();
         for a in &obs.log {
@@ -416,10 +434,15 @@ impl Footprint {
                 reads.push(range);
             }
         }
-        // A 16-bit instruction fetch: a DMA write into the loop's own code changes the loop.
+        // A 16-bit instruction fetch, two for a delayed branch and its slot: a DMA write into the
+        // loop's own code changes the loop.
         reads.extend(pcs.iter().map(|&pc| {
             let lo = crate::board::phys(pc);
-            (lo, lo.wrapping_add(2))
+            let delayed = board.ram_value(lo, 2).is_none_or(|raw| {
+                let raw = raw as u16;
+                sh4::effects(sh4::decode::decode(raw), raw).delayed
+            });
+            (lo, lo.wrapping_add(if delayed { 4 } else { 2 }))
         }));
         Self { reads: coalesce(reads), writes: coalesce(writes) }
     }
@@ -457,6 +480,12 @@ const MAX_CACHED_BYTES: u32 = 4096;
 pub struct CachedProof {
     head: u32,
     start: Cpu,
+    /// General registers the iteration reads before it writes them (bit `i` for `Ri`).
+    pub live_in: u16,
+    /// General registers the iteration writes.
+    pub written: u16,
+    /// The parts of the CPU state that may differ from `start` for the proof to apply.
+    pub may: MayDiffer,
     /// PC of each step of the iteration.
     pub pcs: Vec<u32>,
     /// Cycle at the end of each step, from the start of the iteration.
@@ -476,7 +505,9 @@ pub struct CachedProof {
 impl CachedProof {
     /// Keep the proof of an iteration that ran from `start` (its head is `start.pc`) and is
     /// accepted, with the RAM as it is now (the same as at the start of the iteration, by (c)).
-    /// `None` when a byte of the footprint is not RAM, or the footprint is too large.
+    /// `ccn_reads` and `exceptions` are the CPU's counts of CCN register loads and exceptions
+    /// during the iteration. `None` when a byte of the footprint is not RAM, or the footprint is
+    /// too large.
     #[must_use]
     pub fn build(
         start: Cpu,
@@ -485,6 +516,7 @@ impl CachedProof {
         (n, len, instructions): (u64, u64, u64),
         fp: Footprint,
         board: &Board,
+        (ccn_reads, exceptions): (u64, u64),
     ) -> Option<Self> {
         let mut total = 0u32;
         let mut bytes = Vec::new();
@@ -499,18 +531,107 @@ impl CachedProof {
             let copy = (lo..hi).map(|a| board.ram_value(a, 1).map(|v| v as u8)).collect::<Option<Vec<u8>>>()?;
             bytes.push((lo, copy));
         }
-        Some(Self { head: start.pc, start, pcs, ends, n, len, instructions, fp, bytes })
+        let uses = Uses::of(&pcs, &fp, &bytes);
+        // An exception writes SSR, SPC, SGR and the CCN event registers whatever the instruction,
+        // and a sleeping CPU executes nothing at its PC: both need the full comparison.
+        let strict = uses.strict || exceptions > 0 || start.is_sleeping();
+        let may = if strict {
+            MayDiffer::NOTHING
+        } else {
+            MayDiffer { r: !uses.live_in, fpu: !uses.fpu, exc: !uses.exc, events: !uses.exc && ccn_reads == 0 }
+        };
+        Some(Self {
+            head: start.pc,
+            start,
+            live_in: uses.live_in,
+            written: if strict { 0 } else { uses.written },
+            may,
+            pcs,
+            ends,
+            n,
+            len,
+            instructions,
+            fp,
+            bytes,
+        })
     }
 
     /// Whether the iteration would repeat from the machine now: the CPU state equals the start
-    /// state and every kept byte equals the RAM. (The interrupt check is the machine's.)
+    /// state except for the parts the iteration neither reads before writing nor touches (see
+    /// [`CachedProof::may`] and the module docs), and every kept byte equals the RAM. (The
+    /// interrupt check is the machine's.)
     #[must_use]
     pub fn applies(&self, cpu: &Cpu, board: &Board) -> bool {
         cpu.pc == self.head
-            && cpu.same_architectural_state(&self.start)
+            && cpu.same_state_except(&self.start, self.may)
             && self.bytes.iter().all(|(lo, copy)| {
                 copy.iter().zip(*lo..).all(|(&b, a)| board.ram_value(a, 1) == Some(u32::from(b)))
             })
+    }
+
+    /// After a reuse that skipped at least one whole iteration: set the registers the iteration
+    /// writes to their values at the start of the proof, which is where executing the skipped
+    /// iterations leaves them (see the module docs).
+    pub fn restore_written(&self, cpu: &mut Cpu) {
+        for i in 0..16 {
+            if self.written & (1 << i) != 0 {
+                cpu.r[i] = self.start.r[i];
+            }
+        }
+    }
+}
+
+/// What the instructions of one iteration use, from their opcodes (see [`sh4::Effects`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Uses {
+    live_in: u16,
+    written: u16,
+    fpu: bool,
+    exc: bool,
+    strict: bool,
+}
+
+impl Uses {
+    /// Walk the steps `pcs` of an iteration in order. The opcodes are read from `bytes` (the kept
+    /// footprint bytes, which the reuse compares), so a step or slot whose code is not kept, or
+    /// that the iteration itself stores into, makes the iteration strict. A delayed-branch step
+    /// reads the registers of the branch and its slot before it writes those of either.
+    fn of(pcs: &[u32], fp: &Footprint, bytes: &[(u32, Vec<u8>)]) -> Self {
+        let code = |pc: u32| -> Option<sh4::Effects> {
+            let lo = crate::board::phys(pc);
+            if fp.stores_into(lo, lo.wrapping_add(2)) {
+                return None;
+            }
+            let byte = |a: u32| {
+                bytes.iter().find_map(|(start, copy)| copy.get(a.checked_sub(*start)? as usize).copied())
+            };
+            let raw = u16::from_le_bytes([byte(lo)?, byte(lo.wrapping_add(1))?]);
+            Some(sh4::effects(sh4::decode::decode(raw), raw))
+        };
+        let mut u = Self::default();
+        for &pc in pcs {
+            let Some(mut e) = code(pc) else {
+                u.strict = true;
+                return u;
+            };
+            if e.delayed {
+                let Some(slot) = code(pc.wrapping_add(2)) else {
+                    u.strict = true;
+                    return u;
+                };
+                e.reads |= slot.reads;
+                e.writes |= slot.writes;
+                e.fpu |= slot.fpu;
+                e.exc |= slot.exc;
+                e.strict |= slot.strict;
+            }
+            u.live_in |= e.reads & !u.written;
+            u.written |= e.writes;
+            u.fpu |= e.fpu;
+            u.exc |= e.exc;
+            u.strict |= e.strict;
+        }
+        u
     }
 }
 
@@ -630,7 +751,8 @@ mod tests {
             undo: BTreeMap::new(),
             acks: 0,
         };
-        let fp = Footprint::of(&obs, &[0x0C00_1000, 0x0C00_1002]);
+        let board = Board::new(vec![0; 0x20000], crate::Model::VSynthXt, None);
+        let fp = Footprint::of(&obs, &[0x0C00_1000, 0x0C00_1002], &board);
         assert!(fp.touches(0x0C00_1003, 0x0C00_1004), "the instructions are read");
         assert!(fp.stores_into(0x0C00_2010, 0x0C00_2011));
         assert!(!fp.stores_into(0x0C00_2000, 0x0C00_2004), "a load is not a store");
@@ -640,7 +762,7 @@ mod tests {
             undo: BTreeMap::new(),
             acks: 0,
         };
-        assert!(Footprint::of(&aliased, &[]).touches(0x0C00_2000, 0x0C00_2001));
+        assert!(Footprint::of(&aliased, &[], &board).touches(0x0C00_2000, 0x0C00_2001));
     }
 
     #[test]
@@ -677,10 +799,144 @@ mod tests {
         let mut cpu = Cpu::new();
         cpu.pc = 0x0C00_1000;
         let obs = Observation { log: vec![access(false, Region::Sdram, 0x0C00_2000)], undo: BTreeMap::new(), acks: 0 };
-        let fp = Footprint::of(&obs, &[0x0C00_1000, 0x0C00_1002]);
-        let proof = CachedProof::build(cpu.clone(), vec![0x0C00_1000, 0x0C00_1002], vec![1, 2], (2, 2, 2), fp, &board)
-            .expect("all bytes are RAM");
+        let fp = Footprint::of(&obs, &[0x0C00_1000, 0x0C00_1002], &board);
+        let proof =
+            CachedProof::build(cpu.clone(), vec![0x0C00_1000, 0x0C00_1002], vec![1, 2], (2, 2, 2), fp, &board, (0, 0))
+                .expect("all bytes are RAM");
         (board, cpu, proof)
+    }
+
+    const HEAD: u32 = 0x0C00_1000;
+    /// `bra HEAD` at `HEAD + 2 * i`.
+    fn bra_back(i: u32) -> u16 {
+        0xA000 | ((((-(2 * i as i32) - 4) / 2) as u16) & 0x0FFF)
+    }
+
+    /// The proof of one iteration of `code` (at `HEAD`, ending with `bra HEAD; nop`) from `cpu`,
+    /// with `r4` pointing at a RAM word it may load. `internal` are the CCN loads and exceptions
+    /// seen during the iteration.
+    fn loop_proof(code: &[u16], internal: (u64, u64)) -> (Board, Cpu, CachedProof) {
+        let mut board = Board::new(vec![0; 0x20000], crate::Model::VSynthXt, None);
+        for (i, &op) in code.iter().enumerate() {
+            sh4::Bus::write16(&mut board, HEAD + 2 * i as u32, op);
+        }
+        sh4::Bus::write32(&mut board, 0x0C00_2000, 0x1122_3344);
+        let mut cpu = Cpu::new();
+        cpu.pc = HEAD;
+        cpu.r[4] = 0x0C00_2000;
+        let pcs: Vec<u32> = (0..code.len() as u32 - 1).map(|i| HEAD + 2 * i).collect();
+        let obs = Observation { log: vec![access(false, Region::Sdram, 0x0C00_2000)], undo: BTreeMap::new(), acks: 0 };
+        let fp = Footprint::of(&obs, &pcs, &board);
+        let n = pcs.len() as u64;
+        let ends = (1..=n).collect();
+        let proof = CachedProof::build(cpu.clone(), pcs, ends, (n, n + 1, n + 1), fp, &board, internal).expect("RAM");
+        (board, cpu, proof)
+    }
+
+    /// The firmware's wait loop in miniature: `mov.l @r4,r0; mov r0,r6; cmp/eq r6,r5; bra; nop`.
+    fn wait_loop() -> Vec<u16> {
+        vec![0x6042, 0x6603, 0x3560, bra_back(3), 0x0009]
+    }
+
+    #[test]
+    fn a_delayed_branch_slot_is_in_the_footprint() {
+        let (_, _, proof) = loop_proof(&wait_loop(), (0, 0));
+        let slot = HEAD + 8;
+        assert!(proof.fp.touches(slot, slot + 2), "the slot of `bra` is fetched");
+        assert!(!proof.fp.touches(slot + 2, slot + 4), "nothing after the slot");
+        let (mut board, cpu, proof) = loop_proof(&wait_loop(), (0, 0));
+        sh4::Bus::write16(&mut board, slot, 0x0018); // sett in the slot
+        assert!(!proof.applies(&cpu, &board), "a changed slot instruction must be seen");
+    }
+
+    #[test]
+    fn registers_the_iteration_overwrites_may_differ() {
+        let (board, cpu, proof) = loop_proof(&wait_loop(), (0, 0));
+        assert_eq!(proof.live_in, (1 << 4) | (1 << 5), "r4 and r5 are read before any write");
+        assert_eq!(proof.written, (1 << 0) | (1 << 6));
+        let mut other = cpu.clone();
+        (other.r[0], other.r[6], other.r[7]) = (1, 2, 3);
+        assert!(proof.applies(&other, &board), "r0 and r6 are overwritten, r7 is not used");
+        for live in [4, 5] {
+            let mut other = cpu.clone();
+            other.r[live] ^= 4;
+            assert!(!proof.applies(&other, &board), "r{live} is read by the iteration");
+        }
+        let mut other = cpu.clone();
+        (other.r[0], other.r[6]) = (1, 2);
+        proof.restore_written(&mut other);
+        assert!(other.same_architectural_state(&cpu), "the written registers get their start values");
+    }
+
+    #[test]
+    fn fpu_and_exception_registers_may_differ_only_when_unused() {
+        let (board, cpu, proof) = loop_proof(&wait_loop(), (0, 0));
+        let mut other = cpu.clone();
+        other.fpul = 7;
+        other.fr[1][2] = 9;
+        other.fpscr ^= 1;
+        other.spc = 0x0C00_3000;
+        other.ssr = 1;
+        other.sgr = 2;
+        other.ccn.intevt = 0x400;
+        assert!(proof.applies(&other, &board), "no FPU, SPC, SSR, SGR or CCN access in the loop");
+        let mut banked = cpu.clone();
+        banked.r_bank[0] = 1;
+        assert!(!proof.applies(&banked, &board), "the other bank is always compared");
+        let mut sr = cpu.clone();
+        sr.sr ^= sh4::cpu::sr::S;
+        assert!(!proof.applies(&sr, &board), "SR is always compared");
+
+        // lds r1,fpul in the loop: the FPU state is compared.
+        let (board, cpu, proof) = loop_proof(&[0x415A, 0x6042, bra_back(2), 0x0009], (0, 0));
+        let mut other = cpu.clone();
+        other.fpul = 7;
+        assert!(!proof.applies(&other, &board), "an iteration with an FPU instruction");
+        // stc spc,r1 in the loop: SPC and the others are compared.
+        let (board, cpu, proof) = loop_proof(&[0x0142, 0x6042, bra_back(2), 0x0009], (0, 0));
+        let mut other = cpu.clone();
+        other.spc = 0x0C00_3000;
+        assert!(!proof.applies(&other, &board), "an iteration that reads SPC");
+        let mut other = cpu.clone();
+        other.ccn.intevt = 0x400;
+        assert!(!proof.applies(&other, &board), "the CCN event registers too");
+        // A CCN load during the iteration: INTEVT and the others are compared.
+        let (board, cpu, proof) = loop_proof(&wait_loop(), (1, 0));
+        let mut other = cpu.clone();
+        other.ccn.intevt = 0x400;
+        assert!(!proof.applies(&other, &board), "an iteration that loads a CCN register");
+        let mut other = cpu.clone();
+        other.fpul = 7;
+        assert!(proof.applies(&other, &board), "the FPU state is still free");
+    }
+
+    #[test]
+    fn strict_iterations_need_the_full_comparison() {
+        // ldc r1,sr in the loop.
+        let (board, cpu, proof) = loop_proof(&[0x410E, 0x6042, bra_back(2), 0x0009], (0, 0));
+        assert!(proof.applies(&cpu, &board));
+        for change in [|c: &mut Cpu| c.r[7] = 3, |c: &mut Cpu| c.r[0] = 3, |c: &mut Cpu| c.fpul = 3] {
+            let mut other = cpu.clone();
+            change(&mut other);
+            assert!(!proof.applies(&other, &board), "a strict iteration");
+        }
+        assert_eq!(proof.written, 0, "nothing is restored after a strict reuse");
+        // An exception during the iteration.
+        let (board, cpu, proof) = loop_proof(&wait_loop(), (0, 1));
+        assert!(proof.applies(&cpu, &board));
+        let mut other = cpu.clone();
+        other.r[7] = 3;
+        assert!(!proof.applies(&other, &board), "an iteration that raised an exception");
+        // A store into the loop's own code.
+        let mut board2 = Board::new(vec![0; 0x20000], crate::Model::VSynthXt, None);
+        for (i, &op) in wait_loop().iter().enumerate() {
+            sh4::Bus::write16(&mut board2, HEAD + 2 * i as u32, op);
+        }
+        let pcs = vec![HEAD, HEAD + 2, HEAD + 4, HEAD + 6];
+        let obs = Observation { log: vec![access(true, Region::Sdram, HEAD)], undo: BTreeMap::new(), acks: 0 };
+        let fp = Footprint::of(&obs, &pcs, &board2);
+        let proof = CachedProof::build(cpu.clone(), pcs, vec![1, 2, 3, 5], (4, 5, 5), fp, &board2, (0, 0)).expect("RAM");
+        assert!(!proof.applies(&other, &board2), "an iteration that stores into its code");
     }
 
     #[test]
@@ -712,7 +968,7 @@ mod tests {
         let mut cpu = Cpu::new();
         cpu.pc = 0x0C00_1000;
         let flash = Footprint::new(&[(0x1000, 0x1004)], &[]);
-        assert!(CachedProof::build(cpu, vec![], vec![], (1, 1, 1), flash, &board).is_none());
+        assert!(CachedProof::build(cpu, vec![], vec![], (1, 1, 1), flash, &board, (0, 0)).is_none());
     }
 
     #[test]
