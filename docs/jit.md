@@ -129,6 +129,15 @@ After a run the dispatcher adds the run's steps and cycles to the machine counte
 devices for the part not yet advanced. If anything forced a mid-run sync, the cached event cap and
 interrupt state are recomputed before the next run.
 
+Device advances are lazy (`crates/machine/src/lazy.rs`): an advance that ends before the devices'
+next due cycle (the first cycle at which advancing would do more than move counters: a timer or
+serial event, a DMA countdown or queued job, a UART event, an IRL raise, a DSP frame, a panel poll
+with work) only records how far the devices lag, and the event cap and the pending interrupt come
+from caches. Every device access (the same set the exit rule syncs for) first brings the devices
+to its cycle and invalidates the caches, as do full advances, interrupt acknowledges and the start
+and end of each run call. The results are the eager ones bit for bit; debug builds (and the
+`lazy-check` feature) compare every cached value and every flush with an eagerly advanced shadow.
+
 Otherwise the dispatcher falls back to `Machine::step()` (the interpreter) for one step. That
 path takes interrupts, handles sleep, and covers short budgets and uncompiled PCs.
 

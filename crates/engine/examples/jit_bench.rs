@@ -53,6 +53,8 @@ fn main() {
     play(&mut m, secs, &mut chord);
     println!("warm-up: {secs} s emulated in {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
 
+    #[cfg(feature = "profiling")]
+    let (units0, lazy0) = (m.dispatch_stats().units, m.dispatch_stats().lazy);
     let mut best = f64::MAX;
     for rep in 1..=reps {
         let before = m.jit_stats().unwrap_or_default();
@@ -69,6 +71,27 @@ fn main() {
         );
     }
     println!("fastest: {best:.1} ms per emulated s");
+    #[cfg(feature = "profiling")]
+    {
+        // Per emulated second of the timed rounds.
+        let timed = secs * reps as u64;
+        let stats = m.dispatch_stats();
+        let (d, l) = (stats, stats.lazy);
+        let per = |a: u64, b: u64| (a - b) / timed;
+        println!(
+            "per emulated s: units {}; device advances: lagged {}, lagged after a due recompute {}, full {}; lag flushes {}; \
+             pending interrupt cached {} computed {}; event cap cached {} computed {}",
+            per(d.units, units0),
+            per(l.lagged, lazy0.lagged),
+            per(l.lagged_after_due, lazy0.lagged_after_due),
+            per(l.full, lazy0.full),
+            per(l.flushes, lazy0.flushes),
+            per(l.pending_hits, lazy0.pending_hits),
+            per(l.pending_misses, lazy0.pending_misses),
+            per(l.cap_hits, lazy0.cap_hits),
+            per(l.cap_misses, lazy0.cap_misses),
+        );
+    }
 }
 
 /// Play the chord pattern for `secs` emulated seconds, in slices of 1/50 s.
