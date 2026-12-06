@@ -48,10 +48,11 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/os" "$RUNNER_TEMP/cache"
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/os/VSYNTHXTv202.zip" "$OS_URL"
+          # Read through stdin: Git Bash's sha256sum prefixes the hash with "\" for a path with backslashes.
           if command -v sha256sum > /dev/null; then
-            sum=$(sha256sum "$RUNNER_TEMP/os/VSYNTHXTv202.zip" | cut -d' ' -f1)
+            sum=$(sha256sum < "$RUNNER_TEMP/os/VSYNTHXTv202.zip" | cut -d' ' -f1)
           else
-            sum=$(shasum -a 256 "$RUNNER_TEMP/os/VSYNTHXTv202.zip" | cut -d' ' -f1)
+            sum=$(shasum -a 256 < "$RUNNER_TEMP/os/VSYNTHXTv202.zip" | cut -d' ' -f1)
           fi
           if [ "$sum" != "$OS_SHA256" ]; then
             echo "SHA-256 mismatch: $sum"
