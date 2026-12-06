@@ -609,12 +609,7 @@ fn play(
             last_fb = None;
         }
         feed_ext_audio(m, in_frames, ext_keep);
-        while let Ok(msg) = midi.pop() {
-            if matches!(msg.bytes[0], 0xC0..=0xCF) {
-                card.drop_pending_sysex(shared);
-            }
-            schedule(&mut pending, origin, msg);
-        }
+        take_midi(midi, &mut pending, origin, card, shared);
         while let Ok(input) = panel.try_recv() {
             let is_midi = matches!(input, PanelInput::MidiRaw(_));
             apply_panel(m, input, card);
@@ -664,6 +659,8 @@ fn play(
         while ring.capacity - frames.slots() < goal && !stop.load(Ordering::Relaxed) {
             full_since = None;
             feed_ext_audio(m, in_frames, ext_keep);
+            // Queued MIDI must be read before each chunk, or the chunk can run past its stamp.
+            take_midi(midi, &mut pending, origin, card, shared);
             let end = m.cycles + opts.chunk_cycles;
             let busy = Instant::now();
             run_chunk(m, end, &mut pending, !prerolled);
@@ -973,6 +970,23 @@ impl OsWatch {
             return OsEdge::Assign;
         }
         OsEdge::None
+    }
+}
+
+/// Move every queued MIDI message into `pending`, dropping sysex that a new program change would
+/// otherwise have to wait behind.
+fn take_midi(
+    midi: &mut rtrb::Consumer<TimedMidi>,
+    pending: &mut VecDeque<Scheduled>,
+    origin: u64,
+    card: &mut CardSync,
+    shared: &Shared,
+) {
+    while let Ok(msg) = midi.pop() {
+        if matches!(msg.bytes[0], 0xC0..=0xCF) {
+            card.drop_pending_sysex(shared);
+        }
+        schedule(pending, origin, msg);
     }
 }
 

@@ -90,10 +90,14 @@ impl Relay {
 
     /// Hand queued messages to `port` in order, until it refuses one. Call once per block, before
     /// rendering, with the port the block will read from.
-    pub fn flush(&mut self, port: &mut AudioPort) {
+    ///
+    /// `lead` is the extra distance, in engine frames, between the port's playback position and the
+    /// audio the host is hearing. It is `HostResampler::stamp_lead` when the host rate is not
+    /// 44.1 kHz, and 0 otherwise. Take it before the block's render, as the render moves it.
+    pub fn flush(&mut self, port: &mut AudioPort, lead: u64) {
         // The machine runs `target_fill` frames ahead of what the host hears, so a message stamped
         // this far past the playback position meets its audio, whatever its offset in the block.
-        let now = port.consumed() + port.target_fill() as u64;
+        let now = port.consumed() + port.target_fill() as u64 + lead;
         loop {
             self.fill_resync();
             let Some(&m) = self.queue.front() else { break };
@@ -231,14 +235,14 @@ mod relay_tests {
         for i in 0..10u8 {
             relay.push(0, [0x90, 60 + i, 100], 3);
         }
-        relay.flush(&mut port);
+        relay.flush(&mut port, 0);
         assert_eq!(relay.pending(), 6, "four accepted, six kept");
         let mut got = Vec::new();
         for _ in 0..3 {
             while let Some((_, b, _)) = tap.pop() {
                 got.push(b);
             }
-            relay.flush(&mut port);
+            relay.flush(&mut port, 0);
         }
         while let Some((_, b, _)) = tap.pop() {
             got.push(b);
@@ -256,7 +260,7 @@ mod relay_tests {
         for (i, offset) in [0u64, 37, 255, 511].into_iter().enumerate() {
             relay.push(offset, [0xB0, 1, i as u8], 3);
         }
-        relay.flush(&mut port);
+        relay.flush(&mut port, 0);
         let mut stamps = Vec::new();
         while let Some((frame, _, _)) = tap.pop() {
             stamps.push(frame);
@@ -266,15 +270,31 @@ mod relay_tests {
     }
 
     #[test]
+    fn a_lead_moves_every_stamp_on_top_of_the_fill_and_the_offset() {
+        let (mut port, mut tap) = AudioPort::with_midi_tap(64);
+        let base = port.consumed() + port.target_fill() as u64;
+        let mut relay = Relay::new();
+        for (i, offset) in [0u64, 37, 255].into_iter().enumerate() {
+            relay.push(offset, [0xB0, 1, i as u8], 3);
+        }
+        relay.flush(&mut port, 100);
+        let mut stamps = Vec::new();
+        while let Some((frame, _, _)) = tap.pop() {
+            stamps.push(frame);
+        }
+        assert_eq!(stamps, vec![base + 100, base + 137, base + 355]);
+    }
+
+    #[test]
     fn a_later_message_never_goes_before_an_earlier_one() {
         let (mut port, mut tap) = AudioPort::with_midi_tap(64);
         let mut relay = Relay::new();
         relay.push(300, [0xB0, 1, 1], 3);
-        relay.flush(&mut port);
+        relay.flush(&mut port, 0);
         // The next block's message at offset 0 would be stamped before the first one's offset
         // allows, since playback has not moved; the relay keeps the order.
         relay.push(0, [0xB0, 1, 2], 3);
-        relay.flush(&mut port);
+        relay.flush(&mut port, 0);
         let first = tap.pop().expect("first").0;
         let second = tap.pop().expect("second").0;
         assert!(second >= first);
@@ -291,7 +311,7 @@ mod relay_tests {
         // The queue is full: this note-off cannot be queued and is counted as an overflow.
         relay.push(0, [0x80, 60, 0], 3);
         assert_eq!(relay.overflows(), 1);
-        relay.flush(&mut port);
+        relay.flush(&mut port, 0);
         let mut last = None;
         while let Some((_, b, _)) = tap.pop() {
             last = Some(b);
@@ -308,11 +328,11 @@ mod relay_tests {
         relay.push(0, [0x90, 70, 90], 3);
         relay.push(0, [0x90, 80, 90], 3);
         relay.push(0, [0x80, 80, 0], 3);
-        relay.flush(&mut port);
+        relay.flush(&mut port, 0);
         // A new engine: the old one is gone, so release what is still held on it.
         relay.new_port();
         let (mut port2, mut tap2) = AudioPort::with_midi_tap(64);
-        relay.flush(&mut port2);
+        relay.flush(&mut port2, 0);
         let mut sent = Vec::new();
         while let Some((_, b, _)) = tap.pop() {
             sent.push(b);
@@ -339,9 +359,9 @@ mod relay_tests {
                 relay.push(u64::from(i), [0x90, i & 0x7F, 100], 3);
                 relay.push(u64::from(i), [0x80, i & 0x7F, 0], 3);
             }
-            relay.flush(&mut port);
+            relay.flush(&mut port, 0);
             relay.new_port();
-            relay.flush(&mut port);
+            relay.flush(&mut port, 0);
         });
         let mut n = 0;
         while tap.pop().is_some() {

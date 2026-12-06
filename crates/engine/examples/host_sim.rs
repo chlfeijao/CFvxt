@@ -150,11 +150,24 @@ fn script(scenario: &str, secs: f64) -> Vec<Event> {
         if seqpc {
             t = 1.5;
         }
+        // HOST_SIM_RANDOM=<notes per second>: random pitches over two octaves from C3 instead of the
+        // pattern, gated for half the step, like a generative sequencer feeding the plugin.
+        let random: Option<f64> = std::env::var("HOST_SIM_RANDOM").ok().map(|v| v.parse().expect("HOST_SIM_RANDOM rate"));
+        let step = random.map_or(0.125, |rate| 1.0 / rate);
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
         while t + 0.2 < secs {
-            let n = PATTERN[i % PATTERN.len()];
+            let n = if random.is_some() {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                48 + (seed % 25) as u8
+            } else {
+                PATTERN[i % PATTERN.len()]
+            };
+            let gate = if random.is_some() { step / 2.0 } else { 0.1 };
             push(t, &[0x90, n, 100]);
-            push(t + 0.1, &[0x80, n, 64]);
-            t += 0.125;
+            push(t + gate, &[0x80, n, 64]);
+            t += step;
             i += 1;
         }
         // HOST_SIM_EXTRA=bend|cc1|cc7|at: 10 such messages per second from 3 s, with a changing value.
@@ -172,6 +185,16 @@ fn script(scenario: &str, secs: f64) -> Vec<Event> {
                 if kind == "at" { push(t, &msg[..2]); } else { push(t, &msg); }
                 v = v.wrapping_add(3);
                 t += 0.1;
+            }
+        }
+        // HOST_SIM_CLOCK=<bpm>: MIDI clock (24 ticks per beat) from 1 s, as the plugin sends with
+        // DAW sync on.
+        if let Ok(bpm) = std::env::var("HOST_SIM_CLOCK") {
+            let gap = 60.0 / bpm.parse::<f64>().expect("HOST_SIM_CLOCK bpm") / 24.0;
+            let mut t = 1.0;
+            while t < secs {
+                push(t, &[0xf8]);
+                t += gap;
             }
         }
         ev.sort_by(|a, b| a.at.total_cmp(&b.at));
@@ -284,6 +307,10 @@ fn main() {
     config.options.warm_jit = args.warm;
     config.options.jit_async = !args.jit_sync;
     config.options.idle_skip = !args.no_idle_skip;
+    // HOST_SIM_EXACT=1 runs compiled code in exact timing instead of the engine's block timing.
+    if std::env::var_os("HOST_SIM_EXACT").is_some() {
+        config.options.jit_block_timing = false;
+    }
 
     let stop_load = Arc::new(AtomicBool::new(false));
     let loaders: Vec<_> = (0..args.load)
@@ -318,6 +345,8 @@ fn main() {
         }
     }
     let mut audio: AudioPort = engine.take_audio().expect("audio port");
+    // With HOST_SIM_CLOCK the synth follows the ticks, as the plugin sets it with DAW sync on.
+    audio.set_external_clock(std::env::var("HOST_SIM_EXT").map_or(std::env::var_os("HOST_SIM_CLOCK").is_some(), |v| v == "1"));
     let requester = engine.state_requester();
 
     let rate_u = args.rate as u32;
@@ -444,11 +473,14 @@ fn main() {
                 last_cb = Some(Instant::now());
                 // MIDI due in this block, timed like the plugin: engine frame relative to consumed().
                 let block_end = t_host + block as f64 / rate;
+                // The plugin's lead, taken before this block's render (see `HostResampler::stamp_lead`).
+                let lead = resampler.as_mut().map_or(0, |r| r.stamp_lead(audio.consumed()));
                 while next_ev < events.len() && events[next_ev].at < block_end {
                     let e = &events[next_ev];
                     let offset = ((e.at - t_host).max(0.0) * ENGINE_RATE) as u64;
-                    // The plugin's stamp: the machine runs `target_fill` frames ahead of the audio side.
-                    let at = audio.consumed() + offset + audio.target_fill() as u64;
+                    // The plugin's stamp: the machine runs `target_fill` frames ahead of the audio side,
+                    // plus the resampler's lead when the host rate is not 44.1 kHz.
+                    let at = audio.consumed() + offset + audio.target_fill() as u64 + lead;
                     let _queued = audio.send_midi(at, &e.bytes[..e.len]);
                     if first_note_at.is_none() && e.bytes[0] & 0xF0 == 0x90 {
                         first_note_at = Some(e.at);

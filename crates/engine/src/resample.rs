@@ -57,6 +57,20 @@ pub struct HostResampler {
     max_out: usize,
     /// Converted interleaved samples not yet handed to the host.
     fifo: VecDeque<f32>,
+    /// The host rate, to convert host frames to engine frames.
+    host_rate: f64,
+    /// Host frames `render` has handed out since the start (or `new_port`), silence included.
+    rendered: u64,
+    /// Engine frames the converter asked for that the port did not have (underruns), since the
+    /// start (or `new_port`). `heard` does not count them, since the host heard none of them.
+    missing: u64,
+    /// Running maximum of `consumed - heard` (see `stamp_lead`), in engine frames, decayed as the
+    /// host plays on.
+    d_max: f64,
+    /// Heard position at the last `stamp_lead` call, for the decay.
+    last_heard: f64,
+    /// The stamp base returned last time, in engine frames. The base never goes back.
+    last_base: f64,
 }
 
 impl HostResampler {
@@ -75,7 +89,65 @@ impl HostResampler {
             output: vec![0.0; 2 * max_out],
             max_out,
             fifo: VecDeque::with_capacity(2 * (max_block + max_out + max_in)),
+            host_rate,
+            rendered: 0,
+            missing: 0,
+            d_max: 0.0,
+            last_heard: 0.0,
+            last_base: 0.0,
         })
+    }
+
+    /// The engine frame the host is hearing now, in engine frames: every host frame rendered so far,
+    /// converted at the host rate. It advances exactly with the host.
+    fn heard(&self) -> f64 {
+        #[allow(clippy::cast_precision_loss, reason = "frame counts stay far below 2^53")]
+        let (rendered, missing) = (self.rendered as f64, self.missing as f64);
+        rendered * ENGINE_RATE / self.host_rate - missing
+    }
+
+    /// The engine switched to a new port: the stamp state starts again from the new port's
+    /// `consumed()`, which counts from 0. The converter's queued frames are kept.
+    pub fn new_port(&mut self) {
+        self.rendered = 0;
+        self.missing = 0;
+        self.d_max = 0.0;
+        self.last_heard = 0.0;
+        self.last_base = 0.0;
+    }
+
+    /// Engine frames to add to `port.consumed() + port.target_fill()` when stamping MIDI, so that a
+    /// stamp lands on the audio the host is hearing. Call once per block, before `render`, with the
+    /// port's `consumed()`.
+    ///
+    /// `consumed()` counts the engine frames the converter has popped, in whole calls, and the
+    /// converter returns its output in whole calls (sometimes none). So `consumed()` moves in bursts.
+    /// The host hears a smooth position, `heard`: the host frames rendered so far at the host rate,
+    /// less the engine frames the port did not deliver (underruns, which the host heard as gaps and
+    /// `consumed()` does not count). Let `d = consumed - heard`. It is bounded, but it sawtooths.
+    /// The stamp base is `heard + d_max`, where `d_max` is a running maximum of `d`: it never falls
+    /// behind `consumed`, and it moves with `heard`. `d_max` also decays by one engine frame per
+    /// second of heard audio, as a safety net, so a lead left by a transient shrinks slowly.
+    /// The base is `round(heard + d_max)`, held at its last value if that would go back (`heard`
+    /// steps back by whole converter calls during an underrun). The lead is `base - consumed`,
+    /// clamped at 0. After a port switch (see `new_port`) the state starts again.
+    /// With the host at 44.1 kHz there is no converter, and the lead is 0 (see the callers).
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "clamped to 0 or more first")]
+    pub fn stamp_lead(&mut self, consumed: u64) -> u64 {
+        let heard = self.heard();
+        #[allow(clippy::cast_precision_loss, reason = "frame counts stay far below 2^53")]
+        let d = consumed as f64 - heard;
+        let progressed = (heard - self.last_heard).max(0.0);
+        self.last_heard = heard;
+        self.d_max = (self.d_max - progressed / ENGINE_RATE).max(d);
+        #[allow(clippy::cast_precision_loss, reason = "frame counts stay far below 2^53")]
+        // `heard` steps back by whole converter calls during an underrun, so the base is held.
+        let base = (heard + self.d_max).round().max(self.last_base);
+        self.last_base = base;
+        #[allow(clippy::cast_precision_loss, reason = "frame counts stay far below 2^53")]
+        let lead = base - consumed as f64;
+        if lead > 0.0 { lead as u64 } else { 0 }
     }
 
     /// Frames of delay the converter adds, in host frames.
@@ -90,7 +162,8 @@ impl HostResampler {
         let want = 2 * out.len();
         while self.fifo.len() < want {
             let need = self.inner.input_frames_next();
-            audio.pop_frames(&mut self.input[..need]);
+            let got = audio.pop_frames(&mut self.input[..need]);
+            self.missing += u64::try_from(need - got).unwrap_or(0);
             let (Ok(input), Ok(mut output)) = (
                 InterleavedSlice::new(self.input[..need].as_flattened(), 2, need),
                 InterleavedSlice::new_mut(&mut self.output, 2, self.max_out),
@@ -105,6 +178,7 @@ impl HostResampler {
         for frame in out.iter_mut() {
             *frame = [self.fifo.pop_front().unwrap_or(0.0), self.fifo.pop_front().unwrap_or(0.0)];
         }
+        self.rendered += out.len() as u64;
     }
 }
 
@@ -288,6 +362,121 @@ mod tests {
 
         let passband_db = 20.0 * (tone / reference).log10();
         assert!(passband_db.abs() < 0.5, "1 kHz level is {passband_db:.2} dB off an ideal sine");
+    }
+
+    /// Runs `blocks` host blocks of `block` frames at `rate` on a port that is never short, and
+    /// returns, before each render, the port's `consumed()` and the converter's stamp lead.
+    fn stamp_trace(rate: f64, block: usize, blocks: usize) -> (Vec<u64>, Vec<u64>) {
+        let (mut port, mut tx) = AudioPort::detached(1 << 20);
+        for _ in 0..200_000 {
+            let _ = tx.push([0.0, 0.0]);
+        }
+        let mut r = HostResampler::new(rate, block).expect("host rate");
+        let mut out = vec![[0.0f32; 2]; block];
+        let mut consumed = Vec::with_capacity(blocks);
+        let mut lead = Vec::with_capacity(blocks);
+        for _ in 0..blocks {
+            let c = port.consumed();
+            consumed.push(c);
+            lead.push(r.stamp_lead(c));
+            r.render(&mut port, &mut out);
+        }
+        (consumed, lead)
+    }
+
+    /// Stamp bases `consumed + lead`, from block `warm` on (the running maximum settles in a few blocks).
+    fn bases(consumed: &[u64], lead: &[u64], warm: usize) -> Vec<i64> {
+        consumed[warm..].iter().zip(&lead[warm..]).map(|(&c, &l)| (c + l) as i64).collect()
+    }
+
+    #[test]
+    fn stamp_base_steps_with_the_host_frames_at_48k() {
+        let (consumed, lead) = stamp_trace(48_000.0, 128, 600);
+        for w in bases(&consumed, &lead, 150).windows(2) {
+            let step = w[1] - w[0];
+            assert!((117..=119).contains(&step), "stamp base stepped by {step}, ideal 117.6");
+        }
+        let plain: Vec<i64> = consumed.iter().map(|&c| c as i64).collect();
+        assert!(
+            !plain.windows(2).all(|w| (117..=119).contains(&(w[1] - w[0]))),
+            "plain consumed() steps in converter calls, which is the bug"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss, reason = "frame counts in a test")]
+    fn stamp_base_steps_with_the_host_frames_at_a_fractional_rate() {
+        const RATE: f64 = 47_999.5;
+        let (consumed, lead) = stamp_trace(RATE, 128, 600);
+        let ideal = 128.0 * ENGINE_RATE / RATE;
+        for w in bases(&consumed, &lead, 150).windows(2) {
+            let step = (w[1] - w[0]) as f64;
+            assert!((step - ideal).abs() <= 1.5, "stamp base stepped by {step}, ideal {ideal:.2}");
+        }
+    }
+
+    #[test]
+    fn an_underrun_never_moves_the_stamp_base_back() {
+        const BLOCK: usize = 128;
+        let (mut port, mut tx) = AudioPort::detached(1 << 20);
+        let mut feed = |n: u32| {
+            for _ in 0..n {
+                let _ = tx.push([0.0, 0.0]);
+            }
+        };
+        feed(20_000);
+        let mut r = HostResampler::new(48_000.0, BLOCK).expect("48 kHz ratio");
+        let mut out = vec![[0.0f32; 2]; BLOCK];
+        let bound = u64::try_from(r.inner.input_frames_max()).expect("fits in u64") + 400;
+        let mut base = Vec::new();
+        let mut consumed = Vec::new();
+        let mut leads = Vec::new();
+        for block in 0..600 {
+            if block == 300 {
+                feed(20_000);
+            }
+            let c = port.consumed();
+            let lead = r.stamp_lead(c);
+            consumed.push(c);
+            leads.push(lead);
+            base.push(c + lead);
+            r.render(&mut port, &mut out);
+        }
+        // Blocks 200..250 are inside the gap: the port has run dry and `consumed` does not move.
+        assert_eq!(consumed[200], consumed[250], "the stretch must really be an underrun");
+        assert!(base.windows(2).all(|w| w[1] >= w[0]), "the stamp base went backwards");
+        // Fed again at block 300: within 150 blocks the lead is back to its normal bound.
+        assert!(leads[450..].iter().all(|&l| l <= bound), "lead still out of bound after the gap");
+    }
+
+    #[test]
+    fn a_new_port_restarts_the_stamp_state() {
+        const BLOCK: usize = 128;
+        let mut r = HostResampler::new(48_000.0, BLOCK).expect("48 kHz ratio");
+        let bound = u64::try_from(r.inner.input_frames_max()).expect("fits in u64") + 400;
+        let mut out = vec![[0.0f32; 2]; BLOCK];
+        let (mut port, mut tx) = AudioPort::detached(1 << 20);
+        for _ in 0..200_000 {
+            let _ = tx.push([0.0, 0.0]);
+        }
+        for _ in 0..300 {
+            let c = port.consumed();
+            let _ = r.stamp_lead(c);
+            r.render(&mut port, &mut out);
+        }
+        // A fresh engine port: `consumed()` starts again at 0.
+        let (mut port2, mut tx2) = AudioPort::detached(1 << 20);
+        for _ in 0..200_000 {
+            let _ = tx2.push([0.0, 0.0]);
+        }
+        r.new_port();
+        let mut leads = Vec::new();
+        for _ in 0..300 {
+            let c = port2.consumed();
+            leads.push(r.stamp_lead(c));
+            r.render(&mut port2, &mut out);
+        }
+        assert!(leads[150..].iter().all(|&l| l <= bound), "lead after the port switch: {:?}", leads.iter().max());
     }
 
     #[test]

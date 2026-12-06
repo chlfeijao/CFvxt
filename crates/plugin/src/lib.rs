@@ -416,6 +416,9 @@ impl Plugin for VxtEmulator {
         // notes that were held on the old one (see `Relay::new_port`).
         if self.hub.exchange_audio(&mut self.audio) {
             self.relay.new_port();
+            if let Some(r) = self.resampler.as_mut() {
+                r.new_port();
+            }
         }
 
         self.apply_buffer(buffer.samples(), context);
@@ -456,7 +459,10 @@ impl Plugin for VxtEmulator {
             self.relay.push(0, bytes, 3);
         }
         if let Some(a) = self.audio.as_mut() {
-            self.relay.flush(a);
+            // Taken before the flush and the render of this block; it advances the resampler's
+            // stamp state, so it runs once per block.
+            let lead = self.resampler.as_mut().map_or(0, |r| r.stamp_lead(a.consumed()));
+            self.relay.flush(a, lead);
         }
 
         let t_midi = t0.elapsed();

@@ -789,7 +789,7 @@ mod tests {
                     // Mid-run the engine is replaced. The old port's queue is read out completely
                     // first; the relay carries on into the new port in order.
                     if let Some(port) = current.as_mut() {
-                        relay.flush(port);
+                        relay.flush(port, 0);
                     }
                     drain(&mut tap, &mut received);
                     let (second, tap2) = AudioPort::with_midi_tap(4096);
@@ -801,7 +801,7 @@ mod tests {
                     relay.new_port();
                 }
                 if let Some(port) = current.as_mut() {
-                    relay.flush(port);
+                    relay.flush(port, 0);
                 }
                 drain(&mut tap, &mut received);
             }
@@ -809,7 +809,7 @@ mod tests {
         // Flush the tail: the audio thread keeps running after the last push.
         for _ in 0..PAIRS {
             if let Some(port) = current.as_mut() {
-                relay.flush(port);
+                relay.flush(port, 0);
             }
             drain(&mut tap, &mut received);
             if relay.pending() == 0 {
