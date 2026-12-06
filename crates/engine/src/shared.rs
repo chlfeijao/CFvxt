@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::Status;
 use crate::card_sysex::{CardImage, PatchNames};
+use crate::p00::PatchLoadResult;
 use crate::state::RestoreReport;
 use crate::synth_state::{SynthCatalog, SynthState};
 
@@ -101,6 +102,13 @@ pub(crate) struct Shared {
     /// Messages handed to `send_midi_raw` that the worker has not yet taken off its channel. Counted
     /// before the send, so it covers messages the worker has not reached yet.
     pub pending_in: AtomicU64,
+    /// Messages of a loaded `.syx` file handed to `send_sysex_file` that the worker has not yet taken
+    /// off its channel. Counted before the send, like `pending_in`.
+    pub file_pending_in: AtomicU64,
+    /// Loaded-file messages waiting in the worker's `SysEx` outbox, as of the worker's last update (Release).
+    pub file_queued: AtomicU64,
+    /// Outcome of the last `LoadPatches` input, taken by the handle once it has been read.
+    pub patch_load: Mutex<Option<PatchLoadResult>>,
 }
 
 impl Shared {
@@ -137,6 +145,9 @@ impl Shared {
             card_names: Mutex::new(None),
             sysex_queued: AtomicU64::new(0),
             pending_in: AtomicU64::new(0),
+            file_pending_in: AtomicU64::new(0),
+            file_queued: AtomicU64::new(0),
+            patch_load: Mutex::new(None),
             fill_setting: AtomicUsize::new(fill),
             fill_live: AtomicUsize::new(fill),
             state_buffer: Mutex::new(None),
