@@ -723,7 +723,10 @@ fn async_drop_with_queued_requests_joins_the_worker() {
         cpu.pc = 0x0001_0000 + 0x100 * i;
         assert!(jit.lookup(&mut host.bus, cpu.pc, Key::of_cpu(&cpu)).is_none());
     }
-    assert_eq!(jit.pending_count(), 200);
+    // Each lookup also installs what the worker has finished, so a fast worker may have answered
+    // a few requests already: those are installed, the rest still pending.
+    assert_eq!(jit.stats.async_requests, 200);
+    assert_eq!(jit.pending_count() as u64 + jit.stats.async_installs, 200);
     drop(jit);
 }
 

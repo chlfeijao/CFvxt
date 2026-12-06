@@ -1098,6 +1098,25 @@ fn effect(b: &mut FunctionBuilder, rc: &mut RegCache, op: Op, raw: u16, pc: u32,
             let acc = b.ins().fpromote(types::F64, acc);
             let prod = b.ins().fmul(a, c);
             let sum = b.ins().fadd(prod, acc);
+            // A NaN result takes the first NaN of FR0, FRm, FRn, as the interpreter defines it:
+            // which input NaN the host returns depends on the operand order the compiler emits.
+            // The fix-up is a cold block; the common path costs one compare and branch.
+            let fix = b.create_block();
+            let join = b.create_block();
+            b.append_block_param(join, types::F64);
+            b.set_cold_block(fix);
+            let nan = b.ins().fcmp(FloatCC::Unordered, sum, sum);
+            b.ins().brif(nan, fix, &[], join, &[sum.into()]);
+            b.switch_to_block(fix);
+            let c_nan = b.ins().fcmp(FloatCC::Unordered, acc, acc);
+            let pick = b.ins().select(c_nan, acc, sum);
+            let m_nan = b.ins().fcmp(FloatCC::Unordered, c, c);
+            let pick = b.ins().select(m_nan, c, pick);
+            let a_nan = b.ins().fcmp(FloatCC::Unordered, a, a);
+            let pick = b.ins().select(a_nan, a, pick);
+            b.ins().jump(join, &[pick.into()]);
+            b.switch_to_block(join);
+            let sum = b.block_params(join)[0];
             let r = b.ins().fdemote(types::F32, sum);
             let r = result_f32(b, dn, r);
             store_fr_f32(b, rc, bank, ni, r, dn);
