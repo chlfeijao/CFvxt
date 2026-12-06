@@ -6,7 +6,11 @@
 //! `host stopped` (no pulls). Per case it reports the process CPU, the engine worker's busy share,
 //! the underrun and produced frames, and the threads that use at least 5 % of a core.
 //!
-//! Usage: `cargo run --release --example cpu_soak -- <package.zip> <cache-dir> [seconds-per-case]`
+//! Usage: `cargo run --release --features profiling --example cpu_soak -- <package.zip> <cache-dir>
+//! [seconds-per-case] [warm-up-seconds]`
+//!
+//! The warm-up (default 0) pulls audio before the first case, so the JIT's start-up compiles are
+//! over before anything is measured.
 //!
 //! Prints a block per case to stdout. When `GITHUB_STEP_SUMMARY` is set, also appends a Markdown
 //! section to that file.
@@ -322,10 +326,11 @@ fn run() -> Result<(), Box<dyn Error>> {
         log::set_max_level(log::LevelFilter::Warn);
     }
     let args: Vec<String> = std::env::args().collect();
-    if !(3..=4).contains(&args.len()) {
-        return Err("usage: cpu_soak <package.zip> <cache-dir> [seconds-per-case]".into());
+    if !(3..=5).contains(&args.len()) {
+        return Err("usage: cpu_soak <package.zip> <cache-dir> [seconds-per-case] [warm-up-seconds]".into());
     }
     let seconds: u64 = args.get(3).map_or(Ok(60), |s| s.parse())?;
+    let warm_up = Duration::from_secs(args.get(4).map_or(Ok(0), |s| s.parse())?);
     let window = Duration::from_secs(seconds);
     let cores = std::thread::available_parallelism()?;
     let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
@@ -348,6 +353,10 @@ fn run() -> Result<(), Box<dyn Error>> {
         .name("soak-host".into())
         .spawn(move || host(&mut port, &host_mode))?;
 
+    if !warm_up.is_zero() {
+        println!("warm-up: {warm_up:?}");
+        hold(&engine, false, &mut 0, warm_up);
+    }
     let mut sampler = ThreadSampler::default();
     let mut outcomes = Vec::with_capacity(CASES.len());
     for case in &CASES {

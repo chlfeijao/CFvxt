@@ -1,6 +1,7 @@
 name: cpu-profile
 
-# Measures the engine's CPU use on Windows, with macOS as the baseline, and records a samply profile.
+# Measures the engine's CPU use on Windows, with macOS and Linux x86_64 as baselines, and records a
+# samply profile.
 # The OS package is downloaded from Roland at run time and checked by SHA-256; it and the boot snapshot
 # built from it stay on the runner and are never cached or uploaded.
 on:
@@ -31,11 +32,23 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        # Linux x86_64 tells an x86 cost apart from a Windows one.
+        os: [windows-latest, macos-latest, ubuntu-22.04]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+
+      - name: Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev libgl-dev libjack-dev \
+            libx11-xcb-dev libxcb1-dev libxcb-dri2-0-dev libxcb-icccm4-dev libxcursor-dev \
+            libxkbcommon-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev
+          # samply samples through perf events.
+          sudo sysctl kernel.perf_event_paranoid=1
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -88,11 +101,12 @@ jobs:
             # samply records on Windows through ETW with xperf.
             command -v xperf || ls "/c/Program Files (x86)/Windows Kits/10/Windows Performance Toolkit" || true
           fi
-          # Starts from the snapshot the measure step wrote, so the profile covers the cases, not the boot.
+          # Starts from the snapshot the measure step wrote; the 30 s warm-up keeps the JIT's start-up
+          # compiles out of the cases.
           # Its own summary section is not wanted, so GITHUB_STEP_SUMMARY is cleared for this run.
           GITHUB_STEP_SUMMARY= samply record --save-only --unstable-presymbolicate \
             -o "$RUNNER_TEMP/out/profile-${{ runner.os }}.json.gz" -- \
-            target/release/examples/cpu_soak "$RUNNER_TEMP/os/VSYNTHXTv202.zip" "$RUNNER_TEMP/cache" 20
+            target/release/examples/cpu_soak "$RUNNER_TEMP/os/VSYNTHXTv202.zip" "$RUNNER_TEMP/cache" 20 30
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -102,5 +116,8 @@ jobs:
           path: |
             ${{ runner.temp }}/out/report-*.txt
             ${{ runner.temp }}/out/profile-*
+            # The Windows binary and its PDB, to name functions when samply cannot.
+            crates/plugin/target/release/examples/cpu_soak.exe
+            crates/plugin/target/release/examples/cpu_soak.pdb
           retention-days: 14
           if-no-files-found: warn
