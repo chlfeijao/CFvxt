@@ -31,9 +31,11 @@ pub use discover::{MAX_BLOCK_STEPS, StepInfo, discover};
 pub use region::{MAX_REGION_STEPS, MAX_REGION_UNITS, Region};
 pub use runtime::{BlockCtx, Chain, Link};
 
-/// The most cycles one step takes: a delayed branch with its slot. A run may be entered (and a
-/// block chained, looped or joined over a region edge) when its first step fits, that is while
-/// `cycles + MAX_STEP_CYCLES < cycle_limit`; every later step checks the cycle limit itself.
+/// The most cycles one step takes: a delayed branch with its slot. In exact timing (the default,
+/// see [`Jit::set_block_timing`]) a run may be entered (and a block chained, looped or joined over
+/// a region edge) when its first step fits, that is while `cycles + MAX_STEP_CYCLES <
+/// cycle_limit`; every later step checks the cycle limit itself. In block timing a unit may be
+/// entered while `cycles < cycle_limit`, and runs to its end.
 pub const MAX_STEP_CYCLES: u64 = 2;
 
 /// What the JIT needs from its host to run a block exactly like the interpreter.
@@ -228,6 +230,7 @@ struct Direct {
 ///
 /// A block is one unit; a region is a compiled function of several units (see `region.rs`). The
 /// lookup for `(pc, key)` prefers the region when there is one.
+#[allow(clippy::struct_excessive_bools, reason = "independent switches of the cache: profiling, loop stops, the run flag, the timing mode")]
 pub struct Jit {
     module: JITModule,
     helper: FuncId,
@@ -286,6 +289,9 @@ pub struct Jit {
     ran: bool,
     /// Compile threads for async mode (`SH4_JIT_WORKERS`, default 2).
     workers: usize,
+    /// The timing mode of the generated code: block timing when set, exact otherwise (see
+    /// [`Jit::set_block_timing`]).
+    block_timing: bool,
     /// Counters.
     pub stats: Stats,
 }
@@ -346,6 +352,7 @@ impl Jit {
             interior: HashMap::new(),
             ran: false,
             workers: std::env::var("SH4_JIT_WORKERS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2),
+            block_timing: false,
             stats: Stats::default(),
         })
     }
@@ -447,6 +454,33 @@ impl Jit {
         self.in_flight = 0;
         self.worker = if on { Some(Worker::spawn(self.workers)?) } else { None };
         Ok(())
+    }
+
+    /// Generate code for block timing (`on`) or exact timing (off, the default).
+    ///
+    /// Exact timing stops a run at the last step that ends before its cycle limit, as the
+    /// interpreter would: every step after a unit's first checks the limit, and a unit is entered
+    /// only while its first step fits (`cycles + MAX_STEP_CYCLES < cycle_limit`). Block timing
+    /// enters a unit while the run has not reached the limit (`cycles < cycle_limit`) and runs it
+    /// to its end, so a run may end up to one unit past the limit. What the steps compute is the
+    /// same in both modes; only where a run stops differs. The step budget is the same in both.
+    ///
+    /// The mode is compiled into the code, so changing it flushes the cache (and cancels the
+    /// pending compiles, whose results are then dropped).
+    pub fn set_block_timing(&mut self, on: bool) {
+        if on == self.block_timing {
+            return;
+        }
+        self.block_timing = on;
+        if self.live > 0 || !self.pending.is_empty() {
+            self.flush();
+        }
+    }
+
+    /// Whether the generated code uses block timing (see [`Jit::set_block_timing`]).
+    #[must_use]
+    pub fn block_timing(&self) -> bool {
+        self.block_timing
     }
 
     /// Send new compile requests to the first `n` compile threads (at least one). The others stay
@@ -594,7 +628,7 @@ impl Jit {
         self.pending.insert((pc, key), Pending { id, pages, pcs });
         self.stats.async_requests += 1;
         if let Some(worker) = self.worker.as_mut() {
-            worker.submit(Job { id, region, profile: self.profile });
+            worker.submit(Job { id, region, profile: self.profile, block_timing: self.block_timing });
             self.in_flight += 1;
         }
     }
@@ -754,7 +788,7 @@ impl Jit {
         let name = format!("sh4_{}_{}", if is_region { "region" } else { "block" }, self.seq);
         self.seq += 1;
         let hot = (self.region_hot > 0).then_some(self.region_hot);
-        let built = match worker::build(&mut self.module, self.helper, &name, region, hot, self.profile) {
+        let built = match worker::build(&mut self.module, self.helper, &name, region, hot, self.profile, self.block_timing) {
             Ok(built) => built,
             Err(e) => {
                 eprintln!("jit: block {pc:08x} not compiled: {e}");

@@ -6,7 +6,7 @@
 
 use sh4::{Bus, Cpu, RamRegion, cpu::sr};
 
-use crate::{Chain, Jit, JitHost, Key, MAX_STEP_CYCLES, Start};
+use crate::{Chain, Jit, JitHost, Key, MAX_BLOCK_STEPS, MAX_STEP_CYCLES, Start};
 
 /// Physical RAM of the test bus (addresses are masked with `0x00FF_FFFF`).
 const RAM: usize = 16 << 20;
@@ -2179,4 +2179,304 @@ fn compiled_code_uses_the_expected_call_conv() {
     } else {
         assert_eq!(conv, module.isa().default_call_conv());
     }
+}
+
+/// The dispatcher's entry rule for a compiled run at `cycles` under the event cap `cap` (cycles
+/// from the start). Exact timing (the machine's default) enters only while the run's first step
+/// ends before the cap; block timing enters while the clock is before the cap, and the run's last
+/// unit may end past it.
+fn enters(block_timing: bool, cycles: u64, cap: u64) -> bool {
+    if block_timing { cycles < cap } else { cycles + MAX_STEP_CYCLES < cap }
+}
+
+/// What a block-timing comparison saw.
+struct BlockTimed {
+    /// Windows run (stops compared with the interpreter).
+    windows: u64,
+    /// Windows whose last compiled unit ran steps that started at or after the cap.
+    past: u64,
+    /// The first dispatch's outcome, when it ran compiled code.
+    first: Option<crate::RunOutcome>,
+    /// The cache, for its counters.
+    jit: Jit,
+}
+
+/// Run `program` for `steps` steps through the test dispatcher with block timing, under a cap that
+/// moves on after every stop: each window dispatches (compiled runs entered by the block-timing
+/// rule, see [`enters`], interpreter steps otherwise) until the clock reaches its cap, and notes
+/// the steps it ran. The interpreter then runs exactly as many steps from the same start, and the
+/// cycles, the CPU state and RAM must be identical: compiled code computes exactly, only the stop
+/// moves. No window may run past its cap by more than one unit: the steps that start at or after
+/// the cap are the rest of one unit (fewer than `MAX_BLOCK_STEPS`), so the run ends less than
+/// `2 * MAX_BLOCK_STEPS` cycles after the cap. The first window's cap is `first_cap` when given;
+/// the others are 1 to 300 cycles ahead of the clock, drawn from `seed`. `region_hot` is the
+/// region threshold (0: blocks only).
+fn compare_block_timed(
+    program: &[(u32, Vec<u16>)],
+    setup: impl Fn(&mut Cpu, &mut TestBus),
+    steps: u64,
+    region_hot: u64,
+    first_cap: Option<u64>,
+    seed: u64,
+) -> BlockTimed {
+    let mut rng = Rng(seed.wrapping_mul(0x2545_F491_4F6C_DD1D) | 1);
+    let (mut cpu_i, mut bus_i) = start_state(program, &setup);
+    let mut interp = Totals { cycles: 0, steps: 0 };
+    let (mut cpu_j, bus_j) = start_state(program, &setup);
+    let mut host = TestHost { bus: bus_j, advances: Vec::new() };
+    let mut jit = Jit::new().expect("cranelift host");
+    jit.set_block_timing(true);
+    jit.set_region_hot(region_hot);
+    let mut total = Totals { cycles: 0, steps: 0 };
+    let (mut windows, mut past) = (0u64, 0u64);
+    let mut first = None;
+    while total.steps < steps {
+        let cap = match first_cap {
+            Some(cap) if windows == 0 => cap,
+            _ => total.cycles + 1 + rng.below(300),
+        };
+        windows += 1;
+        while total.cycles < cap && total.steps < steps {
+            let dirty = host.bus.take_dirty_code_pages();
+            if !dirty.is_empty() {
+                jit.invalidate_pages(&dirty);
+            }
+            let remaining = steps - total.steps;
+            let block = jit.lookup(&mut host.bus, cpu_j.pc, Key::of_cpu(&cpu_j));
+            match block {
+                Some(id) if u64::from(jit.info(id).steps) <= remaining && enters(true, total.cycles, cap) => {
+                    let chain = Chain { cycle_limit: cap - total.cycles, step_limit: remaining };
+                    let out = jit.run(id, &mut cpu_j, &mut host, Start { cycles: total.cycles, steps: total.steps }, chain);
+                    if total.steps == 0 {
+                        first = Some(out);
+                    }
+                    total.steps += out.steps;
+                    total.cycles += out.cycles;
+                }
+                _ => {
+                    total.cycles += u64::from(cpu_j.step(&mut host.bus));
+                    total.steps += 1;
+                }
+            }
+        }
+        // The interpreter runs exactly the steps the window ran, and counts those that started at
+        // or after the cap (only the last compiled unit of the window can run such steps).
+        let mut late = 0u64;
+        while interp.steps < total.steps {
+            if interp.cycles >= cap {
+                late += 1;
+            }
+            interp.cycles += u64::from(cpu_i.step(&mut bus_i));
+            interp.steps += 1;
+        }
+        let at = format!("seed {seed}, window {windows}, cap {cap}");
+        assert_eq!(interp, total, "{at}: cycles and steps differ");
+        assert!(late < MAX_BLOCK_STEPS as u64, "{at}: {late} steps started at or after the cap");
+        assert!(total.cycles < cap + 2 * MAX_BLOCK_STEPS as u64, "{at}: the run ended at cycle {}", total.cycles);
+        assert_eq!(format!("{cpu_i:?}"), format!("{cpu_j:?}"), "{at}: CPU state differs");
+        assert!(bus_i.mem == host.bus.mem, "{at}: RAM differs");
+        if late > 0 {
+            past += 1;
+        }
+    }
+    BlockTimed { windows, past, first, jit }
+}
+
+/// The random loop programs of `random_programs_match_interpreter`, with block timing: at every
+/// stop the CPU and RAM equal the interpreter's after the same number of steps (device exits,
+/// exceptions and code-page writes included). Half of them form regions on the first chain
+/// attempt, half run blocks only.
+#[test]
+fn block_timing_random_programs_match_interpreter_at_every_stop() {
+    let (mut windows, mut past) = (0, 0);
+    for seed in 1..=200u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let mut code = Vec::new();
+        while code.len() < 96 {
+            if rng.below(8) == 0 {
+                code.extend(random_branch(&mut rng));
+            } else {
+                code.push(random_plain(&mut rng));
+            }
+        }
+        let branch_pc = 0x0001_0000 + 2 * code.len() as i32;
+        let disp = (0x0001_0000 - branch_pc - 4) / 2;
+        code.push(0xA000 | (disp as u16 & 0xFFF));
+        code.push(0x0009);
+        let regs = random_regs(&mut rng);
+        let mut fpscr = 0x0004_0001u32;
+        fpscr |= (rng.below(2) as u32) << 21 | (rng.below(2) as u32) << 20 | (rng.below(2) as u32) << 18;
+        let fd = rng.below(8) == 0;
+        let mut fr = [[0u32; 16]; 2];
+        for bank in &mut fr {
+            for r in bank.iter_mut() {
+                *r = random_fr(&mut rng);
+            }
+        }
+        let fpul = random_fr(&mut rng);
+        let region_hot = if seed % 2 == 0 { TEST_REGION_HOT } else { 0 };
+        let run = compare_block_timed(
+            &[(0x0001_0000, code)],
+            |cpu, _| {
+                cpu.r = regs;
+                cpu.fpscr = fpscr;
+                cpu.fr = fr;
+                cpu.fpul = fpul;
+                if fd {
+                    cpu.set_sr(sr::MD | sr::FD);
+                }
+            },
+            4000,
+            region_hot,
+            None,
+            seed,
+        );
+        assert!(run.jit.stats.compiled > 0, "seed {seed}: no block was compiled");
+        windows += run.windows;
+        past += run.past;
+    }
+    // These programs leave their code soon (random branch targets, exceptions, accesses outside
+    // RAM), so most runs end early; the structured programs below run past the cap far more.
+    assert!(windows > 1000 && past > 0, "{past} of {windows} windows ran past their cap");
+}
+
+/// The structured random programs (chains, side exits, calls and returns) with regions forced on,
+/// so region edges are taken under the block-timing rule; compared at every stop.
+#[test]
+fn block_timing_random_cfg_programs_with_regions_match_interpreter_at_every_stop() {
+    let (mut regions, mut past) = (0, 0);
+    for seed in 1..=150u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let code = random_cfg(&mut rng);
+        let regs = random_regs(&mut rng);
+        let setup = |cpu: &mut Cpu, _: &mut TestBus| {
+            cpu.r = regs;
+        };
+        let run = compare_block_timed(&[(CFG_BASE, code)], setup, 3000, TEST_REGION_HOT, None, seed);
+        regions += run.jit.stats.regions_formed;
+        past += run.past;
+    }
+    assert!(regions > 150, "regions formed: {regions}");
+    assert!(past > 150, "windows that ran past their cap: {past}");
+}
+
+/// A straight unit of 20 ALU steps and an RTS to its own start, with block timing under every
+/// first cap up to its worst case + 2: the first run is entered at cycle 0 whatever the cap, and
+/// runs whole units (it ends at a unit end, at or after the cap), where exact timing stops at the
+/// last step before the cap (see `block_stops_exactly_at_the_cycle_limit`).
+#[test]
+fn block_timing_runs_whole_units_past_the_cap() {
+    let mut code = Vec::new();
+    for i in 0..20u16 {
+        code.push(match i % 4 {
+            0 => 0x7001 | (i % 8) << 8,
+            1 => nm(ADD_RM, i % 8, (i + 3) % 8),
+            2 => nm(0x200A, (i + 1) % 8, i % 8),
+            _ => 0x4000 | (i % 8) << 8,
+        });
+    }
+    code.extend([RTS, NOP]);
+    let setup = |cpu: &mut Cpu, _: &mut TestBus| {
+        cpu.pr = 0x0001_0000;
+        cpu.r = [3, 5, 7, 11, 13, 17, 19, 23, 0, 0, 0, 0, 0, 0, 0, 0];
+    };
+    for region_hot in [0, TEST_REGION_HOT] {
+        for cap in 1..=24 {
+            let run = compare_block_timed(&[(0x1_0000, code.clone())], setup, 100, region_hot, Some(cap), cap);
+            let out = run.first.expect("entered at cycle 0: compiled");
+            assert_eq!(out.steps % 21, 0, "cap {cap}: the run ends at a unit end ({} steps)", out.steps);
+            assert!(out.cycles >= cap, "cap {cap}: the run stopped at {} before the cap", out.cycles);
+            assert!(out.cycles < cap + 22, "cap {cap}: the run went on for {} cycles", out.cycles);
+        }
+    }
+}
+
+/// Native loops with block timing: a BRA back to a step after the start and a BRA back to the
+/// start. The back-edge is taken while the clock is before the cap, so the first run ends at the
+/// end of a pass, at or after the cap, inside one function entry when there are no regions.
+#[test]
+fn block_timing_native_loops_end_at_a_pass_end() {
+    let to_step = vec![
+        0xE000,           // mov #0,r0         0x10000
+        0xE100,           // mov #0,r1         0x10002
+        0x7001,           // add #1,r0         0x10004 loop
+        nm(ADD_RM, 1, 0), // add r0,r1
+        nm(0x200A, 1, 0), // xor r0,r1
+        0x7103,           // add #3,r1
+        0xAFFA,           // bra 0x10004       0x1000C
+        NOP,
+    ];
+    let to_start = looped(&[0x7001, nm(ADD_RM, 1, 0), 0x4100, nm(0x200A, 2, 1)]);
+    // (code, steps before the loop, steps per pass)
+    for (code, before, pass) in [(to_step, 2u64, 5u64), (to_start, 0, 5)] {
+        for region_hot in [0, TEST_REGION_HOT] {
+            for cap in 1..=30 {
+                let run = compare_block_timed(&[(0x1_0000, code.clone())], |_, _| {}, 200, region_hot, Some(cap), cap);
+                let out = run.first.expect("entered at cycle 0: compiled");
+                assert!(out.steps > before && (out.steps - before) % pass == 0, "cap {cap}: {} steps", out.steps);
+                assert!(out.cycles >= cap, "cap {cap}: the run stopped at {} before the cap", out.cycles);
+                if region_hot == 0 {
+                    assert_eq!(out.entries, 1, "cap {cap}: the passes are native loop passes");
+                }
+            }
+        }
+    }
+}
+
+/// The mid-block BT side exit of `side_exit_stops_exactly_at_the_cycle_limit` with block timing,
+/// with and without regions (the side exit is then a region edge), under every first cap.
+#[test]
+fn block_timing_side_exits_match_interpreter_at_every_stop() {
+    let mut code = vec![
+        0x7001,            // add #1,r0         0x10000
+        nm(MOVB_ST, 4, 0), // mov.b r0,@r4      helper step
+        0x8803,            // cmp/eq #3,r0
+        0x890B,            // bt 0x10020        0x10006 (mid-block side exit)
+        nm(ADD_RM, 1, 0),  // add r0,r1
+        nm(0x200A, 1, 0),  // xor r0,r1
+        0x7102,            // add #2,r1
+        0xAFF7,            // bra 0x10000       0x1000E
+        NOP,
+    ];
+    code.resize(16, NOP);
+    code.extend([
+        0x7205, // add #5,r2           0x10020
+        0xE000, // mov #0,r0
+        0xAFEC, // bra 0x10000         0x10024
+        NOP,
+    ]);
+    let mut regions = 0;
+    for r0 in [0, 2] {
+        let setup = move |cpu: &mut Cpu, _: &mut TestBus| {
+            cpu.r[0] = r0;
+            cpu.r[4] = 0x0020_0000;
+        };
+        for region_hot in [0, TEST_REGION_HOT] {
+            for cap in 1..=60 {
+                let run = compare_block_timed(&[(0x1_0000, code.clone())], setup, 200, region_hot, Some(cap), cap);
+                assert!(run.first.expect("compiled").steps > 0);
+                regions += run.jit.stats.regions_formed;
+            }
+        }
+    }
+    assert!(regions > 0, "no region was formed");
+}
+
+/// Changing the timing mode flushes the cache: code generated for one mode never runs in the other.
+#[test]
+fn changing_the_timing_mode_flushes_the_cache() {
+    let mut bus = TestBus::new();
+    bus.load(0x0001_0000, &[NOP, NOP, RTS, NOP]);
+    let mut jit = Jit::new().expect("cranelift host");
+    assert!(!jit.block_timing(), "exact timing is the default");
+    let key = Key::of(sr::MD, 0x0004_0001);
+    assert!(jit.lookup(&mut bus, 0x0001_0000, key).is_some());
+    jit.set_block_timing(false);
+    assert_eq!(jit.stats.flushes, 0, "the same mode keeps the cache");
+    jit.set_block_timing(true);
+    assert!(jit.block_timing());
+    assert_eq!(jit.stats.flushes, 1, "a new mode flushes the cache");
+    assert!(jit.block_keys().is_empty());
+    assert!(jit.lookup(&mut bus, 0x0001_0000, key).is_some());
+    assert_eq!(jit.stats.compiled, 2, "the block is compiled again for the new mode");
 }

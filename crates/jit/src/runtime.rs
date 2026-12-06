@@ -2,7 +2,8 @@
 //! trampoline, and the context record that compiled blocks read and write.
 //!
 //! A run enters one compiled block and keeps following links to compiled successors for as long
-//! as the cycle and step budget allows (see [`Chain`]). Each block returns the entry of the next
+//! as the cycle and step budget allows (see [`Chain`]; how the cycle budget applies depends on the
+//! timing mode the code was generated for, see `Jit::set_block_timing`). Each block returns the entry of the next
 //! block to run, or zero when the run is over; the trampoline in [`execute`] calls it.
 //!
 //! The compiled code calls [`jit_step`] for each step it does not inline. That function calls a
@@ -58,9 +59,11 @@ pub struct BlockCtx {
     pub cycles: u64,
     /// Completed steps of this run.
     pub steps: u64,
-    /// A block may be chained into only while its first step fits, `cycles +
+    /// In exact timing a block may be chained into only while its first step fits, `cycles +
     /// crate::MAX_STEP_CYCLES < cycle_limit`, and a step runs only while `cycles + its cycles <
-    /// cycle_limit` (it ends strictly before the limit).
+    /// cycle_limit` (it ends strictly before the limit). In block timing a block may be chained
+    /// into while `cycles < cycle_limit`, and its steps do not check the limit (see
+    /// `Jit::set_block_timing`).
     pub cycle_limit: u64,
     /// A block may be chained into only while `steps + its steps <= step_limit`.
     pub step_limit: u64,
@@ -176,7 +179,9 @@ struct Wrap<'a, H: JitHost> {
 impl<H: JitHost> Wrap<'_, H> {
     /// Bring devices up to the start of the current step, once per step. Devices are advanced
     /// with the board position of the previous step, as the interpreter has it at that point,
-    /// and the board position is then set to the current step for the access itself.
+    /// and the board position is then set to the current step for the access itself. In block
+    /// timing the step may start past the run's cycle limit (the next device event): the events
+    /// in between are then handled here, before the access, later than the interpreter would.
     #[inline(never)]
     fn sync(&mut self) {
         let clk = &mut *self.clk;

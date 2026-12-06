@@ -95,6 +95,7 @@ fn script() -> Vec<(f64, Vec<u8>)> {
 
 /// Run the session on a fork of `base` with the JIT on, and list the blocks it compiled.
 fn record(base: &Machine, hot_after: u32, stop: &AtomicBool) -> Result<Option<Vec<(u32, Key)>>, String> {
+    // The fork keeps the base's timing mode (`Machine::fork`), so its JIT runs as the live one does.
     let mut fork = base.fork()?;
     fork.enable_jit()?;
     if let Some(jit) = fork.jit.as_deref_mut() {

@@ -11,18 +11,27 @@
 //!   jumps back to that step while the budget allows another pass.
 //! * **Region edge.** A static successor that is another unit of the same region (a side exit, the
 //!   end of the unit, or a return point for an RTS) is a jump to that unit's head, when the CPU's
-//!   PC is that successor, the successor's first step fits the cycle budget of the run and all its
-//!   steps fit the step budget. The registers stay in their variables: nothing is flushed or
-//!   stored.
+//!   PC is that successor, the successor may be entered under the cycle budget of the run (see
+//!   below) and all its steps fit the step budget. The registers stay in their variables: nothing
+//!   is flushed or stored.
 //! * **Chain.** Otherwise the unit flushes and stores its state, looks up the link for the CPU's
 //!   PC under its exit key, and returns that block's entry when the budgets allow (the trampoline
 //!   in `runtime::execute` calls it). Otherwise it returns zero.
 //!
-//! Every region edge and every chain uses the same budget rule, so a unit is entered only where the
-//! interpreter would not stop first. Inside a unit, every step after the first checks the cycle
-//! limit itself and leaves before it runs when its end would reach the limit, so a run stops
-//! exactly at the last step that ends before the limit. Steps the inline emitter does not handle
-//! are one call to `jit_step` each (see `inline`).
+//! Every region edge, native loop pass and chain uses the same budget rule. The cycle part depends
+//! on the timing mode the function is compiled for (see docs/jit.md, *Timing modes*):
+//!
+//! * **Exact.** A unit is entered only while its first step fits, `cycles + MAX_STEP_CYCLES <
+//!   cycle_limit`, so a unit is entered only where the interpreter would not stop first. Inside a
+//!   unit, every step after the first checks the cycle limit itself and leaves before it runs when
+//!   its end would reach the limit, so a run stops exactly at the last step that ends before the
+//!   limit.
+//! * **Block.** A unit is entered while the run has not reached the limit, `cycles <
+//!   cycle_limit`, and then runs to its end (or to an exit it has anyway: a device access, a
+//!   code-page write, an exception, a taken side exit). No step checks the cycle limit, so a run
+//!   ends at most one unit past it. The step budget is the same in both modes.
+//!
+//! Steps the inline emitter does not handle are one call to `jit_step` each (see `inline`).
 
 use std::cell::Cell;
 
@@ -166,7 +175,8 @@ pub struct Compiled {
 ///
 /// `hot`, when set, makes a chain into a block that reaches that many chain attempts leave for the
 /// dispatcher instead, so that the block can be turned into a region there. `profile` adds the
-/// counters.
+/// counters. `block_timing` selects the timing mode (see the module docs): per-step cycle checks
+/// when false, whole units when true.
 ///
 /// # Errors
 /// Fails if Cranelift rejects the generated function, or if the two emissions disagree.
@@ -177,12 +187,14 @@ pub fn compile_region(
     region: &Region,
     hot: Option<u64>,
     profile: bool,
+    block_timing: bool,
 ) -> Result<Compiled, String> {
     let sig = block_signature(module);
     let func_id = module.declare_function(name, Linkage::Local, &sig).map_err(|e| e.to_string())?;
     let mut scratch = Function::new();
     scratch.signature = sig.clone();
-    let (first, kinds) = emit_region(module, helper, &mut scratch, region, hot, 0, 0, 0);
+    let margin = entry_margin(block_timing);
+    let (first, kinds) = emit_region(module, helper, &mut scratch, region, hot, margin, 0, 0, 0);
     let counters: Box<[Cell<u64>]> = if profile { (0..kinds.len()).map(|_| Cell::new(0)).collect() } else { Box::new([]) };
     // The counters are a plain array of u64 cells. Their address is compiled in, and the array
     // lives in the function's entry, which owns it.
@@ -190,7 +202,7 @@ pub fn compile_region(
     let mut ctx = module.make_context();
     ctx.func.signature = sig;
     let held = first.read | first.wrote;
-    let (second, kinds2) = emit_region(module, helper, &mut ctx.func, region, hot, base, held, first.wrote);
+    let (second, kinds2) = emit_region(module, helper, &mut ctx.func, region, hot, margin, base, held, first.wrote);
     if second != first || kinds2 != kinds {
         module.clear_context(&mut ctx);
         return Err(format!("register accesses differ between emissions: {first:?} and {second:?}"));
@@ -222,6 +234,9 @@ struct Cx<'a> {
     exit: Block,
     /// The chain threshold (see [`compile_region`]).
     hot: Option<u64>,
+    /// The cycles a unit's entry needs before the cycle limit (see [`entry_margin`]). Zero is
+    /// block timing, which also leaves out the per-step cycle checks.
+    margin: u64,
     /// Base address of the profile counters, or zero.
     counters: u64,
     /// The kind of each site so far (units first, then edges and exits in emission order).
@@ -237,15 +252,17 @@ impl Cx<'_> {
 }
 
 /// Emit the function body into `func`, with the registers in `held` cached in variables and the
-/// ones in `dirty` (a subset of `held`) flushed. Returns the registers the body accessed and the
-/// kind of each counter site.
-#[allow(clippy::too_many_arguments, reason = "the region, the chain threshold, the counters and the register sets")]
+/// ones in `dirty` (a subset of `held`) flushed. `margin` is the entry margin of the timing mode
+/// (see [`entry_margin`]). Returns the registers the body accessed and the kind of each counter
+/// site.
+#[allow(clippy::too_many_arguments, reason = "the region, the chain threshold, the timing, the counters and the register sets")]
 fn emit_region(
     module: &mut JITModule,
     helper: FuncId,
     func: &mut Function,
     region: &Region,
     hot: Option<u64>,
+    margin: u64,
     counters: u64,
     held: u64,
     dirty: u64,
@@ -272,6 +289,7 @@ fn emit_region(
         heads,
         exit,
         hot,
+        margin,
         counters,
         kinds: vec![SITE_UNIT; region.units.len()],
     };
@@ -335,12 +353,13 @@ fn emit_unit(
         if loop_head == Some(i) {
             em.regs.forget_all();
         }
-        if i > 0 {
-            // The step runs only when it ends strictly before the cycle limit; otherwise the run
-            // leaves here, exactly as after step `i - 1`. Every path into this block (the previous
-            // step's fall-through, the not-taken side of a mid-unit BT/BF, a native loop's
-            // back-edge) has set the PC variable to this step's PC, and nothing of this step has
-            // run. The unit's entry (step 0) is checked by whoever enters it.
+        if i > 0 && cx.margin > 0 {
+            // Exact timing: the step runs only when it ends strictly before the cycle limit;
+            // otherwise the run leaves here, exactly as after step `i - 1`. Every path into this
+            // block (the previous step's fall-through, the not-taken side of a mid-unit BT/BF, a
+            // native loop's back-edge) has set the PC variable to this step's PC, and nothing of
+            // this step has run. The unit's entry (step 0) is checked by whoever enters it. Block
+            // timing has no such check: the unit runs to its end.
             emit_step_fits(b, em.vars, consts, step_cycles(*step), cx.exit);
         }
         let key = keys[i];
@@ -367,7 +386,7 @@ fn emit_unit(
     if let Some(j) = loop_head {
         let pass_steps = (len - j) as u64;
         let no_loop = b.create_block();
-        emit_loop_back(b, ctx_ptr, em.vars, steps[j].pc, pass_steps, heads[j], no_loop);
+        emit_loop_back(b, ctx_ptr, em.vars, cx.margin, steps[j].pc, pass_steps, heads[j], no_loop);
         b.switch_to_block(no_loop);
     }
     // Region edges: each static successor that is a unit of this region.
@@ -387,6 +406,19 @@ fn emit_unit(
 /// `Cpu::step`).
 fn step_cycles(step: StepInfo) -> u64 {
     if step.delayed { 2 } else { 1 }
+}
+
+/// The cycles a unit's entry needs before the cycle limit: `cycles + margin < cycle_limit`.
+/// Exact timing checks that the unit's first step fits (`MAX_STEP_CYCLES`); block timing only that
+/// the run has not reached the limit (zero).
+fn entry_margin(block_timing: bool) -> u64 {
+    if block_timing { 0 } else { MAX_STEP_CYCLES }
+}
+
+/// Emit the cycle part of an entry test: `cycles + margin < cycle_limit` (see [`entry_margin`]).
+fn emit_cycles_fit(b: &mut FunctionBuilder, cycles: Value, margin: u64, cycle_limit: Value) -> Value {
+    let end = if margin == 0 { cycles } else { b.ins().iadd_imm_u(cycles, margin as i64) };
+    b.ins().icmp(IntCC::UnsignedLessThan, end, cycle_limit)
 }
 
 /// Emit the cycle check before a step that may take up to `cycles` cycles: when `cycles + the
@@ -448,17 +480,16 @@ fn side_branch(
 }
 
 /// Emit the test of a region edge to unit `t`. When `pc` is given, the CPU's PC must be it. The
-/// unit must fit both budgets of the run, the chain rule: its first step, `cycles +
-/// MAX_STEP_CYCLES < cycle_limit` (each later step checks the limit itself), and all its steps,
-/// `steps + unit steps <= step_limit`. Taken, jump to the unit's head; otherwise jump to `fail`.
+/// unit must fit both budgets of the run, the chain rule: the entry cycle test of the timing mode,
+/// `cycles + margin < cycle_limit` (see [`entry_margin`]), and all its steps, `steps + unit steps
+/// <= step_limit`. Taken, jump to the unit's head; otherwise jump to `fail`.
 /// The run state is read from the variables, which are the authority while the function runs.
 /// The caller switches to `fail` afterwards.
 #[allow(clippy::too_many_arguments, reason = "the edge's target, budget, counter and failure path")]
 fn emit_edge(b: &mut FunctionBuilder, k: Consts, vars: Vars, cx: &mut Cx, t: usize, pc: Option<u32>, site: usize, fail: Block) {
     let unit = &cx.region.units[t];
     let cycles = b.use_var(vars.cycles);
-    let end_cycles = b.ins().iadd_imm_u(cycles, MAX_STEP_CYCLES as i64);
-    let in_cycles = b.ins().icmp(IntCC::UnsignedLessThan, end_cycles, k.cycle_limit);
+    let in_cycles = emit_cycles_fit(b, cycles, cx.margin, k.cycle_limit);
     let steps = b.use_var(vars.steps);
     let end_steps = b.ins().iadd_imm_u(steps, unit.steps.len() as i64);
     let in_steps = b.ins().icmp(IntCC::UnsignedLessThanOrEqual, end_steps, k.step_limit);
@@ -497,7 +528,7 @@ fn emit_leave(
     let site = cx.site(SITE_EXIT);
     bump(b, cx.counters, site);
     let no_chain = b.create_block();
-    emit_chain(b, ctx_ptr, k.cpu, key, no_chain, cx.hot);
+    emit_chain(b, ctx_ptr, k.cpu, key, no_chain, cx.hot, cx.margin);
     b.switch_to_block(no_chain);
     let zero = b.ins().iconst(types::I64, 0);
     b.ins().return_(&[zero]);
@@ -534,14 +565,15 @@ fn emit_stop_test(b: &mut FunctionBuilder, ctx_ptr: Value, pc: Value, stop: Bloc
 }
 
 /// Emit the chaining epilogue: look up the link for the CPU's PC under `key` and return its entry
-/// when the run's budgets allow it (its first step ends before the cycle limit, all its steps fit
-/// the step limit); otherwise jump to `no_chain`. The caller has written the run state and the
-/// registers to memory, because the budget check reads the run totals there.
+/// when the run's budgets allow it (the entry cycle test of the timing mode, `cycles + margin <
+/// cycle_limit`, and all its steps fit the step limit); otherwise jump to `no_chain`. The caller
+/// has written the run state and the registers to memory, because the budget check reads the run
+/// totals there.
 ///
 /// With `hot`, every attempt counts in the link slot first (the `hits` field); the attempt that
 /// reaches `hot` goes to `no_chain` instead, so that the dispatcher sees the block and can form a
 /// region from it.
-fn emit_chain(b: &mut FunctionBuilder, ctx_ptr: Value, cpu_ptr: Value, key: Key, no_chain: Block, hot: Option<u64>) {
+fn emit_chain(b: &mut FunctionBuilder, ctx_ptr: Value, cpu_ptr: Value, key: Key, no_chain: Block, hot: Option<u64>, margin: u64) {
     let trusted = MemFlagsData::trusted();
     let ctx_off = |field: usize| field as i32;
     let pc = b.ins().load(types::I32, trusted, cpu_ptr, std::mem::offset_of!(sh4::Cpu, pc) as i32);
@@ -582,8 +614,7 @@ fn emit_chain(b: &mut FunctionBuilder, ctx_ptr: Value, cpu_ptr: Value, key: Key,
     let same_pc = b.ins().icmp(IntCC::Equal, l_pc, pc);
     let same_key = b.ins().icmp(IntCC::Equal, l_key, key_v);
     let linked = b.ins().icmp_imm_u(IntCC::NotEqual, l_func, 0);
-    let end_cycles = b.ins().iadd_imm_u(cycles, MAX_STEP_CYCLES as i64);
-    let in_cycles = b.ins().icmp(IntCC::UnsignedLessThan, end_cycles, cycle_limit);
+    let in_cycles = emit_cycles_fit(b, cycles, margin, cycle_limit);
     let end_steps = b.ins().iadd(steps, l_steps);
     let in_steps = b.ins().icmp(IntCC::UnsignedLessThanOrEqual, end_steps, step_limit);
     let c1 = b.ins().band(same_pc, same_key);
@@ -598,8 +629,9 @@ fn emit_chain(b: &mut FunctionBuilder, ctx_ptr: Value, cpu_ptr: Value, key: Key,
 
 /// Emit the native-loop test at the end of a unit: when the CPU's PC is `target_pc` (the start of
 /// step `head`) and the pass of `pass_steps` steps fits both budgets of the run, jump to `head`;
-/// otherwise jump to `no_loop`. The budgets are those of chaining: the pass's first step must end
-/// strictly before the cycle limit (each later step checks the limit itself) and all its steps
+/// otherwise jump to `no_loop`. The budgets are those of chaining: the entry cycle test of the
+/// timing mode, `cycles + margin < cycle_limit` (in exact timing the pass's first step must end
+/// strictly before the limit, and each later step checks the limit itself), and all its steps
 /// must fit the step limit. The run state is read from the variables, not from memory, because
 /// the loop does not write it back.
 #[allow(clippy::too_many_arguments, reason = "the loop's budget and target, one value each")]
@@ -607,6 +639,7 @@ fn emit_loop_back(
     b: &mut FunctionBuilder,
     ctx_ptr: Value,
     vars: Vars,
+    margin: u64,
     target_pc: u32,
     pass_steps: u64,
     head: Block,
@@ -617,9 +650,8 @@ fn emit_loop_back(
     let pc = b.use_var(vars.pc);
     let at_target = b.ins().icmp_imm_u(IntCC::Equal, pc, i64::from(target_pc));
     let cycles = b.use_var(vars.cycles);
-    let end_cycles = b.ins().iadd_imm_u(cycles, MAX_STEP_CYCLES as i64);
     let cycle_limit = b.ins().load(types::I64, trusted, ctx_ptr, ctx_off(std::mem::offset_of!(BlockCtx, cycle_limit)));
-    let in_cycles = b.ins().icmp(IntCC::UnsignedLessThan, end_cycles, cycle_limit);
+    let in_cycles = emit_cycles_fit(b, cycles, margin, cycle_limit);
     let steps = b.use_var(vars.steps);
     let end_steps = b.ins().iadd_imm_u(steps, pass_steps as i64);
     let step_limit = b.ins().load(types::I64, trusted, ctx_ptr, ctx_off(std::mem::offset_of!(BlockCtx, step_limit)));

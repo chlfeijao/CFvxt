@@ -82,6 +82,10 @@ pub struct Machine {
     /// The block JIT, when enabled (see [`Machine::enable_jit`]). Transient.
     #[serde(skip)]
     pub jit: Option<Box<Jit>>,
+    /// Run compiled code with block timing (see [`Machine::set_block_timing`]). Transient: set by
+    /// the caller after loading; off (exact timing) by default.
+    #[serde(skip)]
+    block_timing: bool,
     /// Live SH-4 `vapp1` 2D draw-call recorder for the 4× HD vector renderer. `None` when disabled
     /// (zero runtime overhead). Transient.
     #[serde(skip)]
@@ -118,7 +122,8 @@ pub struct DispatchStats {
     pub interp_no_block: u64,
     /// Fallback units because the block's steps exceeded `max_steps`.
     pub interp_steps_cap: u64,
-    /// Fallback units because the block's first step would reach the next event.
+    /// Fallback units because the block's first step would reach the next event (exact timing), or
+    /// because the clock had reached it (block timing).
     pub interp_event_cap: u64,
 }
 
@@ -133,7 +138,8 @@ enum Fallback {
     NoBlock,
     /// The block's steps exceed `max_steps`.
     StepsCap,
-    /// The block's first step would reach the next event.
+    /// The block's first step would reach the next event (exact timing), or the clock has reached
+    /// it (block timing).
     EventCap,
 }
 
@@ -173,6 +179,7 @@ impl Machine {
             step_limit: u64::MAX,
             hot: None,
             jit: None,
+            block_timing: false,
             hd_recorder: None,
             hd_observed_step: u64::MAX,
             #[cfg(feature = "profiling")]
@@ -219,18 +226,43 @@ impl Machine {
     }
 
     /// Turn on the block JIT. Execution through [`Machine::run_unit`] and [`Machine::run_cycles`]
-    /// then runs compiled blocks where they are exact; the results are the same as without it.
-    /// Idle-loop skipping works with it: the dispatcher looks for loop heads between blocks.
+    /// then runs compiled blocks. In exact timing (the default) they run only where they are exact,
+    /// and the results are the same as without the JIT; block timing trades that for speed (see
+    /// [`Machine::set_block_timing`]; the new JIT takes the mode from this machine). Idle-loop
+    /// skipping works with it: the dispatcher looks for loop heads between blocks.
     ///
     /// # Errors
     /// Fails if the code generator cannot start on this host.
     pub fn enable_jit(&mut self) -> Result<(), String> {
         let mut jit = Jit::new()?;
+        jit.set_block_timing(self.block_timing);
         if self.hd_recorder.is_some() {
             jit.set_extra_stops(&hd_gfx::pc::ALL);
         }
         self.jit = Some(Box::new(jit));
         Ok(())
+    }
+
+    /// Run compiled code with block timing (`on`) or exact timing (off, the default). Applies to the
+    /// JIT now if it is enabled, and to a JIT enabled later.
+    ///
+    /// Exact timing stops compiled code exactly where the interpreter would stop at the next device
+    /// event or `stop_at`, so the results are the interpreter's bit for bit. Block timing runs a
+    /// compiled block whenever the clock is before the next event, and the block runs to its end
+    /// (see `sh4_jit::Jit::set_block_timing`): every step computes what the interpreter computes,
+    /// but device events (and the interrupts they raise) are handled up to one compiled unit late,
+    /// and a run may end up to one unit after `stop_at`. Changing the mode flushes the JIT's cache.
+    pub fn set_block_timing(&mut self, on: bool) {
+        self.block_timing = on;
+        if let Some(jit) = self.jit.as_deref_mut() {
+            jit.set_block_timing(on);
+        }
+    }
+
+    /// Whether compiled code runs with block timing (see [`Machine::set_block_timing`]).
+    #[must_use]
+    pub fn block_timing(&self) -> bool {
+        self.block_timing
     }
 
     /// Compile the JIT's blocks on a worker thread (`on`), or on the calling thread (off). A block
@@ -300,7 +332,8 @@ impl Machine {
     }
 
     /// An independent copy of this machine in the same state, without the JIT. The transient
-    /// fields that the caller controls (stop point, idle settings, logging) are copied as well.
+    /// fields that the caller controls (stop point, idle settings, the timing mode a JIT enabled on
+    /// the copy will use, logging) are copied as well.
     ///
     /// # Errors
     /// Fails if the state cannot be encoded or decoded.
@@ -309,6 +342,7 @@ impl Machine {
         let (mut m, _): (Machine, usize) =
             bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).map_err(|e| e.to_string())?;
         m.stop_at = self.stop_at;
+        m.block_timing = self.block_timing;
         m.idle_skip = self.idle_skip;
         m.idle_profile = self.idle_profile;
         m.step_limit = self.step_limit;
@@ -431,7 +465,9 @@ impl Machine {
         }
     }
 
-    /// Run until the cycle clock reaches `target`. Skipping, if enabled, stops exactly at `target`.
+    /// Run until the cycle clock reaches `target`. Skipping, if enabled, stops exactly at `target`;
+    /// so does compiled code in exact timing. With block timing (see [`Machine::set_block_timing`])
+    /// the clock may end up to one compiled unit after `target`.
     pub fn run_cycles(&mut self, target: u64) {
         self.stop_at = target;
         while self.cycles < target {
@@ -668,13 +704,15 @@ impl Machine {
     /// Execute one unit of work of at most `max_steps` steps and return the steps it executed
     /// (at least one, unless `max_steps` is zero or the step limit is reached).
     ///
-    /// Without the JIT this is one [`Machine::step`]. With it, a compiled block runs when the
-    /// block cannot observe the difference: no interrupt is acceptable, the CPU is awake, the
-    /// block's first step ends before the next device event or `stop_at` (every later step checks
-    /// that cap itself and ends the run before it), and its steps fit `max_steps`. Otherwise the
-    /// unit is one interpreter step. With idle skipping on, a unit
-    /// is at most [`IDLE_UNIT`] steps, and a unit that starts at a candidate loop head is an
-    /// observed iteration (see [`Machine::observe_and_skip`]).
+    /// Without the JIT this is one [`Machine::step`]. With it, a compiled block runs when no
+    /// interrupt is acceptable, the CPU is awake, its steps fit `max_steps`, and the cycle rule of
+    /// the timing mode holds (see [`Machine::set_block_timing`]): in exact timing, the block's
+    /// first step ends before the next device event or `stop_at` (every later step checks that cap
+    /// itself and ends the run before it), so the block cannot observe the difference; in block
+    /// timing, the clock is before that cap, and the run may end up to one unit past it (the
+    /// devices then catch up at its end). Otherwise the unit is one interpreter step. With idle
+    /// skipping on, a unit is at most [`IDLE_UNIT`] steps, and a unit that starts at a candidate
+    /// loop head is an observed iteration (see [`Machine::observe_and_skip`]).
     pub fn run_unit(&mut self, max_steps: u64) -> u64 {
         let max_steps = max_steps.min(self.step_limit.saturating_sub(self.steps));
         if max_steps == 0 {
@@ -765,7 +803,9 @@ impl Machine {
     }
 
     /// Run a compiled block, chaining into the blocks that follow it while the next event `cap`
-    /// and the step budget allow, and bring the machine counters and devices up to the end.
+    /// and the step budget allow, and bring the machine counters and devices up to the end. In
+    /// block timing the end may lie past `cap`: the events in between (DSP frames included) are
+    /// handled by that final device advance, late by at most one unit.
     fn exec_block(&mut self, id: BlockId, cap: u64, max_steps: u64) -> u64 {
         let Self { cpu, board, jit, panel_seen, cycles, steps, .. } = self;
         let jit = jit.as_deref_mut().expect("jit checked by run_unit");
@@ -832,7 +872,9 @@ fn advance_devices(board: &mut Board, panel_seen: &mut usize, prev: u64, now: u6
 fn event_cap(board: &Board, panel_seen: usize, stop_at: u64, now: u64) -> u64 {
     let mut cap = event_cap_base(board, panel_seen, stop_at, now);
     if board.dreq_pending() {
-        // A DREQ-paced unit moves at a frame boundary: no block or skip may run past it.
+        // A DREQ-paced unit moves at a frame boundary: no skip, and no block in exact timing, may
+        // run past it. A block in block timing may; the frame then runs late, in the device
+        // advance at the end of the run (`exec_block`), before anything else is dispatched.
         cap = cap.min(board.dsp.next_frame_cycle());
     }
     cap
@@ -923,10 +965,18 @@ fn next_block(
     if u64::from(jit.info(id).steps) > max_steps {
         return Err(Fallback::StepsCap);
     }
-    // Strictly before the next event: the block's devices are advanced only at its end. The first
-    // step must fit; every later step checks the cap itself and ends the run before it.
     let cap = event_cap(board, panel_seen, stop_at, now);
-    if cap != u64::MAX && now.saturating_add(MAX_STEP_CYCLES) >= cap {
+    let enters = if jit.block_timing() {
+        // Block timing: the run may start while the clock is before the next event, and its last
+        // unit may end past it (the devices catch up at the end of the run, see `exec_block`).
+        now < cap
+    } else {
+        // Exact timing: strictly before the next event, because the block's devices are advanced
+        // only at its end. The first step must fit; every later step checks the cap itself and
+        // ends the run before it.
+        cap == u64::MAX || now.saturating_add(MAX_STEP_CYCLES) < cap
+    };
+    if !enters {
         return Err(Fallback::EventCap);
     }
     Ok((id, cap))
@@ -1209,6 +1259,46 @@ mod idle_skip_tests {
         let b = same_with_frames(make(), make(), 40_000);
         assert_ne!(b.board.soc.dmac.channels[0].chcr & 2, 0, "ch0 reached TE");
         assert!(b.skipped_cycles > 0, "the loop is still skipped between the frames");
+    }
+
+    /// `head: add #1,r0; mov.l r0,@r4; add r0,r1; bra head; nop`: a counting loop with a RAM store.
+    fn counting_loop() -> Machine {
+        machine(&[0x7001, 0x2402, 0x310C, bra(HEAD + 6, HEAD), 0x0009], 0x0C00_2000)
+    }
+
+    /// The JIT in exact timing stops at the stop point like the interpreter; in block timing a run
+    /// may end past it, by less than one unit, and the machine is then the interpreter's after the
+    /// same number of steps.
+    #[test]
+    fn block_timing_may_pass_the_stop_point_and_computes_exactly() {
+        let mut passed = 0;
+        for stop in [1_001u64, 4_097, 20_011, 100_003] {
+            let mut reference = counting_loop();
+            reference.run_cycles(stop);
+            let mut exact = counting_loop();
+            exact.enable_jit().expect("JIT");
+            exact.run_cycles(stop);
+            assert!(exact.jit_stats().is_some_and(|j| j.block_steps > 0), "stop {stop}: no compiled steps");
+            assert_eq!(exact.state_bytes(), reference.state_bytes(), "stop {stop}: exact timing differs");
+
+            let mut block = counting_loop();
+            block.set_block_timing(true);
+            block.enable_jit().expect("JIT");
+            assert!(block.jit.as_ref().is_some_and(|j| j.block_timing()), "the JIT takes the machine's mode");
+            block.run_cycles(stop);
+            assert!(block.cycles >= stop, "stop {stop}: ended at {}", block.cycles);
+            assert!(block.cycles < stop + 2 * sh4_jit::MAX_BLOCK_STEPS as u64, "stop {stop}: ended at {}", block.cycles);
+            if block.cycles > stop {
+                passed += 1;
+            }
+            let mut stepped = counting_loop();
+            while stepped.steps < block.steps {
+                stepped.step();
+            }
+            assert_eq!(stepped.cycles, block.cycles, "stop {stop}: cycles after the same steps");
+            assert_eq!(stepped.state_bytes(), block.state_bytes(), "stop {stop}: block timing differs");
+        }
+        assert!(passed > 0, "no run ended past its stop point");
     }
 
     #[test]

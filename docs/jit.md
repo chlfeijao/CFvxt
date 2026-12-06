@@ -9,7 +9,9 @@ The JIT must be **exact**: for the same inputs, a run with the JIT produces the 
 the same `steps`, `cycles` and `retired` counters, the same device state and the same output
 (screenshot, audio capture, ESP log) as the interpreter. All checks compare the two modes inside
 one binary (`--jit` against no `--jit`), never against stored hashes, so device-model changes
-made elsewhere do not break the comparison.
+made elsewhere do not break the comparison. That is the guarantee of **exact timing**, the default
+of `Jit` and `Machine`. The engine runs **block timing** instead, which keeps every instruction
+exact but lets device events land up to one compiled unit late (see *Timing modes*).
 
 ## Crate layout
 
@@ -68,8 +70,8 @@ are longer than the branch-to-branch runs of the code:
 * BT/S and BF/S stay block enders: their not-taken successor is the slot as its own step.
 
 A block's path can run through all of its steps, so its step count (`BlockInfo::steps`, used by
-the step budget checks) is all of them. Its cycles are not checked as a whole: each step checks its
-own (see *Exit rule*).
+the step budget checks) is all of them. Its cycles are not checked as a whole: in exact timing each
+step checks its own (see *Exit rule*); in block timing none does (see *Timing modes*).
 
 ### Key
 
@@ -90,6 +92,9 @@ step is compiled under the key the block has reached at that step, and the block
 the key its chained successor is looked up with. The block's entry key does not change.
 
 ### Exit rule (what keeps it exact)
+
+This section describes exact timing. Block timing keeps the exits below and the step budget, and
+replaces the cycle rule in item 2 (see *Timing modes*).
 
 The interpreter checks for interrupts before every step and advances devices after every step.
 The JIT checks interrupts only before a block, and advances devices only at the end of a run (and
@@ -130,7 +135,8 @@ path takes interrupts, handles sleep, and covers short budgets and uncompiled PC
 ### Chaining, side exits and native loops
 
 When a block finishes its last step without exiting, it can continue in one of two ways, decided
-at compile time from the last step:
+at compile time from the last step (the cycle tests below are those of exact timing; block timing
+tests `cycles < cycle_limit` instead, see *Timing modes*):
 
 * **Native loop.** When the last step is a branch with a static target (BT/BF/BT.S/BF.S, BRA,
   BSR) and the target is the start of an earlier step of the same block, with the same key at
@@ -146,6 +152,61 @@ at compile time from the last step:
 Both paths use the same budget rule, and every step after a unit's first checks its own cycles, so
 no step runs where the interpreter would stop. A mid-block conditional (see *Superblocks*) is a side
 exit with the chain rule above; its not-taken path reaches the next step's cycle check.
+
+### Timing modes
+
+The cycle rule is chosen per `Jit` (`Jit::set_block_timing`) and per `Machine`
+(`Machine::set_block_timing`, forwarded to the JIT and applied to a JIT enabled later). It is
+compiled into the code (`codegen::entry_margin`), so changing it flushes the cache; the compile
+workers get the mode with each job (`worker::Job::block_timing`), and a result of the old mode is
+dropped by its request id like any cancelled request.
+
+* **Exact timing** (the default of `Jit` and `Machine`, and what every test and oracle compares
+  with the interpreter): a unit is entered (by the dispatcher, a chain, a region edge or a native
+  loop back-edge) only while its first step fits, `cycles + MAX_STEP_CYCLES < cycle_limit`, and every
+  later step checks `cycles + its cycles < cycle_limit` before it runs (`codegen::emit_step_fits`).
+  The dispatcher interprets the unit when the block's first step would reach the next event
+  (`Fallback::EventCap`). A run stops exactly where the interpreter's devices would act, so the
+  results are the interpreter's bit for bit.
+* **Block timing** (`Options::jit_block_timing`, the engine's default; the dsp56300 JIT works the
+  same way): a unit is entered while the run has not reached its limit, `cycles < cycle_limit`, and
+  runs to its end (or to an exit it has anyway: a device access, a code-page write, an exception, a
+  taken side exit). No step checks the cycle limit. The dispatcher runs a compiled block whenever
+  it may run one at all (CPU awake, no acceptable interrupt, the steps fit) and the clock is before
+  the next event `cap`, with `cap` as the run's limit; only at `now >= cap` does it interpret
+  (`Fallback::EventCap`, rare). The step budget is unchanged (whole-unit step counts at every entry).
+
+What block timing guarantees: every step computes exactly what the interpreter computes from the
+state it sees, and the counters (`steps`, `cycles`, `retired`) count exactly the steps that ran. A
+run ends at most one unit (64 steps, 128 cycles) past its limit. A step that touches a device first
+brings the devices to its own cycle (`Wrap::sync`), handling the events it has passed, and ends the
+run; otherwise the events whose time has passed are handled by the device advance at the end of the
+run (`exec_block`). Interrupts they raise are taken at the next dispatcher unit, as always.
+
+What it trades: an event (a timer underflow, an IRL raise, a DMA completion, a DREQ-paced DSP frame,
+a panel reply, the caller's `stop_at`) is handled up to one unit late, so code that reads RAM a
+DMA frame writes may see it one unit later, and an interrupt is taken up to one unit later, than on
+the interpreter. `Machine::run_cycles(target)` may end up to one unit after `target`; its callers
+loop `while cycles < end`, so they tolerate it, and MIDI queued for a cycle is delivered at the
+first stop at or after it. The output is therefore no longer the interpreter's bit for bit (the
+firmware oracle checks that it stays within 1 dB of the exact run, window by window, and that two
+block-timing runs are identical). With the synchronous compiler the result is deterministic. With
+the compile workers it depends on when a block's code is installed (an interpreted unit stops at
+its single step, a compiled one at its unit's end), so it is not reproducible from run to run.
+
+Measured (`jit_bench`, 5 rounds of 4 s with chords, same binary, the two modes alternated twice):
+block timing 301.9 and 313.8 ms per emulated second (fastest round), exact timing 482.0 and
+450.0. Interpreted fallback steps fall from about 40 400 to 7 200 per emulated second, and the
+timed rounds compile 279 to 898 new entries each in exact timing (entries at the places where an
+event stopped a run), 6 to 16 in block timing. The firmware oracle's chord (2.5 s, 110 250
+frames) is bit-identical to the exact run up to frame 109 200; 965 frames after it differ, by
+0.00006 dB at most per 0.1 s window.
+
+Unchanged by the mode: idle-loop observation and skipping (`observe_and_skip`, `try_cached`,
+`skip_proven`, `jump_proven`, `skip_sleep`) run on the interpreter and stop exactly before the next
+event, and treat an event cap already passed (`stop_at` behind the clock) as no room; loop stops,
+HD-graphics hook stops (`extra_stops`, `observe_hd_gfx`) and the PC sampler (`HOT_PERIOD`) are step
+or PC boundaries, which block timing does not move.
 
 ### Cycle and step accounting
 
@@ -467,9 +528,10 @@ each at the step the stepped run would run it in (so the board's step and PC are
 and everything else advances as in stepping. A quiet frame needs no re-observation of the loop, so
 a long audio run stays in the skip. Stopping early is always exact; only the speed depends on it.
 
-The JIT is unchanged: its blocks still end at each frame boundary while a paced channel is armed
-(`event_cap`), because a block advances the devices only at its end. `skip_sleep` also still stops at
-each frame. Both are the remaining per-frame limits.
+In exact timing the JIT's blocks still end at each frame boundary while a paced channel is armed
+(`event_cap`), because a block advances the devices only at its end. In block timing a block may
+run past the boundary; the frame then runs, late, in the device advance at the end of the run.
+`skip_sleep` also still stops at each frame. Both are the remaining per-frame limits.
 
 Verification (play run from `play-dsp3.snap`, 2 G cycles, `--irl 13:174150 --dma-latency 174150`
 and the two serial injections): skip on and off, JIT on and off, and the interpreter DSP engine give
@@ -689,7 +751,8 @@ Built: `region.rs` forms a region from a hot block by breadth-first search over 
 point of every BSR, JSR and BSRF). A region is one Cranelift function of up to 64 units and 1024
 steps; each unit is a block keyed by (pc, key). Inside the function a unit's successor is a jump to
 that unit's head when the CPU's PC matches and the successor fits both budgets (the chain rule:
-its first step fits the cycle limit, all its steps fit the step limit). Otherwise the unit leaves as before (flush, store, chain). An RTS compares its target
+its first step fits the cycle limit in exact timing, or the clock is before it in block timing; all
+its steps fit the step limit). Otherwise the unit leaves as before (flush, store, chain). An RTS compares its target
 against the return points of the region. The hot trigger counts chain attempts in the link slot
 (`Link::hits`); the attempt that reaches the threshold leaves for the dispatcher, which forms the
 region. A page written by a store or DMA discards every region that has a unit on it. Blocks are

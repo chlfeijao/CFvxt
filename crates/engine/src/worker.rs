@@ -198,6 +198,7 @@ fn boot_card(
         }
     };
     prepare(&mut m, &config.options)?;
+    m.set_block_timing(false);
     if m.board.model != machine::Model::VSynthXt {
         anyhow::bail!("VC-1 and VC-2 cards are only built into V-Synth XT OS packages");
     }
@@ -283,6 +284,7 @@ fn boot_card(
     let tmp = target_snap.with_extension("snap.tmp");
     m.save_state(&tmp).with_context(|| format!("writing {}", tmp.display()))?;
     fs::rename(&tmp, target_snap).with_context(|| format!("renaming snapshot to {}", target_snap.display()))?;
+    m.set_block_timing(config.options.jit && config.options.jit_block_timing);
     Ok(Some(m))
 }
 
@@ -297,6 +299,9 @@ fn boot(config: &Config, shared: &Shared, stop: &AtomicBool, snap: &Path) -> Res
     let mut m = Machine::new(pkg.flash, setup::machine_model(pkg.model), xt.then_some(nand.raw));
     m.board.log_new_io = false;
     prepare(&mut m, opts)?;
+    // Boots run in exact timing: the snapshot must not depend on when the compile threads install
+    // code, because saved states are deltas against it (block timing resumes once it is written).
+    m.set_block_timing(false);
     #[allow(clippy::cast_precision_loss, reason = "boot cycle counts stay far below 2^52")]
     let total = opts.boot_cycles.max(1) as f64;
     while m.cycles < opts.boot_cycles {
@@ -314,6 +319,7 @@ fn boot(config: &Config, shared: &Shared, stop: &AtomicBool, snap: &Path) -> Res
     let tmp = snap.with_extension("snap.tmp");
     m.save_state(&tmp).with_context(|| format!("writing {}", tmp.display()))?;
     fs::rename(&tmp, snap).with_context(|| format!("renaming snapshot to {}", snap.display()))?;
+    m.set_block_timing(opts.jit && opts.jit_block_timing);
     Ok(Some(m))
 }
 
@@ -328,6 +334,7 @@ fn prepare(m: &mut Machine, opts: &Options) -> Result<()> {
     }
     if opts.jit {
         m.set_jit_async(opts.jit_async).map_err(|e| anyhow::anyhow!("the JIT compile thread: {e}"))?;
+        m.set_block_timing(opts.jit_block_timing);
     }
     m.board.dsp_enabled = true;
     m.board.dsp.set_engine(opts.dsp_engine);

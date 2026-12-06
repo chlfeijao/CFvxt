@@ -61,12 +61,22 @@ pub struct Options {
     pub max_fill_frames: usize,
     /// Executions a block needs before the JIT compiles it. The default, 1, compiles a block on
     /// first use (on the compile threads, with `jit_async`): an interpreted step costs far more
-    /// than a compiled one. Compiled code stops exactly at the next device event, so the tail of a
-    /// block that a run resumes in the middle is compiled once and then runs compiled.
+    /// than a compiled one. In exact timing compiled code stops exactly at the next device event,
+    /// so the tail of a block that a run resumes in the middle is compiled once and then runs
+    /// compiled.
     pub jit_hot_after: u32,
     /// Compile on a worker thread, so the emulation thread never generates code. A block is
     /// interpreted until its compile is installed (see `sh4_jit::Jit::set_async`).
     pub jit_async: bool,
+    /// Run compiled code with block timing (see `machine::Machine::set_block_timing`): a compiled
+    /// block runs whenever the clock is before the next device event, and runs to its end, instead
+    /// of stopping exactly where the interpreter would. It saves the per-step cycle checks and the
+    /// interpreted steps at every event boundary. What it trades: device events, and the interrupts
+    /// they raise, are handled up to one compiled unit late (at most 64 steps, about half a
+    /// microsecond of emulated time), and a chunk may end that much after its end cycle. Results
+    /// are never wrong, every instruction computes exactly, but the output is no longer the
+    /// interpreter's bit for bit; exact timing (off) matches the interpreter bit for bit.
+    pub jit_block_timing: bool,
 }
 
 impl Default for Options {
@@ -85,6 +95,7 @@ impl Default for Options {
             max_fill_frames: 22_050,
             jit_hot_after: 1,
             jit_async: true,
+            jit_block_timing: true,
         }
     }
 }

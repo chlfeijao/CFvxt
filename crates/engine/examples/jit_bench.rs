@@ -5,11 +5,14 @@
 //! ```
 //!
 //! Loads the boot snapshot from the cache (boot once with the plugin or `bench` to make it), turns
-//! on the JIT (compiling on this thread) and idle skipping as the engine does, and plays a chord
-//! pattern: half a second on, half a second off, the root cycling. A warm-up of `seconds` emulated
-//! seconds compiles the code; then `reps` (default 5) timed rounds of `seconds` (default 4) each
-//! run as fast as the host allows. Prints each round and the fastest, in host milliseconds per
-//! emulated second. The fastest round is the least disturbed by other processes.
+//! on the JIT (compiling on this thread), block timing and idle skipping as the engine does, and
+//! plays a chord pattern: half a second on, half a second off, the root cycling. With the
+//! environment variable `JIT_BENCH_EXACT` set, compiled code runs with exact timing instead (it
+//! stops exactly where the interpreter would; see `Machine::set_block_timing`). The first line
+//! printed names the timing mode. A warm-up of `seconds` emulated seconds compiles the code; then
+//! `reps` (default 5) timed rounds of `seconds` (default 4) each run as fast as the host allows.
+//! Prints each round and the fastest, in host milliseconds per emulated second. The fastest round
+//! is the least disturbed by other processes.
 #![allow(clippy::cast_precision_loss, reason = "bench arithmetic")]
 
 use std::path::Path;
@@ -35,6 +38,9 @@ fn main() {
     let mut m = Machine::load_state(&snap).unwrap_or_else(|e| panic!("no boot snapshot at {}: {e}", snap.display()));
     m.idle_profile = false;
     m.idle_skip = true;
+    let exact = std::env::var_os("JIT_BENCH_EXACT").is_some();
+    println!("timing: {}", if exact { "exact (JIT_BENCH_EXACT)" } else { "block (as the engine)" });
+    m.set_block_timing(!exact);
     m.enable_jit().expect("JIT");
     m.set_jit_async(false).expect("JIT on this thread");
     m.board.dsp_enabled = true;
