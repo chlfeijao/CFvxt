@@ -793,13 +793,13 @@ fn set_fpu_regs(cpu: &mut Cpu, _bus: &mut TestBus) {
 #[test]
 fn frchg_and_fschg_inside_a_loop_match_interpreter() {
     // Two FRCHG and two FSCHG per pass: the block key comes back to its entry key, so the loop
-    // is native. The FMOV pair between the FSCHG uses 8-byte moves (SZ = 1) and runs as a helper.
+    // is native. The FMOV between the FSCHG is a pair move (SZ = 1), inline.
     let code = vec![
         0xF010, // fadd fr1,fr0
         0xFBFD, // frchg
         0xF012, // fmul fr1,fr0
         0xF3FD, // fschg
-        0xF21C, // fmov fr1,fr2 (SZ = 1: double move, helper)
+        0xF21C, // fmov xd0,dr2 (SZ = 1: pair move, inline)
         0xF3FD, // fschg
         0xFBFD, // frchg
         0xF12E, // fmac fr0,fr1,fr2
@@ -941,7 +941,7 @@ fn many_registers_and_both_fr_banks_in_a_loop_match_interpreter() {
         nm(FMAC, 5, 7),       // fmac fr0,fr7,fr5
         nm(FSUB, 9, 8),        // fsub fr8,fr9
         nm(FMOV_RR, 10, 11),   // fmov fr11,fr10
-        0xF3FD,                // fschg (SZ = 1, so the FMOV family is a helper)
+        0xF3FD,                // fschg (SZ = 1, so the FMOV family moves pairs)
         0xF3FD,                // fschg back
         nm(FADD, 12, 15),      // fadd fr15,fr12
         0xFBFD,                // frchg back
@@ -1532,9 +1532,27 @@ fn phase5_families_are_planned_inline() {
     let fpu_sys = (0..=u16::MAX).find(|&raw| decode(raw) == Op::LdsLFpscr).expect("encoding exists");
     let step = crate::discover::StepInfo { pc: 0x1_0000, raw: fpu_sys, delayed: false, slot: 0 };
     assert!(plan(step, disabled).is_none(), "FPSCR forms with the FPU disabled raise on the helper");
-    // Still on the helper (not inline in this phase): the RTE, LDC SR, and the double-precision forms.
-    for op in [Op::Rte, Op::LdcSr, Op::Fdiv] {
+    // Still on the helper: RTE and LDC SR.
+    for op in [Op::Rte, Op::LdcSr] {
         assert!(helper_ops.contains(&format!("{op:?}")), "{op:?} expected on the helper");
+    }
+    // FDIV is inline in single precision. The FMOV family is inline with SZ = 0 and SZ = 1 (FR bank
+    // 0 or 1), and stays on the helper in double precision and with the FPU disabled.
+    let fdiv = crate::discover::StepInfo { pc: 0x1_0000, raw: 0xF123, delayed: false, slot: 0 };
+    assert!(plan(fdiv, normal).is_some(), "FDIV in single precision");
+    let pr = Key::of(sr::MD, 0x0004_0001 | sh4::cpu::fpscr::PR);
+    assert!(plan(fdiv, pr).is_none(), "FDIV in double precision stays on the helper");
+    let fmov_ops = [0xF12C, 0xF128, 0xF126, 0xF129, 0xF21A, 0xF217, 0xF21B];
+    for fpscr in [0x0004_0001, 0x0014_0001, 0x0034_0001, 0x0024_0001] {
+        let key = Key::of(sr::MD, fpscr);
+        for raw in fmov_ops {
+            let step = crate::discover::StepInfo { pc: 0x1_0000, raw, delayed: false, slot: 0 };
+            assert!(plan(step, key).is_some(), "{raw:04x} with FPSCR {fpscr:08x} is inline");
+            let fd = Key::of(sr::MD | sr::FD, fpscr);
+            assert!(plan(step, fd).is_none(), "{raw:04x} with the FPU disabled raises on the helper");
+            let pr = Key::of(sr::MD, fpscr | sh4::cpu::fpscr::PR);
+            assert!(plan(step, pr).is_none(), "{raw:04x} in double precision stays on the helper");
+        }
     }
 }
 
@@ -1573,8 +1591,9 @@ fn special_f32(rng: &mut Rng) -> u32 {
     sign | bits
 }
 
-/// One single-precision FPU, FMOV or FR-transfer instruction, with register fields chosen so that
-/// address registers are R1–R7 (the test sets them to RAM addresses).
+/// One single-precision FPU, FMOV or FR-transfer instruction (FDIV included), with register fields
+/// chosen so that address registers are R1–R7 (the test sets them to RAM addresses). FSCHG makes
+/// the FMOV family switch between 4-byte and 8-byte (pair) transfers inside a program.
 fn random_fpu_op(rng: &mut Rng) -> u16 {
     let n = rng.below(16) as u16;
     let m = rng.below(16) as u16;
@@ -1594,7 +1613,7 @@ fn random_fpu_op(rng: &mut Rng) -> u16 {
         12 => 0xF01D | m << 8,
         13 => 0xF03D | m << 8,
         14 => 0xF004 | n << 8 | m << 4,
-        15 => 0xF005 | n << 8 | m << 4,
+        15 => if rng.below(2) == 0 { 0xF005 | n << 8 | m << 4 } else { 0xF003 | n << 8 | m << 4 },
         16 => 0xF008 | n << 8 | addr << 4,
         17 => 0xF00A | addr << 8 | m << 4,
         18 => 0xF009 | n << 8 | addr << 4,
@@ -1648,6 +1667,185 @@ fn fpu_dn_families_match_interpreter() {
     }
 }
 
+/// FR bits for the pair tests: every word distinct, with NaN payloads, denormals, signed zeros and
+/// infinities among them, so that a wrong word, bank or order shows in the final state.
+#[allow(clippy::cast_precision_loss, reason = "small test values")]
+fn pair_test_fr(cpu: &mut Cpu) {
+    const SPECIAL: [u32; 8] =
+        [0x7F80_0001, 0xFFC1_2345, 0x0000_0001, 0x807F_FFFF, 0x8000_0000, 0x7F80_0000, 0x0080_0000, 0x7FA0_0F0F];
+    for bank in 0..2 {
+        for i in 0..16 {
+            let k = bank * 16 + i;
+            cpu.fr[bank][i] = if k % 3 == 0 {
+                SPECIAL[k / 3 % SPECIAL.len()]
+            } else {
+                (1.0f32 + k as f32 * 0.25).to_bits() ^ (k as u32)
+            };
+        }
+    }
+}
+
+/// Where the FMOV pair test points its address registers.
+#[derive(Clone, Copy, Debug)]
+enum PairAddrs {
+    /// 8-byte aligned RAM: inline.
+    Aligned8,
+    /// 4-byte but not 8-byte aligned RAM (R0 makes the indexed forms 8-aligned): those accesses go
+    /// to the helper, which is exact.
+    Aligned4,
+    /// A chunk that is not RAM in the test bus's map (the bus mirrors it, the JIT does not).
+    NonRam,
+    /// Stores into the page that holds the program's own code.
+    CodePage,
+}
+
+#[test]
+fn fmov_pair_forms_match_interpreter() {
+    // Every FMOV form with SZ = 1: FMOV DRm/XDm,DRn/XDn, the loads @Rm, @(R0,Rm) and @Rm+, and the
+    // stores @Rn, @(R0,Rn) and @-Rn, with even (DR) and odd (XD) register numbers, under both FR
+    // banks, at 8-aligned and 4-aligned RAM, non-RAM, and the code page. FADD and FDIV between them
+    // change the values each pass, so the moved words are read back through the register cache.
+    use crate::inline::plan;
+    let regs: [(u16, u16); 8] = [(2, 4), (3, 5), (2, 5), (3, 4), (14, 15), (15, 14), (0, 0), (1, 1)];
+    let kinds = [PairAddrs::Aligned8, PairAddrs::Aligned4, PairAddrs::NonRam, PairAddrs::CodePage];
+    for bank in 0..2u32 {
+        let fpscr = 0x0004_0001 | sh4::cpu::fpscr::SZ | (bank * sh4::cpu::fpscr::FR);
+        for (n, m) in regs {
+            let ops = [
+                0xF008 | n << 8 | 4 << 4,  // fmov @r4,dn
+                0xF00A | 5 << 8 | m << 4,  // fmov dm,@r5
+                0xF006 | m << 8 | 4 << 4,  // fmov @(r0,r4),dm
+                0xF007 | 5 << 8 | n << 4,  // fmov dn,@(r0,r5)
+                nm(FADD, 9, 8),            // fadd fr8,fr9
+                0xF003 | 8 << 8 | 13 << 4, // fdiv fr13,fr8
+                0xF00C | n << 8 | m << 4,  // fmov dm,dn
+                0xF009 | m << 8 | 6 << 4,  // fmov @r6+,dm
+                0xF00B | 6 << 8 | n << 4,  // fmov dn,@-r6
+                0xF00C | 9 << 8 | n << 4,  // fmov dn,xd8 (or dr8)
+                0xF00B | 7 << 8 | 9 << 4,  // fmov xd8,@-r7
+                0xF009 | 11 << 8 | 7 << 4, // fmov @r7+,xd10
+            ];
+            let key = Key::of(sr::MD, fpscr);
+            for raw in ops {
+                let step = crate::discover::StepInfo { pc: 0x1_0000, raw, delayed: false, slot: 0 };
+                assert!(plan(step, key).is_some(), "{raw:04x} is planned inline with SZ = 1");
+            }
+            let code = looped(&ops);
+            for kind in kinds {
+                let (r0, bases) = match kind {
+                    PairAddrs::Aligned8 => (0x40, [0x0020_0000, 0x0020_0100, 0x0020_0208, 0x0020_0310]),
+                    PairAddrs::Aligned4 => (0x44, [0x0020_0004, 0x0020_0104, 0x0020_020C, 0x0020_0314]),
+                    PairAddrs::NonRam => (0x40, [0x0100_0000, 0x0100_0100, 0x0100_0208, 0x0100_0310]),
+                    PairAddrs::CodePage => (0x40, [0x0020_0000, 0x0001_0800, 0x0001_0908, 0x0001_0A10]),
+                };
+                let setup = |cpu: &mut Cpu, bus: &mut TestBus| {
+                    cpu.fpscr = fpscr;
+                    pair_test_fr(cpu);
+                    cpu.r[0] = r0;
+                    cpu.r[4..8].copy_from_slice(&bases);
+                    for (i, b) in bus.mem[0x0020_0000..0x0020_0400].iter_mut().enumerate() {
+                        *b = (i as u8).wrapping_mul(37) ^ 0x5A;
+                    }
+                    for (i, b) in bus.mem[0x0001_0800..0x0001_0C00].iter_mut().enumerate() {
+                        *b = (i as u8).wrapping_mul(11) ^ 0xC3;
+                    }
+                };
+                // One pass (the block's own steps and the branch), then many passes.
+                for steps in [ops.len() as u64 + 1, 500] {
+                    compare(&[(0x0001_0000, code.clone())], setup, steps);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn fmov_pair_moves_inside_delay_slots_match_interpreter() {
+    // The SZ = 1 FMOV forms as the delay slot of BRA and of a taken and a not-taken BT/S.
+    let fpscr = 0x0004_0001 | sh4::cpu::fpscr::SZ;
+    for (slot, bank) in [(0xF35Cu16, 0u32), (0xF358, 1), (0xF53B, 0), (0xF369, 1), (0xF35A, 0)] {
+        let code = vec![
+            0x4015,                    // cmp/pl r0 (T = 1 while r0 > 0)
+            0x8D01,                    // bt/s +2 (slot below)
+            slot,                      // the FMOV under test
+            0x7001,                    // add #1,r0 (fall-through only)
+            nm(FADD, 2, 3),            // fadd fr3,fr2
+            0x70FF,                    // add #-1,r0
+            0xAFF8,                    // bra 0x10000
+            slot,                      // the FMOV again, as the BRA slot
+        ];
+        compare(
+            &[(0x0001_0000, code)],
+            |cpu, bus| {
+                cpu.fpscr = fpscr | (bank * sh4::cpu::fpscr::FR);
+                pair_test_fr(cpu);
+                cpu.r[0] = 3;
+                cpu.r[3] = 0x0020_0000;
+                cpu.r[5] = 0x0020_0100;
+                cpu.r[6] = 0x0020_0208;
+                for (i, b) in bus.mem[0x0020_0000..0x0020_0400].iter_mut().enumerate() {
+                    *b = (i as u8).wrapping_mul(29) ^ 0x3C;
+                }
+            },
+            400,
+        );
+    }
+}
+
+#[test]
+fn fdiv_matches_interpreter() {
+    // FDIV on ordinary values, division by (signed) zero, 0/0, infinities, NaN payloads, and
+    // denormal operands and results, with FPSCR.DN set and clear, in both FR banks.
+    const VALUES: [u32; 16] = [
+        0x3FC0_0000, // 1.5
+        0x0000_0000, // +0
+        0x8000_0000, // -0
+        0x0000_0000, // +0 (0/0)
+        0x0000_0001, // smallest denormal
+        0x4040_0000, // 3.0
+        0x3F80_0000, // 1.0
+        0x807F_FFFF, // largest negative denormal
+        0x7F80_0000, // +inf
+        0xFF80_0000, // -inf
+        0x7F80_0001, // signalling NaN
+        0xFFC1_2345, // quiet NaN with payload
+        0x7F7F_FFFF, // largest normal
+        0x0080_0000, // smallest normal
+        0x4000_0000, // 2.0
+        0x3F00_0000, // 0.5
+    ];
+    let ops = [
+        0xF013u16, // fdiv fr1,fr0    1.5 / +0
+        0xF023,    // fdiv fr2,fr0    / -0
+        0xF333,    // fdiv fr3,fr3    0 / 0
+        0xF453,    // fdiv fr5,fr4    denormal / 3
+        0xF643,    // fdiv fr4,fr6    1 / denormal
+        0xF7D3,    // fdiv fr13,fr7   denormal / smallest normal
+        0xFDE3,    // fdiv fr14,fr13  smallest normal / 2 (denormal result)
+        0xF893,    // fdiv fr9,fr8    inf / -inf
+        0xFCA3,    // fdiv fr10,fr12  max / sNaN
+        0xFBF3,    // fdiv fr15,fr11  qNaN / 0.5
+        0xFEF3,    // fdiv fr15,fr14  2 / 0.5
+        0xF263,    // fdiv fr6,fr2    -0 / 1
+        0xF9E3,    // fdiv fr14,fr9
+        0xF5C3,    // fdiv fr12,fr5   3 / max (denormal-ish small)
+    ];
+    let code = looped(&ops);
+    for dn in [false, true] {
+        for bank in 0..2u32 {
+            let fpscr = 1 | (u32::from(dn) * sh4::cpu::fpscr::DN) | (bank * sh4::cpu::fpscr::FR);
+            let setup = |cpu: &mut Cpu, _: &mut TestBus| {
+                cpu.fpscr = fpscr;
+                cpu.fr[bank as usize] = VALUES;
+                cpu.fr[1 - bank as usize] = VALUES.map(|v| v ^ 0x8000_0000);
+            };
+            for steps in [ops.len() as u64 + 1, 300] {
+                compare(&[(0x0001_0000, code.clone())], setup, steps);
+            }
+        }
+    }
+}
+
 /// Addresses at the edges of the RAM chunks, of the P0–P3 mirrors and of P4, with the misaligned
 /// neighbours of each.
 const EDGE_ADDRS: [u32; 26] = [
@@ -1681,8 +1879,8 @@ const EDGE_ADDRS: [u32; 26] = [
 
 #[test]
 fn memory_bank_edges_match_interpreter() {
-    // Byte, word and longword loads and stores, plain and R0-indexed, and FMOV.S, at the addresses
-    // of `EDGE_ADDRS` and the offsets around them (the address check of inline code, its mirrors,
+    // Byte, word and longword loads and stores, plain and R0-indexed, and FMOV (single, and pairs
+    // with SZ = 1 for even seeds), at the addresses of `EDGE_ADDRS` and the offsets around them (the address check of inline code, its mirrors,
     // P4 and misaligned accesses). Memory around the edges holds random bytes.
     for seed in 1..=600u64 {
         let mut rng = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
@@ -1732,6 +1930,11 @@ fn memory_bank_edges_match_interpreter() {
                     bus.mem[at as usize] = *b;
                 }
                 cpu.set_sr(sr::MD);
+                // Even seeds run the FMOV forms as 8-byte pair transfers (SZ = 1), at the same edges:
+                // 0x00FF_FFF8 fits the chunk, 0x00FF_FFFC crosses into the next one.
+                if seed % 2 == 0 {
+                    cpu.fpscr |= sh4::cpu::fpscr::SZ;
+                }
             },
             2000,
         );

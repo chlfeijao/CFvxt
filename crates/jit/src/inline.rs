@@ -11,9 +11,11 @@
 //! Anything else (MMIO, flash, P4, misalignment, exceptions, double precision, system and other
 //! instructions) is the helper.
 //!
-//! The block key fixes FPSCR.PR, SZ and FR, and FPSCR.FD, so the FPU code is specialised at
-//! compile time for the visible register bank and single precision. FPSCR.DN is not in the key:
-//! it is read at run time for the denormal flush, as the interpreter does.
+//! The block key fixes FPSCR.PR, SZ, FR and DN, and SR.FD, so the FPU code is specialised at
+//! compile time for the visible register bank, single precision, the FMOV transfer size and the
+//! denormal flush. With SZ = 1 the FMOV family moves register pairs (`DRn`, or `XDn` for an odd
+//! register number) and its memory forms are one 8-byte access, inline only when the address is
+//! 8-byte aligned.
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::immediates::Ieee32;
@@ -35,10 +37,12 @@ use crate::runtime::BlockCtx;
 pub struct Mode {
     /// The visible FR bank (FPSCR.FR).
     pub bank: usize,
-    /// FPU instructions may run inline: FPU enabled and single precision (FPSCR.PR = 0).
+    /// FPU instructions may run inline: FPU enabled and single precision (FPSCR.PR = 0). This
+    /// covers the FMOV family with either transfer size.
     pub fpu: bool,
-    /// The FMOV family may run inline: `fpu` and FPSCR.SZ = 0.
-    pub fmov: bool,
+    /// FPSCR.SZ: the FMOV family moves 64-bit register pairs (DRn/XDn) and its memory forms
+    /// access 8 bytes.
+    pub fmov_pairs: bool,
     /// FPSCR.DN: denormal inputs and results are flushed to zero.
     pub dn: bool,
     /// SR.FD: the FPU is disabled (FPU instructions raise).
@@ -56,7 +60,7 @@ impl Mode {
         Self {
             bank: usize::from(fr),
             fpu: !fd && !pr,
-            fmov: !fd && !pr && !sz,
+            fmov_pairs: sz,
             dn: bits & 0x40 != 0,
             fd,
             md: bits & 0x20 != 0,
@@ -196,6 +200,7 @@ const fn is_fpu_simple(op: Op) -> bool {
         Op::Fadd
             | Op::Fsub
             | Op::Fmul
+            | Op::Fdiv
             | Op::Fmac
             | Op::FcmpEq
             | Op::FcmpGt
@@ -212,7 +217,7 @@ const fn is_fpu_simple(op: Op) -> bool {
     )
 }
 
-/// FMOV-family instructions (single precision, 4-byte accesses).
+/// FMOV-family memory instructions: 4-byte accesses with FPSCR.SZ = 0, 8-byte with SZ = 1.
 const fn is_fpu_mem(op: Op) -> bool {
     matches!(op, Op::FmovLoad | Op::FmovStore | Op::FmovPop | Op::FmovPush | Op::FmovLoadR0 | Op::FmovStoreR0)
 }
@@ -224,7 +229,7 @@ fn supported(op: Op, mode: Mode) -> bool {
         || (mode.md && (is_priv_mem(op) || op == Op::StcSr))
         || (!mode.fd && is_fpu_sys(op))
         || (mode.fpu && is_fpu_simple(op))
-        || (mode.fmov && (is_fpu_mem(op) || op == Op::Fmov))
+        || (mode.fpu && (is_fpu_mem(op) || op == Op::Fmov))
 }
 
 /// Plan for a step, or `None` when the helper must run it.
@@ -344,7 +349,7 @@ impl Vars {
 struct Access {
     addr: Value,
     write: bool,
-    /// Bytes accessed: 1, 2 or 4.
+    /// Bytes accessed: 1, 2 or 4, or 8 for the FMOV family with FPSCR.SZ = 1 (two longwords).
     width: u8,
 }
 
@@ -374,7 +379,7 @@ impl InlineEmitter {
         let next_pc = step.pc.wrapping_add(2);
         match plan {
             Plan::Simple(op) => {
-                let access = mem_access(b, rc, op, step.pc, step.raw);
+                let access = mem_access(b, rc, op, step.pc, step.raw, mode);
                 with_access(b, ctx, access, helper, step.pc, fp, v, rc, |b, rc, ptr| {
                     effect(b, rc, op, step.raw, step.pc, ptr, mode);
                     finish(b, v, next_pc, step.pc, false, 1, 1, step.pc);
@@ -396,7 +401,7 @@ impl InlineEmitter {
             Plan::Branch { op, slot: Some(slot) } => {
                 // Unconditional delayed branch. Its target is read before the slot runs.
                 let slot_pc = next_pc;
-                let slot_access = mem_access(b, rc, slot, slot_pc, step.slot);
+                let slot_access = mem_access(b, rc, slot, slot_pc, step.slot, mode);
                 with_access(b, ctx, slot_access, helper, step.pc, fp, v, rc, |b, rc, ptr| {
                     let target = unconditional_target(b, rc, op, step.pc, step.raw);
                     if matches!(op, Op::Bsr | Op::Jsr) {
@@ -464,7 +469,7 @@ fn cond_slot(
     let before = rc.unflushed_mask();
     b.switch_to_block(taken);
     let slot_pc = step.pc.wrapping_add(2);
-    let access = mem_access(b, rc, slot, slot_pc, step.slot);
+    let access = mem_access(b, rc, slot, slot_pc, step.slot, mode);
     let packed = with_access(b, ctx, access, helper, step.pc, fp, v, rc, |b, rc, ptr| {
         let target = b.ins().iconst(types::I32, i64::from(branch_target(step.pc, step.raw, false)));
         effect(b, rc, slot, step.slot, slot_pc, ptr, mode);
@@ -485,7 +490,8 @@ fn cond_slot(
     b.block_params(end)[0]
 }
 
-/// Bytes a memory operation of `op` accesses: 1, 2 or 4.
+/// Bytes a memory operation of `op` accesses with FPSCR.SZ = 0: 1, 2 or 4. With SZ = 1 the FMOV
+/// family accesses 8 (see `mem_access`).
 const fn mem_width(op: Op) -> u8 {
     match op {
         Op::MovBLoad
@@ -513,12 +519,14 @@ const fn mem_width(op: Op) -> u8 {
     }
 }
 
-/// The Cranelift type of a `width`-byte memory value.
+/// The Cranelift integer type of a `width`-byte memory value (1, 2 or 4). The 8-byte FMOV
+/// accesses are two I32 words and never ask for a type here.
 const fn mem_ty(width: u8) -> Type {
     match width {
         1 => types::I8,
         2 => types::I16,
-        _ => types::I32,
+        4 => types::I32,
+        _ => panic!("no integer memory type for this width"),
     }
 }
 
@@ -557,9 +565,10 @@ fn sys_field(op: Op) -> i32 {
 
 /// Memory access of an instruction, if it has one; its address from the registers and the FPU
 /// bank as they are before the instruction. `pc` is the instruction's own PC (PC-relative forms).
-fn mem_access(b: &mut FunctionBuilder, rc: &mut RegCache, op: Op, pc: u32, raw: u16) -> Option<Access> {
+/// With FPSCR.SZ = 1 an FMOV memory form is one 8-byte access (the push and pop step Rn/Rm by 8).
+fn mem_access(b: &mut FunctionBuilder, rc: &mut RegCache, op: Op, pc: u32, raw: u16, mode: Mode) -> Option<Access> {
     let (ni, mi) = (n(raw), m(raw));
-    let width = mem_width(op);
+    let width = if mode.fmov_pairs && is_fpu_mem(op) { 8 } else { mem_width(op) };
     let imm = u8imm(raw);
     // GBR forms scale the displacement by the access width; the R0 forms are not scaled.
     let scaled = i64::from(imm) * i64::from(width);
@@ -677,6 +686,11 @@ fn with_access(
 /// compiled code. Leaves the builder in the block where the access may proceed, and returns the
 /// host pointer of the access. Any failed check branches to `slow`.
 ///
+/// Alignment is to the access width, 8 bytes for the 8-byte FMOV forms (the interpreter checks
+/// only 4 per longword: a 4-aligned address that is not 8-aligned goes to the helper, which is
+/// exact). An 8-aligned 8-byte access lies in one 16 MiB chunk and one 4 KiB page, so the one
+/// RAM-map entry and the one code-page bit below cover both of its longwords.
+///
 /// The bank is found in the run's RAM map (`BlockCtx::ram_map`, whose entries are the function's
 /// invariant `k.ram_map`): one load from the 16 MiB chunk of the address. A null entry (P4, a chunk
 /// that is not RAM, or a part of a bank that is not a whole chunk) fails the check, and the helper
@@ -694,8 +708,8 @@ fn check_ram(b: &mut FunctionBuilder, k: Consts, access: Access, slow: Block) ->
     let within = b.ins().uextend(types::I64, within);
     let ptr = b.ins().iadd(host, within);
 
-    // Two branches rather than one test of both: a null entry, then (for a word or longword) the
-    // alignment. A byte is always aligned.
+    // Two branches rather than one test of both: a null entry, then (for a word, longword or
+    // 8-byte pair) the alignment. A byte is always aligned.
     let proceed = b.create_block();
     if access.width > 1 {
         let aligned_check = b.create_block();
@@ -815,6 +829,49 @@ fn result_f32(b: &mut FunctionBuilder, dn: bool, r: Value) -> Value {
 fn store_fr_f32(b: &mut FunctionBuilder, rc: &mut RegCache, bank: usize, i: usize, v: Value, unflushed: bool) {
     rc.set_f32(b, Reg::fr(bank, i), v);
     rc.set_unflushed(Reg::fr(bank, i), unflushed);
+}
+
+/// The register a 64-bit FMOV transfer (FPSCR.SZ = 1) names as register number `i`: the bank and
+/// the index of the pair's high word. An even `i` is `DRi` of the visible `bank`, an odd `i` is
+/// `XD(i - 1)` of the other bank; the low word is the next index.
+const fn pair(bank: usize, i: usize) -> (usize, usize) {
+    (bank ^ (i & 1), i & !1)
+}
+
+/// The register part of an FMOV load from `ptr` into register number `i`: `FRi` (SZ = 0), or the
+/// pair `i` names (SZ = 1, high word first). Returns the bytes read.
+fn fmov_load(b: &mut FunctionBuilder, rc: &mut RegCache, mode: Mode, i: usize, ptr: Value) -> i64 {
+    let trusted = MemFlagsData::trusted();
+    if mode.fmov_pairs {
+        let (pb, pi) = pair(mode.bank, i);
+        let hi = b.ins().load(types::F32, trusted, ptr, 0);
+        let lo = b.ins().load(types::F32, trusted, ptr, 4);
+        store_fr_f32(b, rc, pb, pi, hi, false);
+        store_fr_f32(b, rc, pb, pi + 1, lo, false);
+        8
+    } else {
+        let v = b.ins().load(types::F32, trusted, ptr, 0);
+        store_fr_f32(b, rc, mode.bank, i, v, false);
+        4
+    }
+}
+
+/// The memory part of an FMOV store of register number `i` to `ptr`: `FRi` (SZ = 0), or the pair
+/// `i` names (SZ = 1, high word at `ptr`, low word after it). Returns the bytes written.
+fn fmov_store(b: &mut FunctionBuilder, rc: &mut RegCache, mode: Mode, i: usize, ptr: Value) -> i64 {
+    let trusted = MemFlagsData::trusted();
+    if mode.fmov_pairs {
+        let (pb, pi) = pair(mode.bank, i);
+        let hi = rc.get_f32(b, Reg::fr(pb, pi));
+        let lo = rc.get_f32(b, Reg::fr(pb, pi + 1));
+        b.ins().store(trusted, hi, ptr, 0);
+        b.ins().store(trusted, lo, ptr, 4);
+        8
+    } else {
+        let v = rc.get_f32(b, Reg::fr(mode.bank, i));
+        b.ins().store(trusted, v, ptr, 0);
+        4
+    }
 }
 
 /// The register-and-T effect of an instruction (no pc, cycle or count updates). `ptr` is the host
@@ -1015,12 +1072,16 @@ fn effect(b: &mut FunctionBuilder, rc: &mut RegCache, op: Op, raw: u16, pc: u32,
             let addr = b.ins().iadd_imm_u(base, -4);
             set_reg(b, rc, ni, addr);
         }
-        Op::Fadd | Op::Fsub | Op::Fmul => {
+        Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv => {
+            // One IEEE single operation on the flushed operands, then the flushed result: the
+            // interpreter's `Cpu::binary` with PR = 0 (FDIV included: x / 0, 0 / 0 and the NaN
+            // results come from the same host operation).
             let a = fr_in(b, rc, bank, ni, dn);
             let c = fr_in(b, rc, bank, mi, dn);
             let r = match op {
                 Op::Fadd => b.ins().fadd(a, c),
                 Op::Fsub => b.ins().fsub(a, c),
+                Op::Fdiv => b.ins().fdiv(a, c),
                 _ => b.ins().fmul(a, c),
             };
             let r = result_f32(b, dn, r);
@@ -1078,6 +1139,21 @@ fn effect(b: &mut FunctionBuilder, rc: &mut RegCache, op: Op, raw: u16, pc: u32,
             let fpul = rc.get(b, Reg::FPUL);
             store_fr(b, rc, bank, ni, fpul);
         }
+        Op::Fmov if mode.fmov_pairs => {
+            // Pair m to pair n, both words read before either is written. A raw bit copy through
+            // the f32 view, as the 32-bit FMOV below: the cache holds FR values as f32 variables,
+            // and a move of an f32 value never changes its bits (no arithmetic, NaN payloads
+            // kept), so no bitcast is needed. Each word keeps its own flush fact.
+            let (sb, si) = pair(bank, mi);
+            let (db, di) = pair(bank, ni);
+            let words: [(Value, bool); 2] = std::array::from_fn(|w| {
+                let reg = Reg::fr(sb, si + w);
+                (rc.get_f32(b, reg), rc.is_unflushed(reg))
+            });
+            for (w, (x, unflushed)) in words.into_iter().enumerate() {
+                store_fr_f32(b, rc, db, di + w, x, unflushed);
+            }
+        }
         Op::Fmov => {
             let unflushed = rc.is_unflushed(Reg::fr(bank, mi));
             let x = rc.get_f32(b, Reg::fr(bank, mi));
@@ -1108,28 +1184,23 @@ fn effect(b: &mut FunctionBuilder, rc: &mut RegCache, op: Op, raw: u16, pc: u32,
             let v = rc.get(b, Reg::FPUL);
             set_reg(b, rc, ni, v);
         }
-        Op::FmovLoad | Op::FmovLoadR0 => {
-            // The four bytes go straight into the FR register's f32 value (no bit move).
-            let v = b.ins().load(types::F32, trusted, host(), 0);
-            store_fr_f32(b, rc, bank, ni, v, false);
+        Op::FmovLoad | Op::FmovLoadR0 | Op::FmovPop => {
+            // The bytes go straight into the FR registers' f32 values (no bit move). With SZ = 1
+            // the longword at the address is the pair's high word and the next one its low word.
+            let width = fmov_load(b, rc, mode, ni, host());
+            if op == Op::FmovPop {
+                let a = reg(b, rc, mi);
+                let a = b.ins().iadd_imm_u(a, width);
+                set_reg(b, rc, mi, a);
+            }
         }
-        Op::FmovPop => {
-            let v = b.ins().load(types::F32, trusted, host(), 0);
-            store_fr_f32(b, rc, bank, ni, v, false);
-            let a = reg(b, rc, mi);
-            let a = b.ins().iadd_imm_u(a, 4);
-            set_reg(b, rc, mi, a);
-        }
-        Op::FmovStore | Op::FmovStoreR0 => {
-            let v = rc.get_f32(b, Reg::fr(bank, mi));
-            b.ins().store(trusted, v, host(), 0);
-        }
-        Op::FmovPush => {
-            let v = rc.get_f32(b, Reg::fr(bank, mi));
-            b.ins().store(trusted, v, host(), 0);
-            let base = reg(b, rc, ni);
-            let addr = b.ins().iadd_imm_u(base, -4);
-            set_reg(b, rc, ni, addr);
+        Op::FmovStore | Op::FmovStoreR0 | Op::FmovPush => {
+            let width = fmov_store(b, rc, mode, mi, host());
+            if op == Op::FmovPush {
+                let base = reg(b, rc, ni);
+                let addr = b.ins().iadd_imm_u(base, -width);
+                set_reg(b, rc, ni, addr);
+            }
         }
         Op::MovBLoad | Op::MovWLoad | Op::MovBLoadR0 | Op::MovWLoadR0 | Op::MovWPc => {
             let v = load_sx(b, host(), mem_width(op));

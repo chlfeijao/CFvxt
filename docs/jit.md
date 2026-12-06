@@ -78,7 +78,7 @@ A block is keyed by `(pc, key)`, where the key packs the FPSCR and SR bits the c
 | bit | meaning | how the code uses it |
 |---|---|---|
 | 0 | FPSCR.PR | FPU ops inline only when clear |
-| 1 | FPSCR.SZ | FMOV family inline only when clear |
+| 1 | FPSCR.SZ | FMOV transfer size: one FR register when clear, a register pair (DRn, or XDn for an odd number) and an 8-byte access when set |
 | 2 | FPSCR.FR | which FR bank the code addresses |
 | 3 | SR.FD | FPU instructions raise an exception (helper); FPSCR/FPUL forms helper |
 | 4 | SR.RB | not used by inline code (the key keeps it) |
@@ -198,7 +198,9 @@ Per compiled function:
   be misaligned, a privileged instruction in user mode, an FPU instruction with SR.FD set, an
   illegal slot, TRAPA, ILLEGAL) has the full footprint: the exception path swaps R0–R7 with their
   bank copies and reads R15, so every register must be stored and read back. Double-precision FR
-  operands and the FMOV family with SZ = 1 use every FR register. Writes are conservative: a
+  operands use every FR register; FMOV FRm,FRn with SZ = 1 uses the two words of each pair (the
+  other bank for an odd register number), and the FMOV memory forms, with either SZ, can raise
+  an address error and so have the full footprint. Writes are conservative: a
   register the step may write is also flushed before the call, because a conditional write must
   keep the cached value when it does not happen.
 * **Native loop back-edges** keep the variables live through the SSA phis: no flush unless the
@@ -417,7 +419,8 @@ through a monomorphic thunk). Inline code covers:
 * memory: longword stack and displacement forms; byte and word loads (sign-extended) and stores
   in the `@Rm`, `@Rm+`, `@-Rn`, `@(d,Rm)`, `@(R0,Rm)`, `@(d,GBR)` and `@(d,PC)` forms; the R0 and
   GBR longword forms. An access is inline only when it is in a RAM bank (the byte and word forms
-  have no alignment check; longword and word need alignment), and a store only when its page holds
+  have no alignment check; longword and word need alignment, and the 8-byte FMOV forms 8-byte
+  alignment), and a store only when its page holds
   no compiled code. The bank is found with one load from `BlockCtx::ram_map` (see *RAM map* below).
   Otherwise the step runs on the helper from the start, as it would have without inlining;
 * system moves: LDC.L/STC.L to GBR, LDS.L/STS.L to MACH and MACL; STC SR and the `.L` moves of SSR,
@@ -428,12 +431,16 @@ through a monomorphic thunk). Inline code covers:
 * the branches with their slots: BT, BF (inline in the middle of a block as side exits), BT/S and
   BF/S (with a memory slot too: a slot access that is not plain RAM runs the whole step on the
   helper, which takes the same branch), BRA, BSR, JMP, JSR, RTS (register slots and memory slots);
-* single-precision FPU arithmetic, compares, moves and conversions (FR bank from the key, DN from
-  the key), FRCHG/FSCHG (toggle FPSCR in memory), and the FMOV family when SZ = 0.
+* single-precision FPU arithmetic (FDIV included), compares, moves and conversions (FR bank from
+  the key, DN from the key), FRCHG/FSCHG (toggle FPSCR in memory), and the FMOV family with SZ = 0
+  and SZ = 1. With SZ = 1 FMOV moves the raw bits of a register pair (DRn, or XDn in the other bank
+  for an odd number), and a memory form is one 8-byte access as two longwords (high word first),
+  inline only at an 8-byte aligned address: both longwords then lie in one RAM chunk and one code
+  page. A 4-byte aligned address that is not 8-byte aligned runs on the helper, which is exact.
 
 Helper steps (per block-run profile, `SH4_JIT_PROFILE=1`) are 1.6% of block steps at play after
 phase 5 (15.8% before). What is left on the helper: LDC/LDC.L to SR and RTE (the bank swap),
-the double-precision and FPU-divide forms, and the rarely used integer forms (rotate-through-carry,
+the double-precision forms, FSQRT, FIPR, FTRV and FCNVSD/FCNVDS, and the rarely used integer forms (rotate-through-carry,
 DIV0/DIV1, the multiply-accumulate forms, TST #imm,R0, SHLL16 and friends).
 
 ## Idle-loop skipping
@@ -628,7 +635,11 @@ prologue and epilogue, and the trampoline return) inside generated code.
 Unit tests: `cargo test -p sh4-jit` runs the phase 7 differential tests (`fpu_dn_families_match_interpreter`,
 single-precision FPU with DN set and clear on denormal, zero, NaN, infinity and sign operands, with
 FMOV and FR transfers, in loops; `memory_bank_edges_match_interpreter`, memory forms at every RAM
-chunk edge, mirror, P4 address and misaligned neighbour; `ram_map_covers_whole_chunks_only`), the footprint test (every instruction word on random
+chunk edge, mirror, P4 address and misaligned neighbour, with SZ = 1 for half the seeds;
+`fmov_pair_forms_match_interpreter` and `fmov_pair_moves_inside_delay_slots_match_interpreter`,
+every SZ = 1 FMOV form with DR and XD registers in both banks at 8-aligned, 4-aligned, non-RAM and
+code-page addresses; `fdiv_matches_interpreter`, FDIV on zeros, NaNs, infinities and denormals with
+DN set and clear; `ram_map_covers_whole_chunks_only`), the footprint test (every instruction word on random
 states), the directed family tests (shift counts, sign extension, misaligned access raising with
 flushed registers, byte stores into code pages, BT/S with a memory slot, LDS.L FPSCR in a loop),
 the randomized family programs (800 seeds, user and privileged, FD on and off), and the planner test

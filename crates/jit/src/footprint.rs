@@ -9,11 +9,15 @@
 //!
 //! The table is by opcode, and the register fields come from the instruction word. It is
 //! conservative where the exact set is not worth the detail: FR registers of double precision
-//! (PR = 1) and the FMOV family with SZ = 1 use every FR register, and the FPU group uses every FR
-//! register when SR.FD is set (the exception path). The test at the end of this file runs every
-//! instruction word on random state and checks the two claims the protocol depends on: registers
-//! outside the write set keep their values, and the result does not depend on registers outside
-//! the read set. It also checks that a step that raises an exception has the full footprint.
+//! (PR = 1) use every FR register, and the FPU group uses every FR register when SR.FD is set
+//! (the exception path). FMOV FRm,FRn with SZ = 1 moves a register pair, and its footprint is the
+//! two words of each pair (in the other bank for an odd register number). The FMOV memory forms
+//! can raise an address error with either SZ (each longword must be 4-byte aligned), so they are
+//! the full footprint, which covers the pair, Rm/Rn and the exception path. The test at the end
+//! of this file runs every instruction word on random state and checks the two claims the
+//! protocol depends on: registers outside the write set keep their values, and the result does
+//! not depend on registers outside the read set. It also checks that a step that raises an
+//! exception has the full footprint.
 
 use sh4::decode::{Group, Op, decode, m, n};
 
@@ -37,6 +41,13 @@ const fn rr(i: usize) -> u64 {
 /// register in double precision (PR = 1), where the operands are register pairs of both banks.
 const fn fr_of(pr: bool, bank: usize, i: usize) -> u64 {
     if pr { FR_ALL } else { Reg::fr(bank, i).bit() }
+}
+
+/// The two FR registers of the 64-bit FMOV register number `i` (FPSCR.SZ = 1) in the visible
+/// `bank`: the words of `DRi` for an even `i`, of `XD(i - 1)`, in the other bank, for an odd `i`.
+const fn fr_pair(bank: usize, i: usize) -> u64 {
+    let (b, w) = (bank ^ (i & 1), i & !1);
+    Reg::fr(b, w).bit() | Reg::fr(b, w + 1).bit()
 }
 
 /// The cacheable registers a step may read (`read`) and may write (`write`).
@@ -234,14 +245,16 @@ pub fn of_op(op: Op, raw: u16, key: Key) -> Footprint {
         Op::StsLPr => (rn | pr_bit, rn, true),
 
         // ---- FPU (FPSCR is in memory and is not cached; FPUL and FR are) ----
+        // With SZ = 1 the move is of pairs whatever PR is (the interpreter tests SZ first).
         Op::Fmov => {
-            if sz || pr {
-                (FR_ALL, FR_ALL, false)
+            if sz {
+                (fr_pair(bank, mi), fr_pair(bank, ni), false)
             } else {
                 (fr_m, fr_n, false)
             }
         }
-        // The FMOV family accesses memory with 4-byte alignment (a misaligned address faults).
+        // The FMOV family accesses memory with 4-byte alignment per longword (a misaligned
+        // address faults), with SZ = 0 and with SZ = 1 (8 bytes, two longwords).
         Op::FmovLoad | Op::FmovLoadR0 | Op::FmovPop | Op::FmovStore | Op::FmovStoreR0 | Op::FmovPush => {
             (0, 0, true)
         }
