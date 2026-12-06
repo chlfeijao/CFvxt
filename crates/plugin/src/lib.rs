@@ -23,8 +23,12 @@ pub mod native_ui;
 mod perf;
 mod skin;
 mod state;
-/// CPU use of the process and its threads; also used by the `cpu_soak` example.
+/// CPU use of the process and its threads. Public only for the `cpu_soak` example, which needs the
+/// `profiling` feature.
+#[cfg(feature = "profiling")]
 pub mod threads;
+#[cfg(not(feature = "profiling"))]
+mod threads;
 mod update;
 pub mod window_scale;
 

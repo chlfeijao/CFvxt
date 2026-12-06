@@ -5,8 +5,8 @@
 //!
 //! - the interval line: calls, block sizes, time spent in `process()` against the block's
 //!   real-time budget, the gaps between calls, MIDI events, the worst time of each phase, and the
-//!   process's CPU share (macOS and Windows) and involuntary context switches (macOS only);
-//! - a `threads` line on macOS and Windows: each thread of the process (the host's included) that used at
+//!   process's CPU share and involuntary context switches (macOS);
+//! - a `threads` line on macOS: each thread of the process (the host's included) that used at
 //!   least 5% of the interval, busiest first, at most 12;
 //! - the lines queued by other threads (see [`note_line`]).
 //!

@@ -60,7 +60,8 @@ jobs:
 
       - name: Build the soak runner
         working-directory: crates/plugin
-        run: cargo build --release --example cpu_soak
+        # The `profiling` feature holds the sampler and the example; release builds never enable it.
+        run: cargo build --release --features profiling --example cpu_soak
 
       - name: Measure
         working-directory: crates/plugin

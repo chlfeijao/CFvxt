@@ -1,5 +1,5 @@
-//! CPU use of the process and of its threads, for the perf log and the soak runner (macOS and
-//! Windows; other systems get empty readings).
+//! CPU use of the process and of its threads, for the perf log and the soak runner (macOS, and
+//! Windows with the `profiling` feature; other builds get empty readings).
 //!
 //! The host runs in the same process, so the threads listed here include the host's audio and UI
 //! threads, which is what the log is for. Every reading releases the thread handles and lists it
@@ -23,7 +23,7 @@ const MIN_PERCENT: f64 = 5.0;
 const MAX_LISTED: usize = 12;
 
 /// One thread at one moment: its id, its name, and its CPU time since it started.
-#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code, reason = "no platform reader"))]
+#[cfg_attr(not(any(target_os = "macos", all(windows, feature = "profiling"))), allow(dead_code, reason = "no platform reader"))]
 struct Reading {
     id: u64,
     name: String,
@@ -190,7 +190,7 @@ mod imp {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "profiling"))]
 mod imp {
     use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -313,7 +313,7 @@ mod imp {
 }
 
 /// Other systems have no readings.
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", all(windows, feature = "profiling"))))]
 mod imp {
     use super::{ProcessCpu, Reading};
 
@@ -335,7 +335,7 @@ mod tests {
 
     /// A busy thread shows up by name with most of an interval's CPU. The first call only takes
     /// baselines; the busy thread is alive for the whole sampled interval.
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", all(windows, feature = "profiling")))]
     #[test]
     fn the_sampler_reports_a_busy_named_thread() {
         use std::time::Instant;
