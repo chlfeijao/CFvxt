@@ -12,6 +12,7 @@ pub use machine::panel::Switch;
 
 use crate::card_sysex::{self, CardImage, Model, PatchNames};
 use crate::framebuffer::Framebuffer;
+use crate::p00::{PatchFile, PatchLoadResult};
 use crate::port::AudioPort;
 use crate::shared::Shared;
 use crate::state::{RestoreReport, StateRequest, StateRequester};
@@ -265,6 +266,14 @@ pub enum PanelInput {
     /// Raw MIDI bytes (e.g. Roland SysEx `DT1` parameter writes or Bank Select + Program Change)
     /// pushed directly to MIDI serial RX (`SCIF ch 1`).
     MidiRaw(Vec<u8>),
+    /// The `SysEx` messages of a loaded `.syx` file, sent in order at the outbox's pace. They are never
+    /// merged or dropped against each other or against host writes.
+    SysexFile(Vec<Vec<u8>>),
+    /// Drop the loaded-file messages still waiting. The card or synth is then read again, as after a load.
+    CancelSysexFile,
+    /// `.p00` patches to write into their user patch slots on the V-Synth, then select the lowest one
+    /// so the OS loads it. The outcome is read back with [`EngineHandle::take_patch_load`].
+    LoadPatches(Vec<PatchFile>),
 }
 
 /// Entry point: `Engine::start(config)` returns a running engine.
@@ -452,6 +461,46 @@ impl EngineHandle {
             self.shared.pending_in.fetch_sub(1, Ordering::Release);
             false
         }
+    }
+
+    /// Queue the messages of a loaded `.syx` file to the firmware, in order, at the outbox's pace.
+    /// Returns `false` if the worker has stopped.
+    pub fn send_sysex_file(&self, messages: Vec<Vec<u8>>) -> bool {
+        let count = messages.len() as u64;
+        // Counted before the send so the worker's decrement can never run first.
+        self.shared.file_pending_in.fetch_add(count, Ordering::Release);
+        if self.panel.send(PanelInput::SysexFile(messages)).is_ok() {
+            true
+        } else {
+            self.shared.file_pending_in.fetch_sub(count, Ordering::Release);
+            false
+        }
+    }
+
+    /// Drop the file messages still waiting. Returns `false` if the worker has stopped.
+    pub fn cancel_sysex_file(&self) -> bool {
+        self.panel.send(PanelInput::CancelSysexFile).is_ok()
+    }
+
+    /// Queue `.p00` patches to be written into their user patch slots (see [`PanelInput::LoadPatches`]).
+    /// Returns `false` if the worker has stopped.
+    pub fn load_patches(&self, patches: Vec<PatchFile>) -> bool {
+        self.panel.send(PanelInput::LoadPatches(patches)).is_ok()
+    }
+
+    /// The outcome of the last [`EngineHandle::load_patches`], or `None` if none is waiting. Taken once.
+    #[must_use]
+    pub fn take_patch_load(&self) -> Option<PatchLoadResult> {
+        self.shared.patch_load.lock().ok()?.take()
+    }
+
+    /// File messages not yet sent: those still in the channel from `send_sysex_file`, plus those waiting
+    /// in the outbox. Reaches 0 when the last one starts on the wire (or after a cancel).
+    #[must_use]
+    pub fn sysex_file_remaining(&self) -> u64 {
+        // Read `file_pending_in` first, for the same reason as `sysex_queued`.
+        let pending = self.shared.file_pending_in.load(Ordering::Acquire);
+        pending + self.shared.file_queued.load(Ordering::Acquire)
     }
 
     /// Ask the VC-1 or VC-2 card for its whole temporary area: one RQ1 per block, paced by the

@@ -554,10 +554,18 @@ impl PatchNames {
 /// The cards get the cable byte time and a 30 ms gap ([`Default`]). The V-Synth gets [`Self::vsynth`].
 #[derive(Debug)]
 pub struct SysexOutbox {
-    queue: VecDeque<Vec<u8>>,
+    queue: VecDeque<Queued>,
     next_at: u64,
     byte_cycles: u64,
     gap_cycles: u64,
+}
+
+/// One waiting message. A `file` entry comes from a loaded `.syx` file: it is never merged, de-duplicated
+/// or dropped by the host's writes.
+#[derive(Debug)]
+struct Queued {
+    msg: Vec<u8>,
+    file: bool,
 }
 
 impl Default for SysexOutbox {
@@ -597,13 +605,19 @@ impl SysexOutbox {
     /// Whether a message equal to `msg` is still waiting (not yet handed to the firmware).
     #[must_use]
     pub fn contains(&self, msg: &[u8]) -> bool {
-        self.queue.iter().any(|q| q.as_slice() == msg)
+        self.queue.iter().any(|q| q.msg.as_slice() == msg)
     }
 
-    /// Number of messages still waiting (not yet handed to the firmware).
+    /// Number of messages still waiting (not yet handed to the firmware), file messages included.
     #[must_use]
     pub fn len(&self) -> usize {
         self.queue.len()
+    }
+
+    /// Number of loaded-file messages still waiting.
+    #[must_use]
+    pub fn file_len(&self) -> usize {
+        self.queue.iter().filter(|q| q.file).count()
     }
 
     /// Queue `msg`. A Roland `DT1` replaces a write to the same address and of the same length that
@@ -611,37 +625,51 @@ impl SysexOutbox {
     /// value, not a backlog of old ones.
     /// An exact copy of a waiting message (a dump request asked for twice) is dropped.
     /// Only `SysEx` still waiting behind the last non-`SysEx` entry is considered: a write queued
-    /// before a Program Change must not be replaced or dropped in favour of one after it.
+    /// before a Program Change must not be replaced or dropped in favour of one after it. A loaded-file
+    /// message is never replaced, dropped or matched.
     pub fn push(&mut self, msg: Vec<u8>) {
         let tail = self.sysex_tail_start();
-        if self.queue.range(tail..).any(|q| *q == msg) {
+        if self.queue.range(tail..).any(|q| !q.file && q.msg == msg) {
             return;
         }
         if let Some(key) = dt1_target(&msg)
-            && let Some(waiting) =
-                self.queue.range_mut(tail..).find(|q| q.len() == msg.len() && dt1_target(q) == Some(key))
+            && let Some(waiting) = self.queue.range_mut(tail..).find(|q| {
+                !q.file && q.msg.len() == msg.len() && dt1_target(&q.msg) == Some(key)
+            })
         {
-            *waiting = msg;
+            waiting.msg = msg;
             return;
         }
-        self.queue.push_back(msg);
+        self.queue.push_back(Queued { msg, file: false });
+    }
+
+    /// Queue the messages of a loaded `.syx` file, in order, behind everything already waiting. They
+    /// are never merged, de-duplicated or dropped against one another.
+    pub fn push_file(&mut self, messages: Vec<Vec<u8>>) {
+        self.queue.extend(messages.into_iter().map(|msg| Queued { msg, file: true }));
+    }
+
+    /// Drop every loaded-file message still waiting, keeping the rest in order.
+    pub fn clear_file(&mut self) {
+        self.queue.retain(|q| !q.file);
     }
 
     /// Queue a non-`SysEx` message (Bank Select, Program Change) behind everything already waiting.
     /// It is never de-duplicated or merged, so the order of the queue is the order of the host's input.
     pub fn push_non_sysex(&mut self, msg: Vec<u8>) {
-        self.queue.push_back(msg);
+        self.queue.push_back(Queued { msg, file: false });
     }
 
     /// Drop every `SysEx` message still waiting except the ones equal to a message in `keep`, which stay
     /// in their place. Non-`SysEx` entries are kept in order, so a queued Program Change keeps its place.
+    /// Loaded-file messages are kept too: a Program Change does not cancel a file being loaded.
     pub fn clear_sysex_except(&mut self, keep: &[Vec<u8>]) {
-        self.queue.retain(|q| q.first() != Some(&0xF0) || keep.contains(q));
+        self.queue.retain(|q| q.file || q.msg.first() != Some(&0xF0) || keep.contains(&q.msg));
     }
 
     /// Index of the first entry after the last non-`SysEx` entry (0 when there is none).
     fn sysex_tail_start(&self) -> usize {
-        self.queue.iter().rposition(|q| q.first() != Some(&0xF0)).map_or(0, |i| i + 1)
+        self.queue.iter().rposition(|q| q.msg.first() != Some(&0xF0)).map_or(0, |i| i + 1)
     }
 
     /// Hold the next message until machine cycle `cycle` at the earliest (used to let a patch load).
@@ -659,7 +687,7 @@ impl SysexOutbox {
         if now < self.next_at {
             return None;
         }
-        let msg = self.queue.pop_front()?;
+        let msg = self.queue.pop_front()?.msg;
         self.next_at = now + self.message_cycles(msg.len());
         Some(msg)
     }
@@ -806,6 +834,46 @@ mod tests {
         assert_eq!(out.due(u64::MAX / 2), Some(rq1(Model::Vc1, 128, 0x40)));
         assert_eq!(out.due(u64::MAX / 4 * 3), Some(dt1(Model::Vc1, 129, &[0x03])));
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn file_messages_are_never_merged_or_dropped() {
+        let mut out = SysexOutbox::vsynth();
+        let first = dt1(Model::Vc1, 128, &[0x01]);
+        let second = dt1(Model::Vc1, 128, &[0x02]);
+        out.push_file(vec![first.clone(), second.clone()]);
+        assert_eq!(out.file_len(), 2);
+        // A host write to the same address does not replace a file message, nor match one.
+        out.push(dt1(Model::Vc1, 128, &[0x03]));
+        assert_eq!(out.len(), 3);
+        assert_eq!(out.file_len(), 2);
+        out.clear_file();
+        assert_eq!(out.file_len(), 0);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out.due(0), Some(dt1(Model::Vc1, 128, &[0x03])));
+    }
+
+    #[test]
+    fn a_host_write_does_not_drop_a_waiting_file_message_as_a_copy() {
+        let mut out = SysexOutbox::vsynth();
+        let msg = dt1(Model::Vc1, 128, &[0x01]);
+        out.push_file(vec![msg.clone()]);
+        out.push(msg.clone());
+        assert_eq!(out.len(), 2);
+        assert_eq!(out.file_len(), 1);
+    }
+
+    #[test]
+    fn clear_sysex_keeps_file_messages_in_order() {
+        let mut out = SysexOutbox::vsynth();
+        let file_msg = dt1(Model::Vc1, 128, &[0x01]);
+        out.push(dt1(Model::Vc1, 129, &[0x02]));
+        out.push_file(vec![file_msg.clone()]);
+        out.push_non_sysex(vec![0xC0, 0x05]);
+        out.clear_sysex_except(&[]);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out.file_len(), 1);
+        assert_eq!(out.due(0), Some(file_msg));
     }
 
     #[test]

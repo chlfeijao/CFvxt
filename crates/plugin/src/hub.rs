@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use vxt_engine::p00::{PatchFile, PatchLoadResult};
 use vxt_engine::{
     AudioPort, CardMode, Config, Engine, EngineHandle, Options, PanelInput, RestoreReport,
     StateRequester, Stats, Status, SynthCatalog, SynthState,
@@ -483,6 +484,33 @@ impl Hub {
     pub fn send_midi_raw(&self, bytes: Vec<u8>) -> bool {
         self.saved.note_input();
         self.lock_slot().engine.as_ref().is_some_and(|e| e.send_midi_raw(bytes))
+    }
+
+    /// Queue the messages of a loaded `.syx` file to the engine. Returns `false` with no engine running.
+    pub fn send_sysex_file(&self, messages: Vec<Vec<u8>>) -> bool {
+        self.saved.note_input();
+        self.lock_slot().engine.as_ref().is_some_and(|e| e.send_sysex_file(messages))
+    }
+
+    /// Drop the `.syx` file messages still waiting in the engine. Returns `false` with no engine running.
+    pub fn cancel_sysex_file(&self) -> bool {
+        self.lock_slot().engine.as_ref().is_some_and(vxt_engine::EngineHandle::cancel_sysex_file)
+    }
+
+    /// `.syx` file messages not yet sent. Zero with no engine running.
+    pub fn sysex_file_remaining(&self) -> u64 {
+        self.lock_slot().engine.as_ref().map_or(0, vxt_engine::EngineHandle::sysex_file_remaining)
+    }
+
+    /// Queue parsed `.p00` patches to be written into their slots. `false` with no engine running.
+    pub fn load_patches(&self, patches: Vec<PatchFile>) -> bool {
+        self.saved.note_input();
+        self.lock_slot().engine.as_ref().is_some_and(|e| e.load_patches(patches))
+    }
+
+    /// The outcome of the last [`Hub::load_patches`], once. `None` with no engine running or none waiting.
+    pub fn take_patch_load(&self) -> Option<PatchLoadResult> {
+        self.lock_slot().engine.as_ref()?.take_patch_load()
     }
 
     /// The latest framebuffer (`0x00RRGGBB`), when publishing is on and an engine runs.

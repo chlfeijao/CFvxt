@@ -4189,6 +4189,7 @@ dependencies = [
  "assert_no_alloc 1.1.2 (registry+https://github.com/rust-lang/crates.io-index)",
  "audioadapter-buffers",
  "clap-wrapper",
+ "dispatch2",
  "libc",
  "log",
  "mach2 0.4.3",

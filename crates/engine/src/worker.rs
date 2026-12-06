@@ -17,6 +17,7 @@ use crate::card_sysex::{self, CardImage, Model, PatchNames, SysexOutbox, SysexPa
 use crate::cache;
 use crate::engine::{CardMode, Config, Options, PanelInput, Status};
 use crate::framebuffer::Framebuffer;
+use crate::p00::{PatchFile, PatchLoadResult};
 use crate::port::TimedMidi;
 use crate::setup;
 use crate::shared::Shared;
@@ -443,10 +444,7 @@ struct SynthSync {
 
 impl SynthSync {
     fn init(m: &Machine, shared: &Shared, fb: &Framebuffer) -> Self {
-        let catalog = Arc::new(synth_state::read_catalog(m));
-        if let Ok(mut cat) = shared.synth_catalog.lock() {
-            *cat = Some(catalog);
-        }
+        Self::refresh_catalog(m, shared);
         // Seed initial 320×240 VRAM frame so switching to LCD skin (or VC cards) shows immediately.
         if let Ok(mut buf) = shared.framebuffer.lock() {
             buf.resize(fb.pixels(), 0);
@@ -459,6 +457,15 @@ impl SynthSync {
         };
         sync.publish_synth(m, shared);
         sync
+    }
+
+    /// Read the static patch and waveform catalog from the machine and publish it. Run at start, and
+    /// again after a `.syx` load on the V-Synth, since the load can change the patches it lists.
+    fn refresh_catalog(m: &Machine, shared: &Shared) {
+        let catalog = Arc::new(synth_state::read_catalog(m));
+        if let Ok(mut cat) = shared.synth_catalog.lock() {
+            *cat = Some(catalog);
+        }
     }
 
     fn publish_synth(&mut self, m: &Machine, shared: &Shared) -> bool {
@@ -611,12 +618,29 @@ fn play(
         feed_ext_audio(m, in_frames, ext_keep);
         take_midi(midi, &mut pending, origin, card, shared);
         while let Ok(input) = panel.try_recv() {
+            if let PanelInput::LoadPatches(patches) = input {
+                load_patches(m, card, shared, &patches);
+                continue;
+            }
             let is_midi = matches!(input, PanelInput::MidiRaw(_));
+            let is_file = matches!(input, PanelInput::SysexFile(_) | PanelInput::CancelSysexFile);
+            let file_count = match &input {
+                PanelInput::SysexFile(messages) => messages.len() as u64,
+                _ => 0,
+            };
             apply_panel(m, input, card);
             if is_midi {
                 card.publish_queued(shared);
                 shared.pending_in.fetch_sub(1, Ordering::Release);
             }
+            if is_file {
+                card.publish_queued(shared);
+                shared.file_pending_in.fetch_sub(file_count, Ordering::Release);
+            }
+        }
+        if card.catalog_at.is_some_and(|at| m.cycles >= at) {
+            card.catalog_at = None;
+            SynthSync::refresh_catalog(m, shared);
         }
         card.pump(m, shared);
         state::serve(m, &state);
@@ -741,6 +765,34 @@ fn apply_panel(m: &mut Machine, input: PanelInput, card: &mut CardSync) {
         PanelInput::Dial { steps } => m.turn_dial(steps),
         PanelInput::Knob { knob, value } => m.set_knob(knob, value),
         PanelInput::MidiRaw(bytes) => card.midi_raw(m, bytes),
+        PanelInput::SysexFile(messages) => card.load_file(messages),
+        PanelInput::CancelSysexFile => card.outbox.clear_file(),
+        // Handled by `load_patches` in the panel loop, before this is reached.
+        PanelInput::LoadPatches(_) => {}
+    }
+}
+
+/// Write `.p00` patches into their user patch slots, select the lowest so the OS loads it, and refresh
+/// the catalog names. Nothing is written unless the V-Synth OS keeps its patches where the plugin expects
+/// them. The outcome goes to `shared.patch_load`.
+fn load_patches(m: &mut Machine, card: &mut CardSync, shared: &Shared, patches: &[PatchFile]) {
+    let result = if synth_state::user_slot_names(m).is_none() {
+        if synth_state::is_vsynth_os_active(m) { PatchLoadResult::UnknownLayout } else { PatchLoadResult::NotVSynth }
+    } else if let Some(lowest) = patches.iter().map(|p| p.slot).min() {
+        let mut written = 0;
+        for patch in patches {
+            written +=
+                usize::from(synth_state::write_user_slot(&mut m.board.xt_ram, usize::from(patch.slot), &patch.body));
+        }
+        // Queued like any host message, so it goes out after SysEx already waiting.
+        card.midi_raw(m, synth_state::midi_select_patch(lowest));
+        SynthSync::refresh_catalog(m, shared);
+        PatchLoadResult::Loaded(written)
+    } else {
+        PatchLoadResult::Loaded(0)
+    };
+    if let Ok(mut slot) = shared.patch_load.lock() {
+        *slot = Some(result);
     }
 }
 
@@ -759,6 +811,10 @@ struct CardSync {
     names_until: u64,
     /// `SysEx` a host Program Change must not drop: the controller CC assignments queued while the V-Synth OS is active.
     keep: Vec<Vec<u8>>,
+    /// A loaded `.syx` file is being sent. Set by its `SysexFile`, cleared once no file message waits.
+    file_loading: bool,
+    /// The machine cycle at which the V-Synth catalog is read again after a file load.
+    catalog_at: Option<u64>,
 }
 
 struct Readback {
@@ -778,7 +834,35 @@ impl CardSync {
         });
         // The V-Synth has no readback to wait for, so its host SysEx is paced at twice cable speed.
         let outbox = if Model::from_card(card).is_none() { SysexOutbox::vsynth() } else { SysexOutbox::default() };
-        Self { outbox, readback, refresh_at: 0, reply_until: 0, names_until: 0, keep: Vec::new() }
+        Self {
+            outbox,
+            readback,
+            refresh_at: 0,
+            reply_until: 0,
+            names_until: 0,
+            keep: Vec::new(),
+            file_loading: false,
+            catalog_at: None,
+        }
+    }
+
+    /// Queue the messages of a loaded `.syx` file behind what is already waiting, unmerged.
+    fn load_file(&mut self, messages: Vec<Vec<u8>>) {
+        self.file_loading = true;
+        self.outbox.push_file(messages);
+    }
+
+    /// The file load has ended (its last message was sent, or it was cancelled). The card's stored
+    /// names are read again, or on the V-Synth the catalog is, one second of machine time later.
+    fn finish_file_load(&mut self, now: u64) {
+        if let Some(model) = self.readback.as_ref().map(|rb| rb.model) {
+            for req in card_sysex::name_requests(model) {
+                self.outbox.push(req);
+            }
+            self.names_until = now + NAMES_CYCLES;
+        } else {
+            self.catalog_at = Some(now + CPU_HZ);
+        }
     }
 
     /// Queue the controller CC assignments (see `controllers::setup_messages`) behind any `SysEx`
@@ -814,7 +898,7 @@ impl CardSync {
     /// Applies to every model, since host `SysEx` goes through the same outbox.
     fn wants_time(&self, now: u64) -> bool {
         let names_missing = now < self.names_until && self.readback.as_ref().is_some_and(|rb| !rb.names.is_complete());
-        !self.outbox.is_empty() || now < self.reply_until || names_missing
+        !self.outbox.is_empty() || now < self.reply_until || names_missing || self.catalog_at.is_some()
     }
 
     /// Called when the machine reaches the play screen (booted or from a snapshot): start with an
@@ -874,15 +958,20 @@ impl CardSync {
                 self.after_non_sysex(m, &msg);
             }
         }
+        if self.file_loading && self.outbox.file_len() == 0 {
+            self.file_loading = false;
+            self.finish_file_load(m.cycles);
+        }
         if !shared.controllers_assigned.load(Ordering::Relaxed) && assignments_sent(&self.outbox, &self.keep) {
             shared.controllers_assigned.store(true, Ordering::Release);
         }
         self.publish_queued(shared);
     }
 
-    /// Publish the outbox length for [`EngineHandle::sysex_queued`].
+    /// Publish the outbox lengths for [`EngineHandle::sysex_queued`] and [`EngineHandle::sysex_file_remaining`].
     fn publish_queued(&self, shared: &Shared) {
         shared.sysex_queued.store(self.outbox.len() as u64, Ordering::Release);
+        shared.file_queued.store(self.outbox.file_len() as u64, Ordering::Release);
     }
 
     /// A host Program Change was taken off the MIDI queue. On the V-Synth (the only card with no
@@ -1253,6 +1342,29 @@ mod tests {
         assert_eq!(clocks, vec![&crate::controllers::clock_source_message(true)]);
         card.drop_pending_sysex(&shared);
         assert!(card.outbox.contains(&crate::controllers::clock_source_message(true)));
+    }
+
+    #[test]
+    fn a_file_load_queues_unmerged_and_ends_with_a_name_refresh() {
+        let mut card = CardSync::new(CardMode::Vc1);
+        let msg = card_sysex::dt1(Model::Vc1, 128, &[0x01]);
+        card.load_file(vec![msg.clone(), msg]);
+        assert!(card.file_loading);
+        assert_eq!(card.outbox.file_len(), 2);
+        // Cancel drops what waits; the end of the load then refreshes the stored names.
+        card.outbox.clear_file();
+        card.finish_file_load(1_000);
+        assert_eq!(card.outbox.len(), 64);
+        assert_eq!(card.names_until, 1_000 + NAMES_CYCLES);
+        assert!(card.catalog_at.is_none());
+    }
+
+    #[test]
+    fn a_vsynth_file_load_schedules_a_catalog_read_one_second_later() {
+        let mut card = CardSync::new(CardMode::VSynth);
+        card.finish_file_load(5_000);
+        assert_eq!(card.catalog_at, Some(5_000 + CPU_HZ));
+        assert!(card.outbox.is_empty());
     }
 
     #[test]

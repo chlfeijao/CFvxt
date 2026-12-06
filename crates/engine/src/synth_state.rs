@@ -19,6 +19,7 @@ use std::sync::Arc;
 use machine::Machine;
 
 use crate::controllers::PAD_HOLD_PID;
+use crate::p00::BODY_LEN;
 
 /// Base P1 virtual address of `m.board.xt_ram` (Area 2).
 const XT_RAM_BASE: u32 = 0x8800_0000;
@@ -53,6 +54,11 @@ const COSM_STRIDE: u32 = 0x22;
 const WAVE_TABLE_VA: u32 = 0x89C3_9AC0;
 const WAVE_STRIDE: usize = 0x210;
 const MAX_WAVES: usize = 512;
+/// Offset in `xt_ram` of the first of the 512 stored user patches. Each is a `.p00` body (`BODY_LEN`
+/// bytes), packed one after another, the same layout as the temporary patch at `PATCH_BASE_VA`.
+const SLOT_BASE: usize = 0x0197_9F30;
+/// Number of user patch slots.
+const SLOTS: usize = 512;
 
 /// Roland V-Synth XT SysEx Manufacturer / Device / Model ID (`41 10 00 53`, command `12` = DT1).
 const SYSEX_HEADER: [u8; 6] = [0xF0, 0x41, 0x10, 0x00, 0x53, 0x12];
@@ -781,11 +787,67 @@ impl SynthState {
     }
 }
 
-/// Extract the 512-patch catalog from internal NAND FAT16 entries and the PCM waveform table
-/// from `xt_ram`. Fast (~1-2 ms) and run once when the engine becomes ready.
+/// The name of user patch `slot` as stored in its body, or `None` if a character is missing or not
+/// printable. Read raw, like [`read_param`] but without its range clamp, so a name that the firmware
+/// stores outside the clamp range still shows.
+fn slot_name(xt_ram: &[u8], slot: usize) -> Option<String> {
+    if slot >= SLOTS {
+        return None;
+    }
+    let block_va = XT_RAM_BASE + u32::try_from(SLOT_BASE + slot * BODY_LEN).ok()?;
+    let mut name = String::with_capacity(12);
+    for pid in 0x0103..0x010F {
+        let d = desc(xt_ram, last_nibble(xt_ram, pid)?)?;
+        let c = stored_bits(xt_ram, block_va, &d)? as i32 - d.zoff;
+        let c = u8::try_from(c).ok().filter(|c| (0x20..=0x7E).contains(c))?;
+        name.push(char::from(c));
+    }
+    Some(name.trim_end().to_owned())
+}
+
+/// The names of the 512 user patch slots, in slot order. `None` unless the V-Synth OS is running and
+/// every slot holds a readable name, which also confirms that this OS keeps its patches at `SLOT_BASE`.
+#[must_use]
+pub fn user_slot_names(m: &Machine) -> Option<Vec<String>> {
+    if !is_vsynth_os_active(m) {
+        return None;
+    }
+    (0..SLOTS).map(|slot| slot_name(&m.board.xt_ram, slot)).collect()
+}
+
+/// Copy the `.p00` body `body` into user patch `slot` of `xt_ram`. Returns `false` and writes nothing
+/// when `slot` is not a user slot, `body` is not `BODY_LEN` bytes, or the slot lies outside `xt_ram`.
+#[must_use]
+pub fn write_user_slot(xt_ram: &mut [u8], slot: usize, body: &[u8]) -> bool {
+    if slot >= SLOTS || body.len() != BODY_LEN {
+        return false;
+    }
+    let start = SLOT_BASE + slot * BODY_LEN;
+    let Some(dst) = xt_ram.get_mut(start..start + BODY_LEN) else {
+        return false;
+    };
+    dst.copy_from_slice(body);
+    true
+}
+
+/// The 512-patch catalog and the PCM waveform table. Patch names come from the user patch slots in
+/// `xt_ram` when the V-Synth OS keeps readable names there (so loaded and DAW-restored patches show
+/// their names); otherwise from the `\Patch\NNN Name.p00` entries in the internal NAND. The waveform
+/// table comes from `xt_ram`. Fast (~1-2 ms) and run once when the engine becomes ready, and again after
+/// a patch load.
 #[must_use]
 pub fn read_catalog(m: &Machine) -> SynthCatalog {
-    let patches = m.board.nand.as_ref().map_or_else(Vec::new, |n| scan_nand_patches(n.raw()));
+    let patches = match user_slot_names(m) {
+        Some(names) => names
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let name = if name.is_empty() { format!("Patch {:03}", i + 1) } else { name };
+                PatchEntry { index: i as u16, name }
+            })
+            .collect(),
+        None => m.board.nand.as_ref().map_or_else(Vec::new, |n| scan_nand_patches(n.raw())),
+    };
     let waves = if is_vsynth_os_active(m) { scan_xt_waves(&m.board.xt_ram) } else { Vec::new() };
     SynthCatalog { patches, waves }
 }
@@ -875,7 +937,7 @@ fn scan_nand_patches(raw_nand: &[u8]) -> Vec<PatchEntry> {
     out
 }
 
-fn parse_patch_filename(filename: &str) -> Option<(u16, String)> {
+pub(crate) fn parse_patch_filename(filename: &str) -> Option<(u16, String)> {
     let trimmed = filename.trim();
     let stem = trimmed
         .strip_suffix(".p00")
@@ -1233,5 +1295,36 @@ mod tests {
         assert_eq!(matrix_pid(7, MatrixField::Sens2), 0x0174);
         assert_eq!(addr_patch_common(0x014D), [0x10, 0x00, 0x00, 0x4A]);
         assert_eq!(addr_patch_common(0x0174), [0x10, 0x00, 0x00, 0x71]);
+    }
+
+    #[test]
+    fn write_user_slot_changes_exactly_its_body() {
+        let mut ram = vec![0u8; SLOT_BASE + SLOTS * BODY_LEN];
+        assert!(write_user_slot(&mut ram, 3, &[0xAB; BODY_LEN]));
+        let at = SLOT_BASE + 3 * BODY_LEN;
+        assert!(ram[at..at + BODY_LEN].iter().all(|&b| b == 0xAB));
+        assert_eq!(ram.iter().filter(|&&b| b != 0).count(), BODY_LEN);
+    }
+
+    #[test]
+    fn write_user_slot_refuses_a_slot_past_the_last_or_a_short_body() {
+        let mut ram = vec![0u8; SLOT_BASE + SLOTS * BODY_LEN];
+        assert!(!write_user_slot(&mut ram, SLOTS, &[0xAB; BODY_LEN]));
+        assert!(!write_user_slot(&mut ram, 3, &[0xAB; BODY_LEN - 1]));
+        assert!(ram.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn slot_name_reads_the_stored_characters_and_trims_the_end() {
+        let mut ram = test_ram();
+        for (i, pid) in (0x0103..0x010F).enumerate() {
+            let spec = Spec { boff: i as u16, width: 8, bpos: 0, zoff: 0, defv: 0x20, min: 0x20, max: 0x7E };
+            put_desc(&mut ram, pid, &spec);
+        }
+        let name = b"ORBIT       ";
+        ram[SLOT_BASE..SLOT_BASE + name.len()].copy_from_slice(name);
+        assert_eq!(slot_name(&ram, 0).as_deref(), Some("ORBIT"));
+        ram[SLOT_BASE + 2] = 0x07;
+        assert_eq!(slot_name(&ram, 0), None);
     }
 }
