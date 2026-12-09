@@ -719,9 +719,12 @@ pub(crate) mod tests {
         let holder = {
             let hub = Arc::clone(&hub);
             std::thread::Builder::new().name("vxt-test-turn".into()).spawn(move || {
-                let _turn = hub.saved.hold_turn();
+                let turn = hub.saved.hold_turn();
                 held_tx.send(()).expect("signal");
                 std::thread::sleep(Duration::from_millis(200));
+                let released = Instant::now();
+                drop(turn);
+                released
             }).expect("spawn the turn holder")
         };
         held_rx.recv().expect("the refresh turn is held");
@@ -730,9 +733,13 @@ pub(crate) mod tests {
         assert_eq!(hub.helpers.live().load(Ordering::SeqCst), 1, "the flush is in flight");
         // Long enough for the flush to reach the refresh and wait for its turn.
         std::thread::sleep(Duration::from_millis(50));
-        let took = stop_and_check(&hub, "flush in progress");
-        assert!(took >= Duration::from_millis(100), "the stop did not wait for the flush ({took:?})");
-        holder.join().expect("turn holder");
+        stop_and_check(&hub, "flush in progress");
+        let stopped = Instant::now();
+        let released = holder.join().expect("turn holder");
+        // Compared with the moment the turn was let go, not with a fixed duration: a slow runner
+        // can start the stop late, leaving less of the hold for it to wait through.
+        assert!(stopped >= released, "the stop returned {:?} before the flush could finish",
+            released - stopped);
     }
 
     /// An engine replaced by another is stopped on a helper thread, which the stop joins.
