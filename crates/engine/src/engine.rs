@@ -50,8 +50,7 @@ pub struct Options {
     pub idle_skip: bool,
     /// DSP implementation. The native engine is the one used for the play snapshot.
     pub dsp_engine: DspEngine,
-    /// Run the worker in the user-interactive `QoS` class (macOS), so a busy host does not push it
-    /// off the performance cores.
+    /// Request the user-interactive QoS class on macOS or the MMCSS Audio task on Windows.
     pub worker_qos: bool,
     /// Queue the blocks of a scripted session for compilation when the engine starts (see `warm`).
     /// With `jit_async` they are installed by the workers while audio plays; without it they are
@@ -303,6 +302,13 @@ impl Engine {
         let worker_qos = config.options.worker_qos;
         let card = config.card;
         let thread = std::thread::Builder::new().name("vxt-engine".into()).spawn(move || {
+            #[cfg(windows)]
+            let _mmcss = if worker_qos {
+                crate::qos::mmcss::Registration::audio()
+            } else {
+                None
+            };
+            #[cfg(not(windows))]
             if worker_qos {
                 // User-interactive: in VCV Rack a user-initiated worker ran at about 0.6x the speed
                 // it gets alone (executed cycles per busy second), so heavy patches fell behind.

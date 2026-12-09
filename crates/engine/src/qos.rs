@@ -3,6 +3,7 @@
 //! On macOS a normal-priority thread can be moved to the efficiency cores or starved by a busy
 //! DAW, and then the worker falls behind the 44.1 kHz clock. `pthread_set_qos_class_self_np` puts
 //! the calling thread in the user-interactive class, the class that Core Audio's own threads use.
+//! On Windows the engine worker joins MMCSS for the lifetime of its thread.
 
 /// `QOS_CLASS_USER_INTERACTIVE` from `<sys/qos.h>`.
 pub const USER_INTERACTIVE: u32 = 0x21;
@@ -36,7 +37,7 @@ pub fn set_utility() -> bool {
 }
 
 #[cfg(target_os = "macos")]
-#[allow(unsafe_code, reason = "the only FFI in the engine: a documented libSystem call")]
+#[allow(unsafe_code, reason = "calls the documented libSystem QoS API")]
 fn set_class(class: u32) -> bool {
     unsafe extern "C" {
         fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
@@ -49,4 +50,50 @@ fn set_class(class: u32) -> bool {
 #[cfg(not(target_os = "macos"))]
 fn set_class(_class: u32) -> bool {
     false
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code, reason = "calls the Windows MMCSS API for the current worker thread")]
+pub(crate) mod mmcss {
+    use std::ffi::c_void;
+
+    #[link(name = "avrt")]
+    unsafe extern "system" {
+        fn AvSetMmThreadCharacteristicsW(task_name: *const u16, task_index: *mut u32) -> *mut c_void;
+        fn AvSetMmThreadPriority(handle: *mut c_void, priority: i32) -> i32;
+        fn AvRevertMmThreadCharacteristics(handle: *mut c_void) -> i32;
+    }
+
+    /// The registration must be reverted by the thread that created it. The raw handle
+    /// makes this guard neither Send nor Sync.
+    pub(crate) struct Registration(*mut c_void);
+
+    impl Registration {
+        pub(crate) fn audio() -> Option<Self> {
+            const AUDIO_TASK: [u16; 6] =
+                [b'A' as u16, b'u' as u16, b'd' as u16, b'i' as u16, b'o' as u16, 0];
+            const AVRT_PRIORITY_LOW: i32 = -1;
+            let mut task_index = 0;
+            // SAFETY: the task name is nul-terminated and the index is writable for the call.
+            let handle = unsafe { AvSetMmThreadCharacteristicsW(AUDIO_TASK.as_ptr(), &mut task_index) };
+            if handle.is_null() {
+                return None;
+            }
+            // SAFETY: this handle was just obtained on this thread. Request a low relative
+            // priority within Audio because the host's device callback has its own deadline.
+            if unsafe { AvSetMmThreadPriority(handle, AVRT_PRIORITY_LOW) } == 0 {
+                // SAFETY: the current thread owns the registration being reverted.
+                unsafe { AvRevertMmThreadCharacteristics(handle) };
+                return None;
+            }
+            Some(Self(handle))
+        }
+    }
+
+    impl Drop for Registration {
+        fn drop(&mut self) {
+            // SAFETY: this guard owns a live registration on the current thread.
+            unsafe { AvRevertMmThreadCharacteristics(self.0) };
+        }
+    }
 }

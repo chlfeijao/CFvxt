@@ -30,8 +30,7 @@ assert_no_alloc = "1.1"
 png.workspace = true
 
 [lints.rust]
-# The workspace forbids unsafe code. The engine needs one FFI call (`qos`), so it denies instead,
-# and that one function allows it locally.
+# Deny unsafe code except in the small platform FFI wrappers that opt in locally.
 unsafe_code = "deny"
 
 [lints.clippy]
