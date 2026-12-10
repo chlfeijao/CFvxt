@@ -636,7 +636,7 @@ impl Jit {
     /// Install every finished request that is still wanted. A result is installed only when its
     /// request is still pending under the same id (no page it lies on was written, and the cache
     /// was not flushed since), and when the guest code it was made from still reads the same.
-    fn install_ready<B: Bus>(&mut self, bus: &mut B) {
+    pub fn install_ready<B: Bus>(&mut self, bus: &mut B) {
         while let Some(done) = self.worker.as_ref().and_then(Worker::try_recv) {
             self.accept(bus, done);
         }

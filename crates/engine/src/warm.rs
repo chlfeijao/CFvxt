@@ -10,7 +10,8 @@
 //! workers install them while audio already plays; a block that is not installed yet runs
 //! interpreted, which is exact. Waiting for the warm list before reporting ready would take seconds
 //! (16 s to ready from the cache with synchronous compiles, 2 s when waiting for the workers) and
-//! measured no better for dropouts.
+//! measured no better for V-Synth dropouts. VC-1 has its own list and lets the compile workers run
+//! for a bounded interval before opening the audio path.
 //!
 //! The scripted session does not cover the user's own sounds, so program changes in them would
 //! still compile during play. The live JIT's entry points are therefore saved as a learned list in
@@ -32,7 +33,7 @@ use machine::Machine;
 use machine::dsp::CPU_HZ;
 use sh4_jit::Key;
 
-use crate::engine::Options;
+use crate::engine::{CardMode, Config};
 
 /// File magic and format version of the entry-point cache.
 const MAGIC: &[u8; 8] = b"VXTJIT03";
@@ -44,6 +45,8 @@ static TMP_SEQ: AtomicU32 = AtomicU32::new(0);
 /// Executions a block needs during the session to enter the warm list. Blocks that run less are
 /// left to the live JIT, which compiles them once they are hot there.
 const WARM_HOT_AFTER: u32 = 64;
+/// Give prequeued VC-1 blocks a head start before the first notes reach the live machine.
+const VC1_COMPILE_HEAD_START: std::time::Duration = std::time::Duration::from_secs(3);
 /// Emulated length of the scripted session.
 const SESSION_SECONDS: f64 = 7.5;
 /// Longest run between two checks of the stop flag, in CPU cycles (10 ms of emulated time).
@@ -54,18 +57,19 @@ const CHUNK_CYCLES: u64 = CPU_HZ / 100;
 ///
 /// # Errors
 /// Fails only if the fork cannot be made or the JIT cannot start on this host.
-pub(crate) fn entry_points(
+fn entry_points(
     base: &Machine,
     hot_after: u32,
     cache_dir: &Path,
     hash: &str,
+    card: CardMode,
     stop: &AtomicBool,
 ) -> Result<Option<Vec<(u32, Key)>>, String> {
-    let path = cache_dir.join(format!("{hash}-v{}-jit-hot{hot_after}.keys", machine::SNAPSHOT_VERSION));
+    let path = key_path(cache_dir, hash, card, &format!("hot{hot_after}"));
     if let Ok(keys) = read_keys(&path) {
         return Ok(Some(keys));
     }
-    let Some(keys) = record(base, hot_after, stop)? else {
+    let Some(keys) = record(base, hot_after, card, stop)? else {
         return Ok(None);
     };
     // The cache is an optimisation: a failed write only means the session runs again next time.
@@ -73,14 +77,21 @@ pub(crate) fn entry_points(
     Ok(Some(keys))
 }
 
-/// The session: every program in turn, with a chord and a single note on each. Each entry is
+/// The session: selected programs with a chord and a single note on each. Each entry is
 /// `(seconds from the start, MIDI bytes)`, in time order.
-fn script() -> Vec<(f64, Vec<u8>)> {
+fn script(card: CardMode) -> Vec<(f64, Vec<u8>)> {
     let mut events = Vec::new();
     for k in 0..16u8 {
         let t = 0.2 + f64::from(k) * 0.45;
         let single = 0x30 + (k * 5) % 48;
-        events.push((t, vec![0xc0, k]));
+        let program = match card {
+            CardMode::Vc1 if k == 0 => None, // Include the loaded patch before changing programs.
+            CardMode::Vc1 => Some((k - 1) * 4), // Sample patches across the D-50's eight banks.
+            _ => Some(k),
+        };
+        if let Some(program) = program {
+            events.push((t, vec![0xc0, program]));
+        }
         events.push((t + 0.05, vec![0x90, 0x3c, 100]));
         events.push((t + 0.05, vec![0x90, 0x40, 100]));
         events.push((t + 0.05, vec![0x90, 0x43, 100]));
@@ -94,7 +105,7 @@ fn script() -> Vec<(f64, Vec<u8>)> {
 }
 
 /// Run the session on a fork of `base` with the JIT on, and list the blocks it compiled.
-fn record(base: &Machine, hot_after: u32, stop: &AtomicBool) -> Result<Option<Vec<(u32, Key)>>, String> {
+fn record(base: &Machine, hot_after: u32, card: CardMode, stop: &AtomicBool) -> Result<Option<Vec<(u32, Key)>>, String> {
     // The fork keeps the base's timing mode (`Machine::fork`), so its JIT runs as the live one does.
     let mut fork = base.fork()?;
     fork.enable_jit()?;
@@ -103,7 +114,7 @@ fn record(base: &Machine, hot_after: u32, stop: &AtomicBool) -> Result<Option<Ve
     }
     let origin = fork.cycles;
     let end = origin + seconds_to_cycles(SESSION_SECONDS);
-    let script = script();
+    let script = script(card);
     let mut next = 0;
     while fork.cycles < end {
         if stop.load(Ordering::Relaxed) {
@@ -185,8 +196,18 @@ fn write_keys(path: &Path, keys: &[(u32, Key)]) -> io::Result<()> {
 }
 
 /// The learned list's file for the package `hash`.
-pub(crate) fn learned_path(cache_dir: &Path, hash: &str) -> PathBuf {
-    cache_dir.join(format!("{hash}-v{}-jit-learned.keys", machine::SNAPSHOT_VERSION))
+pub(crate) fn learned_path(cache_dir: &Path, hash: &str, card: CardMode) -> PathBuf {
+    key_path(cache_dir, hash, card, "learned")
+}
+
+fn key_path(cache_dir: &Path, hash: &str, card: CardMode, suffix: &str) -> PathBuf {
+    let version = machine::SNAPSHOT_VERSION;
+    if card == CardMode::VSynth {
+        cache_dir.join(format!("{hash}-v{version}-jit-{suffix}.keys"))
+    } else {
+        let mode = card.name();
+        cache_dir.join(format!("{hash}-{mode}-v{version}-jit-{suffix}.keys"))
+    }
 }
 
 /// Save `keys` (the live JIT's entry points) as the learned list at `path`: the given keys first,
@@ -205,9 +226,12 @@ pub(crate) fn save_learned(path: &Path, keys: Vec<(u32, Key)>) -> io::Result<()>
 }
 
 /// Set up the live machine's JIT for the worker: tiered at `opts.jit_hot_after`, and, when
-/// `opts.warm_jit` is set, the blocks of the scripted session compiled before the worker starts
-/// producing audio. A failure leaves the JIT to compile on demand, as before.
-pub(crate) fn warm_up(m: &mut Machine, opts: &Options, cache_dir: &Path, hash: &str, stop: &AtomicBool) {
+/// `opts.warm_jit` is set, queue the session's blocks before the worker starts producing audio.
+/// A failure leaves the JIT to compile on demand.
+pub(crate) fn warm_up(m: &mut Machine, config: &Config, hash: &str, stop: &AtomicBool) {
+    let opts = &config.options;
+    let cache_dir = &config.cache_dir;
+    let card = config.card;
     let hot = opts.jit_hot_after.max(1);
     let Some(jit) = m.jit.as_deref_mut() else {
         return;
@@ -219,19 +243,31 @@ pub(crate) fn warm_up(m: &mut Machine, opts: &Options, cache_dir: &Path, hash: &
     let started = std::time::Instant::now();
     let warm_hot = WARM_HOT_AFTER.max(hot);
     // A failed scripted session leaves the learned list alone; it is still queued.
-    let mut keys = match entry_points(m, warm_hot, cache_dir, hash, stop) {
+    let mut keys = match entry_points(m, warm_hot, cache_dir, hash, card, stop) {
         Ok(Some(keys)) => keys,
         Ok(None) => return,
         Err(_) => Vec::new(),
     };
     let mut seen: HashSet<(u32, Key)> = keys.iter().copied().collect();
     let scripted = keys.len();
-    if let Ok(learned) = read_keys(&learned_path(cache_dir, hash)) {
+    if let Ok(learned) = read_keys(&learned_path(cache_dir, hash, card)) {
         keys.extend(learned.into_iter().filter(|e| seen.insert(*e)));
     }
     let added = keys.len() - scripted;
     let found = started.elapsed();
     let queued = precompile(m, &keys, hot, stop);
+    if card == CardMode::Vc1
+        && let Some(jit) = m.jit.as_deref_mut()
+    {
+        let deadline = std::time::Instant::now() + VC1_COMPILE_HEAD_START;
+        while jit.pending_count() > 0 && !stop.load(Ordering::Relaxed) {
+            jit.install_ready(&mut m.board);
+            if jit.pending_count() == 0 || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
     if std::env::var_os("VXT_WARM_LOG").is_some() {
         eprintln!(
             "warm-up: {} entry points ({} learned, {} queued or compiled) found in {:.2} s, handed over in {:.3} s",
@@ -254,6 +290,21 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create test directory");
         dir
+    }
+
+    #[test]
+    fn vc1_uses_its_own_keys_and_plays_the_loaded_patch_first() {
+        let cache = Path::new("cache");
+        assert_ne!(learned_path(cache, "pkg", CardMode::Vc1), learned_path(cache, "pkg", CardMode::VSynth));
+        let events = script(CardMode::Vc1);
+        assert_eq!(events[0].1, [0x90, 0x3c, 100]);
+        let mut banks = [false; 8];
+        for (_, midi) in events {
+            if midi[0] == 0xc0 {
+                banks[usize::from(midi[1] / 8)] = true;
+            }
+        }
+        assert!(banks.into_iter().all(|seen| seen));
     }
 
     #[test]

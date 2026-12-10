@@ -129,15 +129,16 @@ pub(crate) fn run(
         } else {
             prepare(&mut m, &config.options)?;
         }
-        // Only run V-Synth warm-up script for V-Synth 2.0 (VC-1 and VC-2 have distinct firmware code).
-        if config.card == CardMode::VSynth {
-            crate::warm::warm_up(&mut m, &config.options, &config.cache_dir, &hash, stop);
+        let warm_supported = matches!(config.card, CardMode::VSynth | CardMode::Vc1);
+        if warm_supported {
+            crate::warm::warm_up(&mut m, config, &hash, stop);
         }
         if stop.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let learner = (config.card == CardMode::VSynth && config.options.warm_jit)
-            .then(|| Learner::new(crate::warm::learned_path(&config.cache_dir, &hash), &m));
+        let learner = (warm_supported && config.options.warm_jit).then(|| {
+            Learner::new(crate::warm::learned_path(&config.cache_dir, &hash, config.card), &m)
+        });
         // Publish static catalog (512 patches + PCM waveforms), initial live synth state, and an
         // initial 320×240 LCD frame before reporting Ready so frame 1 is instantaneous in both skins.
         let mut synth_sync = SynthSync::init(&m, shared, &config.framebuffer);
