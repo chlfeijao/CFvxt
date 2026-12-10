@@ -542,6 +542,7 @@ namespace
 		virtual void writePMem(uint16_t byteAddress, uint8_t value) = 0;
 		virtual void writePMem32(uint16_t wordIndex, uint32_t value) = 0;
 		virtual uint8_t config(unsigned index) const = 0;
+		virtual bool enableBackgroundCompile() = 0;
 		virtual void setExternalClock(bool present) = 0;
 		virtual void setDintFrameCycles(uint32_t cycles) = 0;
 		virtual void setEramCompression(bool compress) = 0;
@@ -844,6 +845,20 @@ namespace
 		void writePMem(uint16_t a, uint8_t v) override { d.writePMem(a, v); }
 		void writePMem32(uint16_t i, uint32_t v) override { d.writePMem32(i, v); }
 		uint8_t config(unsigned i) const override { return d.config(i); }
+		bool enableBackgroundCompile() override
+		{
+			try
+			{
+				d.setBackgroundCompile(true);
+				return true;
+			}
+			catch (...)
+			{
+				// Keep the synchronous path if the OS could not start a compile thread.
+				d.setBackgroundCompile(false);
+				return false;
+			}
+		}
 		void setExternalClock(bool p) override { d.setExternalClockPresent(p); }
 		void setDintFrameCycles(uint32_t c) override { d.setDintFrameCycles(c); }
 		void setEramCompression(bool c) override { d.setEramCompression(c); }
@@ -1030,6 +1045,7 @@ uint32_t esp_native_read_host_reg(const EspNativeChip* chip) { return asChip(chi
 void esp_native_write_pmem(EspNativeChip* chip, uint16_t byte_address, uint8_t value) { asChip(chip)->writePMem(byte_address, value); }
 void esp_native_write_pmem32(EspNativeChip* chip, uint16_t word_index, uint32_t value) { asChip(chip)->writePMem32(word_index, value); }
 uint8_t esp_native_config(const EspNativeChip* chip, uint32_t index) { return asChip(chip)->config(index); }
+int esp_native_enable_background_compile(EspNativeChip* chip) { return asChip(chip)->enableBackgroundCompile(); }
 void esp_native_set_external_clock(EspNativeChip* chip, int present) { asChip(chip)->setExternalClock(present != 0); }
 void esp_native_set_dint_frame_cycles(EspNativeChip* chip, uint32_t cycles) { asChip(chip)->setDintFrameCycles(cycles); }
 void esp_native_set_eram_compression(EspNativeChip* chip, int compress) { asChip(chip)->setEramCompression(compress != 0); }

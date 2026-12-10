@@ -154,6 +154,33 @@ fn native_kernel_matches_rust_on_random_program() {
     assert_eq!(compare_frame_by_frame(Engine::Native), None);
 }
 
+#[test]
+fn starting_the_background_compiler_preserves_audio_and_state() {
+    let program = mac_program(&mut 0x9e37_79b9);
+    let mut reference = NativeEsp::new(19, Engine::Native, Compile::Synchronous).unwrap();
+    let mut background = NativeEsp::new(19, Engine::Native, Compile::Synchronous).unwrap();
+    for chip in [&mut reference, &mut background] {
+        chip.set_external_clock(true);
+        for &(offset, word) in &program {
+            chip.write_pmem32(offset, word);
+        }
+    }
+    assert!(background.enable_background_compile());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    for frame in 0.. {
+        reference.write_gram(frame * 12345, 240);
+        background.write_gram(frame * 12345, 240);
+        reference.run_frame(FRAME_CLOCKS);
+        background.run_frame(FRAME_CLOCKS);
+        assert_eq!(reference.export_image(), background.export_image(), "frame {frame}");
+        if frame >= 127 && background.statistics().native > 0 {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "no background kernel was installed");
+    }
+    assert!(reference.statistics().native > 0);
+}
+
 /// The cross-core GRAM hazard: kernel frames must not run for it, and the interpreter must agree.
 #[test]
 fn gram_cross_core_hazard_runs_on_the_interpreter() {

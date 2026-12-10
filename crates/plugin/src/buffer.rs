@@ -393,13 +393,13 @@ mod tests {
     }
 
     #[test]
-    fn realtime_stays_below_ten_ms_at_the_native_rate_with_small_host_blocks() {
+    fn realtime_stays_below_seven_ms_at_the_native_rate_with_small_host_blocks() {
         let mut plugin = VxtEmulator::default();
         plugin.hub.set_buffer(Buffer::Realtime);
         plugin.start_floor(4096);
         plugin.note_block(128);
         assert_eq!(plugin.hub.fill_frames(), 192);
-        assert!(latency_ms(latency_samples(plugin.hub.fill_frames(), ENGINE_RATE, None), ENGINE_RATE) < 10.0);
+        assert!(latency_ms(latency_samples(plugin.hub.fill_frames(), ENGINE_RATE, None), ENGINE_RATE) < 7.0);
         plugin.note_block(512);
         assert_eq!(plugin.hub.fill_frames(), 512 + CHUNK_MARGIN);
     }

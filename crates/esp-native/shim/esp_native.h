@@ -31,6 +31,7 @@ void esp_native_write_pmem(EspNativeChip* chip, uint16_t byte_address, uint8_t v
 void esp_native_write_pmem32(EspNativeChip* chip, uint16_t word_index, uint32_t value);
 uint8_t esp_native_config(const EspNativeChip* chip, uint32_t index);
 
+int esp_native_enable_background_compile(EspNativeChip* chip);
 void esp_native_set_external_clock(EspNativeChip* chip, int present);
 void esp_native_set_dint_frame_cycles(EspNativeChip* chip, uint32_t cycles);
 void esp_native_set_eram_compression(EspNativeChip* chip, int compress);

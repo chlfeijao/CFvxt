@@ -168,6 +168,14 @@ impl NativeEsp {
         unsafe { ffi::esp_native_config(self.raw.as_ptr(), index) }
     }
 
+    /// Start the kernel compiler thread before entering the live audio loop.
+    /// Returns false if the synchronous compiler had to be retained.
+    #[must_use]
+    pub fn enable_background_compile(&mut self) -> bool {
+        // SAFETY: the chip is live and exclusively borrowed for the change.
+        unsafe { ffi::esp_native_enable_background_compile(self.raw.as_ptr()) != 0 }
+    }
+
     pub fn set_external_clock(&mut self, present: bool) {
         // SAFETY: raw is valid until Drop.
         unsafe { ffi::esp_native_set_external_clock(self.raw.as_ptr(), c_int::from(present)) }
@@ -394,6 +402,7 @@ mod ffi {
         pub fn esp_native_write_pmem(chip: *mut EspNativeChip, byte_address: u16, value: u8);
         pub fn esp_native_write_pmem32(chip: *mut EspNativeChip, word_index: u16, value: u32);
         pub fn esp_native_config(chip: *const EspNativeChip, index: u32) -> u8;
+        pub fn esp_native_enable_background_compile(chip: *mut EspNativeChip) -> c_int;
         pub fn esp_native_set_external_clock(chip: *mut EspNativeChip, present: c_int);
         pub fn esp_native_set_dint_frame_cycles(chip: *mut EspNativeChip, cycles: u32);
         pub fn esp_native_set_eram_compression(chip: *mut EspNativeChip, compress: c_int);

@@ -603,6 +603,11 @@ fn play(
     let mut prerolled = false;
     let mut last_signal = Instant::now();
     m.board.dsp.set_measure_program_time(cfg!(feature = "profiling"));
+    // VC-2 gains headroom during patch changes. The other modes keep synchronous
+    // compilation to avoid additional interpreter frames between kernels.
+    if config.card == CardMode::Vc2 && opts.dsp_async && !m.board.dsp.enable_background_compile() {
+        eprintln!("VXT Emulator: DSP compile worker unavailable");
+    }
     // Set once the compile threads have been narrowed to `STEADY_COMPILE_THREADS`.
     let mut narrowed = false;
     // When the ring last became full without the worker having to make audio. `None` while the

@@ -50,6 +50,8 @@ pub struct Options {
     pub idle_skip: bool,
     /// DSP implementation. The native engine is the one used for the play snapshot.
     pub dsp_engine: DspEngine,
+    /// Compile new VC-2 DSP kernels off the live worker thread.
+    pub dsp_async: bool,
     /// Request the user-interactive QoS class on macOS or the MMCSS Audio task on Windows.
     pub worker_qos: bool,
     /// Queue the blocks of a scripted session for compilation when the engine starts (see `warm`).
@@ -90,6 +92,7 @@ impl Default for Options {
             jit: true,
             idle_skip: true,
             dsp_engine: DspEngine::Native,
+            dsp_async: true,
             worker_qos: true,
             warm_jit: true,
             max_fill_frames: 22_050,

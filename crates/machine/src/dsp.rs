@@ -443,6 +443,14 @@ impl Dsp {
         }
     }
 
+    /// Move compilation of new ESP kernels off the thread running audio.
+    pub fn enable_background_compile(&mut self) -> bool {
+        match &mut self.chip {
+            Chip::Native(chip) => chip.enable_background_compile(),
+            Chip::Interpreter(_) => true,
+        }
+    }
+
     /// Enable or disable collecting wall-clock timings for each DSP program pass.
     pub fn set_measure_program_time(&mut self, enabled: bool) {
         self.measure_program_time = enabled;
