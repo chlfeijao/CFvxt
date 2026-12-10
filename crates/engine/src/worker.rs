@@ -56,6 +56,8 @@ const REPLY_CYCLES: u64 = CPU_HZ / 10;
 /// names are still missing: 10 s. The firmware answers the 64 name requests more slowly than they
 /// are sent, so its replies trail the last request by about a second.
 const NAMES_CYCLES: u64 = CPU_HZ * 10;
+/// Limit how long the card's initial catalog read can delay audio readiness.
+const CARD_PREFLIGHT_LIMIT: Duration = Duration::from_secs(5);
 /// How long the ring must have stayed full before the host is taken to have stopped pulling audio.
 /// While the host is stopped, queued card work still needs machine time, so the worker runs it.
 const HOST_IDLE_AFTER: Duration = Duration::from_millis(250);
@@ -147,6 +149,16 @@ pub(crate) fn run(
         // initial 320×240 LCD frame before reporting Ready so frame 1 is instantaneous in both skins.
         let mut synth_sync = SynthSync::init(&m, shared, &config.framebuffer);
         let mut card = CardSync::new(config.card);
+        card.start(&mut m);
+        if config.card != CardMode::VSynth
+            && config.options.target_fill_frames <= REALTIME_MAX_FILL
+            && report != RestoreReport::Restored
+        {
+            card.preflight(&mut m, shared, stop, config.options.chunk_cycles);
+            if stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+        }
         let origin = m.cycles;
         state::prepare(&m, shared);
         shared.set_restore(report);
@@ -619,7 +631,6 @@ fn play(
     // that is the stale backlog (the host sends a frame for every host frame, but underrun gaps use
     // no engine frame), so it is dropped to keep the input latency from growing.
     let ext_keep = (opts.chunk_cycles * SAMPLE_RATE / CPU_HZ) as usize + EXT_INPUT_MARGIN_FRAMES;
-    card.start(m);
     let mut os_watch = OsWatch::starting(crate::synth_state::is_vsynth_os_active(m), m.cycles);
     // The clock source last queued for the V-Synth OS, once it has been.
     let mut clock_sent: Option<bool> = None;
@@ -981,6 +992,23 @@ impl CardSync {
         for req in card_sysex::dump_requests(model) {
             self.outbox.push(req);
         }
+    }
+
+    /// Read the initial patch names before exposing the card to host audio deadlines.
+    /// Pending replies can finish during playback if the start-up budget expires.
+    fn preflight(&mut self, m: &mut Machine, shared: &Shared, stop: &AtomicBool, chunk: u64) {
+        let deadline = Instant::now() + CARD_PREFLIGHT_LIMIT;
+        let end = m.cycles + NAMES_CYCLES;
+        while m.cycles < end
+            && self.wants_time(m.cycles)
+            && !stop.load(Ordering::Relaxed)
+            && Instant::now() < deadline
+        {
+            self.pump(m, shared);
+            m.run_cycles((m.cycles + chunk.max(1)).min(end));
+            drop(m.board.dsp.drain_capture());
+        }
+        self.pump(m, shared);
     }
 
     /// Parse the MIDI OUT bytes produced since the last call into the card image, publishing the
