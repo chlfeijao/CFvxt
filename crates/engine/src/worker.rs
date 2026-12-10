@@ -613,9 +613,10 @@ fn play(
     let mut prerolled = false;
     let mut last_signal = Instant::now();
     m.board.dsp.set_measure_program_time(cfg!(feature = "profiling"));
-    // VC-2 gains headroom during patch changes. The other modes keep synchronous
-    // compilation to avoid additional interpreter frames between kernels.
-    if config.card == CardMode::Vc2 && opts.dsp_async && !m.board.dsp.enable_background_compile() {
+    // Card patch changes can compile several kernels in one audio interval.
+    let background_dsp = config.card == CardMode::Vc2
+        || (config.card == CardMode::Vc1 && opts.target_fill_frames <= REALTIME_MAX_FILL);
+    if background_dsp && opts.dsp_async && !m.board.dsp.enable_background_compile() {
         eprintln!("VXT Emulator: DSP compile worker unavailable");
     }
     // Set once the compile threads have been narrowed to `STEADY_COMPILE_THREADS`.
@@ -878,6 +879,7 @@ struct CardSync {
     readback: Option<Readback>,
     /// The machine cycle of the next idle refresh of the card image.
     refresh_at: u64,
+    patch_read_at: Option<u64>,
     /// The machine cycle until which the firmware is still expected to answer the last `SysEx` sent.
     reply_until: u64,
     /// The machine cycle until which missing stored patch names are still waited for.
@@ -911,6 +913,7 @@ impl CardSync {
             outbox,
             readback,
             refresh_at: 0,
+            patch_read_at: None,
             reply_until: 0,
             names_until: 0,
             keep: Vec::new(),
@@ -971,7 +974,8 @@ impl CardSync {
     /// Applies to every model, since host `SysEx` goes through the same outbox.
     fn wants_time(&self, now: u64) -> bool {
         let names_missing = now < self.names_until && self.readback.as_ref().is_some_and(|rb| !rb.names.is_complete());
-        !self.outbox.is_empty() || now < self.reply_until || names_missing || self.catalog_at.is_some()
+        !self.outbox.is_empty() || now < self.reply_until || names_missing
+            || self.catalog_at.is_some() || self.patch_read_at.is_some()
     }
 
     /// Called when the machine reaches the play screen (booted or from a snapshot): start with an
@@ -1036,7 +1040,8 @@ impl CardSync {
         if let Some(model) = self.readback.as_ref().map(|rb| rb.model) {
             if !self.outbox.is_empty() {
                 self.refresh_at = m.cycles + CARD_REFRESH_CYCLES;
-            } else if m.cycles >= self.refresh_at {
+            } else if m.cycles >= self.patch_read_at.unwrap_or(self.refresh_at) {
+                self.patch_read_at = None;
                 self.request_dump(model);
                 self.refresh_at = m.cycles + CARD_REFRESH_CYCLES;
             }
@@ -1100,7 +1105,11 @@ impl CardSync {
         let program_change = bytes.iter().any(|&b| (b & 0xF0) == 0xC0);
         if program_change && let Some(model) = self.readback.as_ref().map(|rb| rb.model) {
             self.outbox.hold_until(m.cycles + PATCH_SETTLE_CYCLES);
-            self.request_dump(model);
+            if model == Model::Vc1 {
+                self.patch_read_at = Some(m.cycles + PATCH_SETTLE_CYCLES);
+            } else {
+                self.request_dump(model);
+            }
         }
     }
 }
@@ -1456,6 +1465,26 @@ mod tests {
         assert_eq!(card.outbox.len(), 64);
         assert_eq!(card.names_until, 1_000 + NAMES_CYCLES);
         assert!(card.catalog_at.is_none());
+    }
+
+    #[test]
+    fn quick_program_changes_read_back_only_the_last_patch() {
+        let shared = Shared::new(0, 320);
+        let mut card = CardSync::new(CardMode::Vc1);
+        let mut m = Machine::new(vec![0; 0x20000], machine::Model::VSynthXt, None);
+        card.midi_raw(&mut m, vec![0xc0, 1]);
+        m.cycles += PATCH_SETTLE_CYCLES / 2;
+        card.midi_raw(&mut m, vec![0xc0, 2]);
+        let due = m.cycles + PATCH_SETTLE_CYCLES;
+        assert!(card.wants_time(m.cycles));
+        assert!(card.outbox.is_empty());
+        m.cycles = due - 1;
+        card.pump(&mut m, &shared);
+        assert!(card.outbox.is_empty());
+        m.cycles = due;
+        card.pump(&mut m, &shared);
+        assert!(card.patch_read_at.is_none());
+        assert!(card.reply_until > due);
     }
 
     #[test]

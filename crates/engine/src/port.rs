@@ -79,6 +79,7 @@ impl AudioPort {
     #[must_use]
     pub fn is_ready(&self) -> bool {
         self.shared.ready.load(std::sync::atomic::Ordering::Acquire)
+            && !self.shared.stopping.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// True once the V-Synth's controller CC assignments have left the worker's `SysEx` outbox: a CC
@@ -235,6 +236,14 @@ impl AudioPort {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stopping_port_is_no_longer_ready() {
+        let (port, _producer) = AudioPort::detached(64);
+        assert!(port.is_ready());
+        port.shared.stopping.store(true, std::sync::atomic::Ordering::Release);
+        assert!(!port.is_ready());
+    }
 
     #[test]
     fn midi_is_delivered_in_send_order() {

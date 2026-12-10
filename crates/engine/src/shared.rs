@@ -51,6 +51,7 @@ pub(crate) struct Shared {
     pub hd_enabled: AtomicBool,
     /// Set once the worker is producing audio.
     pub ready: AtomicBool,
+    pub stopping: AtomicBool,
     pub transport_playing: AtomicBool,
     /// Set once the V-Synth's controller CC assignments have left the worker's `SysEx` outbox, so a CC
     /// sent after this reaches the OS after them. Only the V-Synth sets it.
@@ -133,6 +134,7 @@ impl Shared {
             framebuffer_enabled: AtomicBool::new(false),
             hd_enabled: AtomicBool::new(false),
             ready: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
             transport_playing: AtomicBool::new(false),
             controllers_assigned: AtomicBool::new(false),
             clock_external: AtomicBool::new(false),

@@ -3,7 +3,7 @@
 use std::io;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -50,7 +50,7 @@ pub struct Options {
     pub idle_skip: bool,
     /// DSP implementation. The native engine is the one used for the play snapshot.
     pub dsp_engine: DspEngine,
-    /// Compile new VC-2 DSP kernels off the live worker thread.
+    /// Compile new VC-2 and low-latency VC-1 DSP kernels off the live worker thread.
     pub dsp_async: bool,
     /// Request the user-interactive QoS class on macOS or the MMCSS Audio task on Windows.
     pub worker_qos: bool,
@@ -295,7 +295,6 @@ impl Engine {
     pub fn start(config: Config) -> io::Result<EngineHandle> {
         let pixels = config.framebuffer.pixels();
         let shared = Arc::new(Shared::new(pixels, config.options.target_fill_frames));
-        let stop = Arc::new(AtomicBool::new(false));
         let target = config.options.target_fill_frames;
         let bound = (config.options.chunk_cycles * machine::dsp::SAMPLE_RATE / machine::dsp::CPU_HZ) as usize
             + HEADROOM_FRAMES;
@@ -307,7 +306,6 @@ impl Engine {
         let (panel_tx, panel_rx) = mpsc::channel();
         let (state_tx, state_rx) = mpsc::channel();
         let worker_shared = Arc::clone(&shared);
-        let worker_stop = Arc::clone(&stop);
         let worker_qos = config.options.worker_qos;
         let card = config.card;
         let thread = std::thread::Builder::new().name("vxt-engine".into()).spawn(move || {
@@ -330,13 +328,12 @@ impl Engine {
                 panel: &panel_rx,
                 state: &state_rx,
             };
-            worker::run(&config, &worker_shared, &worker_stop, &mut frame_tx, &mut inputs, ring_capacity);
+            worker::run(&config, &worker_shared, &worker_shared.stopping, &mut frame_tx, &mut inputs, ring_capacity);
         })?;
         let mut audio = AudioPort::new(frame_rx, in_frame_tx, midi_tx, Arc::clone(&shared));
         audio.set_worker_thread(thread.thread().clone());
         Ok(EngineHandle {
             shared,
-            stop,
             thread: Some(thread),
             audio: Some(audio),
             panel: panel_tx,
@@ -363,7 +360,6 @@ pub struct HdFrame {
 /// A running engine. Dropping it stops and joins the worker.
 pub struct EngineHandle {
     shared: Arc<Shared>,
-    stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     audio: Option<AudioPort>,
     panel: mpsc::Sender<PanelInput>,
@@ -652,11 +648,21 @@ impl EngineHandle {
     }
 }
 
+impl EngineHandle {
+    /// Ask the worker to finish and stop exposing its port as ready without joining.
+    pub fn request_stop(&self) {
+        self.shared.stopping.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.as_ref() {
+            thread.thread().unpark();
+        }
+    }
+}
+
 impl Drop for EngineHandle {
     /// Stops and joins the worker, then waits for any state delta still being computed: no thread
     /// of this engine runs on once the handle is gone.
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.request_stop();
         if let Some(thread) = self.thread.take() {
             let _joined = thread.join();
         }

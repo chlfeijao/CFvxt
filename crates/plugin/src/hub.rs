@@ -634,6 +634,7 @@ impl Hub {
     /// Stop an engine on a helper thread: joining its worker can take a while. Once the hub has
     /// stopped no helper starts, and the engine is stopped here, on the caller's thread.
     fn stop_in_background(&self, engine: EngineHandle) {
+        engine.request_stop();
         if let Err(refused) = self.helpers.spawn("vxt-stop", move || drop(engine)) {
             drop(refused.0);
         }
