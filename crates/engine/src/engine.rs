@@ -219,6 +219,8 @@ pub struct Stats {
     pub underrun_frames: u64,
     /// Stereo frames the worker has produced.
     pub produced_frames: u64,
+    /// Current output queue target, including the margin added after underruns.
+    pub target_fill_frames: usize,
     /// MIDI sends refused because the queue was full (attempts; the plugin retries them).
     pub dropped_midi: u64,
     /// Frames the worker could not queue (zero unless the ring is misjudged).
@@ -323,7 +325,8 @@ impl Engine {
             };
             worker::run(&config, &worker_shared, &worker_stop, &mut frame_tx, &mut inputs, ring_capacity);
         })?;
-        let audio = AudioPort::new(frame_rx, in_frame_tx, midi_tx, Arc::clone(&shared));
+        let mut audio = AudioPort::new(frame_rx, in_frame_tx, midi_tx, Arc::clone(&shared));
+        audio.set_worker_thread(thread.thread().clone());
         Ok(EngineHandle {
             shared,
             stop,
@@ -412,6 +415,7 @@ impl EngineHandle {
             underrun_calls: self.shared.underrun_calls.load(Ordering::Relaxed),
             underrun_frames: self.shared.underrun_frames.load(Ordering::Relaxed),
             produced_frames: self.shared.produced_frames.load(Ordering::Relaxed),
+            target_fill_frames: self.shared.fill_live.load(Ordering::Relaxed),
             dropped_midi: self.shared.dropped_midi.load(Ordering::Relaxed),
             dropped_frames: self.shared.dropped_frames.load(Ordering::Relaxed),
             cycles: self.shared.cycles.load(Ordering::Relaxed),

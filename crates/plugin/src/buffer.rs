@@ -19,7 +19,7 @@ const PULL_FRAMES: usize = 256;
 const CHUNK_MARGIN: usize = 64;
 /// Host block assumed before the first one arrives. The host's `max_buffer_size` is only an upper
 /// bound (often 4096 or 8192 while the real blocks are 128), so the floor follows the blocks seen.
-pub const FIRST_BLOCK_GUESS: usize = 512;
+pub const FIRST_BLOCK_GUESS: usize = 128;
 
 /// A latency choice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,10 +30,12 @@ pub enum Buffer {
     Low,
     /// 1024 frames, 23 ms.
     Lowest,
+    /// 256 engine frames, 5.8 ms at the native sample rate.
+    Realtime,
 }
 
 impl Buffer {
-    pub const ALL: [Self; 3] = [Self::Normal, Self::Low, Self::Lowest];
+    pub const ALL: [Self; 4] = [Self::Normal, Self::Low, Self::Lowest, Self::Realtime];
 
     /// What a new instance, or a project saved before the setting existed, uses.
     pub const DEFAULT: Self = Self::Normal;
@@ -45,6 +47,7 @@ impl Buffer {
             Self::Normal => 4096,
             Self::Low => 2048,
             Self::Lowest => 1024,
+            Self::Realtime => 256,
         }
     }
 
@@ -55,6 +58,7 @@ impl Buffer {
             Self::Normal => "normal",
             Self::Low => "low",
             Self::Lowest => "lowest",
+            Self::Realtime => "realtime",
         }
     }
 
@@ -95,7 +99,8 @@ impl Default for Buffer {
 )]
 pub fn floor_frames(max_block: usize, host_rate: f64) -> usize {
     let block = (max_block as f64 * ENGINE_RATE / host_rate).ceil() as usize;
-    block + PULL_FRAMES + CHUNK_MARGIN
+    let pull = if (host_rate - ENGINE_RATE).abs() < 0.5 { 0 } else { PULL_FRAMES };
+    block + pull + CHUNK_MARGIN
 }
 
 /// The setting the hub and the engine are running with. Atomics only, so the audio thread reads it.
@@ -142,8 +147,8 @@ impl Default for Setting {
     }
 }
 
-/// The persisted `buffer` field: the choice's name (`normal`, `low` or `lowest`). Setting it, as the
-/// host does when it loads a project, tells the hub, so the engine starts with it.
+/// The persisted `buffer` field stores the choice's name. Setting it when the host loads a project
+/// tells the hub which buffer to give the engine.
 pub struct BufferField {
     text: Mutex<String>,
     hub: Arc<Hub>,
@@ -244,8 +249,8 @@ impl VxtEmulator {
         let block = if self.largest_block == 0 {
             max_block.min(FIRST_BLOCK_GUESS)
         } else {
-            // The floor `note_block` set for this block, so the same block reports nothing new.
-            self.largest_block.max(FIRST_BLOCK_GUESS)
+            // Keep the largest observed block across a host restart.
+            self.largest_block
         };
         self.hub.set_fill_floor(floor_frames(block, self.sample_rate));
     }
@@ -254,7 +259,7 @@ impl VxtEmulator {
     fn note_block(&mut self, block: usize) {
         if block > self.largest_block {
             self.largest_block = block;
-            self.hub.set_fill_floor(floor_frames(block.max(FIRST_BLOCK_GUESS), self.sample_rate));
+            self.hub.set_fill_floor(floor_frames(block, self.sample_rate));
         }
     }
 
@@ -292,13 +297,13 @@ mod tests {
     fn the_floor_covers_a_block_the_pull_and_a_chunk() {
         // 512 host frames at 48 kHz are 470.4 engine frames.
         assert_eq!(floor_frames(512, 48_000.0), 471 + 256 + 64);
-        assert_eq!(floor_frames(128, 44_100.0), 128 + 256 + 64);
+        assert_eq!(floor_frames(128, 44_100.0), 128 + 64);
         let setting = Setting::new();
         setting.set_buffer(Buffer::Lowest);
         setting.set_floor(floor_frames(2048, 44_100.0));
         assert_eq!(
             setting.fill_frames(),
-            2048 + 320,
+            2048 + 64,
             "a big block lifts the lowest choice"
         );
         setting.set_floor(floor_frames(128, 44_100.0));
@@ -383,6 +388,18 @@ mod tests {
         small.hub.set_buffer(Buffer::Lowest);
         small.start_floor(128);
         assert_eq!(small.hub.fill_frames(), Buffer::Lowest.frames().max(floor_frames(128, 22_050.0)));
+    }
+
+    #[test]
+    fn realtime_stays_below_ten_ms_at_the_native_rate_with_small_host_blocks() {
+        let mut plugin = VxtEmulator::default();
+        plugin.hub.set_buffer(Buffer::Realtime);
+        plugin.start_floor(4096);
+        plugin.note_block(128);
+        assert_eq!(plugin.hub.fill_frames(), 256);
+        assert!(latency_ms(latency_samples(plugin.hub.fill_frames(), ENGINE_RATE, None), ENGINE_RATE) < 10.0);
+        plugin.note_block(512);
+        assert_eq!(plugin.hub.fill_frames(), 512 + CHUNK_MARGIN);
     }
 
     #[test]

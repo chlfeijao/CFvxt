@@ -56,6 +56,7 @@ pub struct AudioPort {
     in_frames: rtrb::Producer<[f32; 2]>,
     midi: rtrb::Producer<TimedMidi>,
     shared: Arc<Shared>,
+    worker: Option<std::thread::Thread>,
     consumed: u64,
     fade: Fade,
 }
@@ -67,7 +68,11 @@ impl AudioPort {
         midi: rtrb::Producer<TimedMidi>,
         shared: Arc<Shared>,
     ) -> Self {
-        Self { frames, in_frames, midi, shared, consumed: 0, fade: Fade { gain: 1.0, hold: [0.0; 2] } }
+        Self { frames, in_frames, midi, shared, worker: None, consumed: 0, fade: Fade { gain: 1.0, hold: [0.0; 2] } }
+    }
+
+    pub(crate) fn set_worker_thread(&mut self, thread: std::thread::Thread) {
+        self.worker = Some(thread);
     }
 
     /// True once the worker is producing audio. Lock-free, so it is safe on the audio thread.
@@ -138,6 +143,11 @@ impl AudioPort {
             Shared::add(&self.shared.underrun_frames, (out.len() - n) as u64);
         }
         self.consumed += n as u64;
+        if !out.is_empty() && self.fill_setting() <= crate::worker::REALTIME_MAX_FILL
+            && let Some(worker) = &self.worker
+        {
+            worker.unpark();
+        }
         n
     }
 

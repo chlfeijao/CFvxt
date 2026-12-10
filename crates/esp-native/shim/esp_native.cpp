@@ -549,6 +549,8 @@ namespace
 		virtual void setReceive(EspNativeReceiveFn fn, void* ctx) = 0;
 		virtual void writeGram(int32_t value, uint8_t offset) = 0;
 		virtual int32_t readGram(uint8_t offset) const = 0;
+		virtual void readGramBatch(const uint8_t* offsets, int32_t* values, size_t count) const = 0;
+		virtual void writeGramBatch(const uint8_t* offsets, const int32_t* values, size_t count) = 0;
 		virtual void writeIram(uint32_t core, int32_t value, uint8_t offset) = 0;
 		virtual int32_t readIram(uint32_t core, uint8_t offset) const = 0;
 		virtual void runProgram(uint32_t clocks) = 0;
@@ -857,6 +859,14 @@ namespace
 		}
 		void writeGram(int32_t v, uint8_t o) override { d.writeGRAM(v, o); }
 		int32_t readGram(uint8_t o) const override { return d.readGRAM(o); }
+		void readGramBatch(const uint8_t* offsets, int32_t* values, size_t count) const override
+		{
+			for (size_t i = 0; i < count; ++i) values[i] = d.readGRAM(offsets[i]);
+		}
+		void writeGramBatch(const uint8_t* offsets, const int32_t* values, size_t count) override
+		{
+			for (size_t i = 0; i < count; ++i) d.writeGRAM(values[i], offsets[i]);
+		}
 		void writeIram(uint32_t core, int32_t v, uint8_t o) override
 		{
 			if (core == 0) d.writeIRAM0(v, o);
@@ -1028,6 +1038,14 @@ void esp_native_set_receive(EspNativeChip* chip, EspNativeReceiveFn fn, void* ct
 void esp_native_clear_receive(EspNativeChip* chip) { asChip(chip)->setReceive(nullptr, nullptr); }
 void esp_native_write_gram(EspNativeChip* chip, int32_t value, uint8_t offset) { asChip(chip)->writeGram(value, offset); }
 int32_t esp_native_read_gram(const EspNativeChip* chip, uint8_t offset) { return asChip(chip)->readGram(offset); }
+void esp_native_read_gram_batch(const EspNativeChip* chip, const uint8_t* offsets, int32_t* values, size_t count)
+{
+	asChip(chip)->readGramBatch(offsets, values, count);
+}
+void esp_native_write_gram_batch(EspNativeChip* chip, const uint8_t* offsets, const int32_t* values, size_t count)
+{
+	asChip(chip)->writeGramBatch(offsets, values, count);
+}
 void esp_native_write_iram(EspNativeChip* chip, uint32_t core, int32_t value, uint8_t offset) { asChip(chip)->writeIram(core, value, offset); }
 int32_t esp_native_read_iram(const EspNativeChip* chip, uint32_t core, uint8_t offset) { return asChip(chip)->readIram(core, offset); }
 void esp_native_run_program(EspNativeChip* chip, uint32_t clocks) { asChip(chip)->runProgram(clocks); }

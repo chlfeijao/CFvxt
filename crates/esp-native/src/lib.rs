@@ -215,6 +215,20 @@ impl NativeEsp {
         unsafe { ffi::esp_native_read_gram(self.raw.as_ptr(), offset) }
     }
 
+    /// Read GRAM words in offset order through one native call.
+    pub fn read_gram_batch<const N: usize>(&self, offsets: &[u8; N]) -> [i32; N] {
+        let mut values = [0; N];
+        // SAFETY: the chip is live and both buffers hold N elements.
+        unsafe { ffi::esp_native_read_gram_batch(self.raw.as_ptr(), offsets.as_ptr(), values.as_mut_ptr(), N) };
+        values
+    }
+
+    /// Write GRAM words in offset order through one native call.
+    pub fn write_gram_batch<const N: usize>(&mut self, offsets: &[u8; N], values: &[i32; N]) {
+        // SAFETY: the chip is live and both buffers hold N elements.
+        unsafe { ffi::esp_native_write_gram_batch(self.raw.as_ptr(), offsets.as_ptr(), values.as_ptr(), N) };
+    }
+
     /// `core` is 0 or 1.
     pub fn write_iram(&mut self, core: u32, value: i32, offset: u8) {
         // SAFETY: raw is valid until Drop.
@@ -267,8 +281,10 @@ impl NativeEsp {
     /// Takes the DINT edges of the last frame, clearing them.
     pub fn drain_dint_edges(&mut self) -> Vec<DintEdge> {
         let edges = self.dint_edges();
-        // SAFETY: raw is valid until Drop.
-        unsafe { ffi::esp_native_drain_dint_edges(self.raw.as_ptr()) };
+        if !edges.is_empty() {
+            // SAFETY: raw is valid until Drop.
+            unsafe { ffi::esp_native_drain_dint_edges(self.raw.as_ptr()) };
+        }
         edges
     }
 
@@ -386,6 +402,8 @@ mod ffi {
         pub fn esp_native_clear_receive(chip: *mut EspNativeChip);
         pub fn esp_native_write_gram(chip: *mut EspNativeChip, value: i32, offset: u8);
         pub fn esp_native_read_gram(chip: *const EspNativeChip, offset: u8) -> i32;
+        pub fn esp_native_read_gram_batch(chip: *const EspNativeChip, offsets: *const u8, values: *mut i32, count: usize);
+        pub fn esp_native_write_gram_batch(chip: *mut EspNativeChip, offsets: *const u8, values: *const i32, count: usize);
         pub fn esp_native_write_iram(chip: *mut EspNativeChip, core: u32, value: i32, offset: u8);
         pub fn esp_native_read_iram(chip: *const EspNativeChip, core: u32, offset: u8) -> i32;
         pub fn esp_native_run_program(chip: *mut EspNativeChip, clocks: u32);

@@ -40,6 +40,8 @@ void esp_native_clear_receive(EspNativeChip* chip);
 
 void esp_native_write_gram(EspNativeChip* chip, int32_t value, uint8_t offset);
 int32_t esp_native_read_gram(const EspNativeChip* chip, uint8_t offset);
+void esp_native_read_gram_batch(const EspNativeChip* chip, const uint8_t* offsets, int32_t* values, size_t count);
+void esp_native_write_gram_batch(EspNativeChip* chip, const uint8_t* offsets, const int32_t* values, size_t count);
 void esp_native_write_iram(EspNativeChip* chip, uint32_t core, int32_t value, uint8_t offset);
 int32_t esp_native_read_iram(const EspNativeChip* chip, uint32_t core, uint8_t offset);
 

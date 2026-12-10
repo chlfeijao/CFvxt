@@ -10,8 +10,9 @@
 //! workers install them while audio already plays; a block that is not installed yet runs
 //! interpreted, which is exact. Waiting for the warm list before reporting ready would take seconds
 //! (16 s to ready from the cache with synchronous compiles, 2 s when waiting for the workers) and
-//! measured no better for V-Synth dropouts. VC-1 has its own list and lets the compile workers run
-//! for a bounded interval before opening the audio path.
+//! measured no better for V-Synth dropouts at the default latency. The VC cards have separate
+//! lists. The cards and the real-time buffer let the compile workers run for a bounded interval
+//! before opening the audio path.
 //!
 //! The scripted session does not cover the user's own sounds, so program changes in them would
 //! still compile during play. The live JIT's entry points are therefore saved as a learned list in
@@ -30,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use machine::Machine;
-use machine::dsp::CPU_HZ;
+use machine::dsp::{CPU_HZ, SAMPLE_RATE};
 use sh4_jit::Key;
 
 use crate::engine::{CardMode, Config};
@@ -45,8 +46,10 @@ static TMP_SEQ: AtomicU32 = AtomicU32::new(0);
 /// Executions a block needs during the session to enter the warm list. Blocks that run less are
 /// left to the live JIT, which compiles them once they are hot there.
 const WARM_HOT_AFTER: u32 = 64;
-/// Give prequeued VC-1 blocks a head start before the first notes reach the live machine.
-const VC1_COMPILE_HEAD_START: std::time::Duration = std::time::Duration::from_secs(3);
+/// Give prequeued blocks a head start before real-time playback.
+const COMPILE_HEAD_START: std::time::Duration = std::time::Duration::from_secs(3);
+/// A shorter ring cannot mask compilations that are still queued when playback starts.
+const REALTIME_COMPILE_HEAD_START: std::time::Duration = std::time::Duration::from_secs(12);
 /// Emulated length of the scripted session.
 const SESSION_SECONDS: f64 = 7.5;
 /// Longest run between two checks of the stop flag, in CPU cycles (10 ms of emulated time).
@@ -85,7 +88,7 @@ fn script(card: CardMode) -> Vec<(f64, Vec<u8>)> {
         let t = 0.2 + f64::from(k) * 0.45;
         let single = 0x30 + (k * 5) % 48;
         let program = match card {
-            CardMode::Vc1 if k == 0 => None, // Include the loaded patch before changing programs.
+            CardMode::Vc1 | CardMode::Vc2 if k == 0 => None, // Include the loaded patch first.
             CardMode::Vc1 => Some((k - 1) * 4), // Sample patches across the D-50's eight banks.
             _ => Some(k),
         };
@@ -116,6 +119,7 @@ fn record(base: &Machine, hot_after: u32, card: CardMode, stop: &AtomicBool) -> 
     let end = origin + seconds_to_cycles(SESSION_SECONDS);
     let script = script(card);
     let mut next = 0;
+    let mut input_index = 0u64;
     while fork.cycles < end {
         if stop.load(Ordering::Relaxed) {
             return Ok(None);
@@ -129,8 +133,17 @@ fn record(base: &Machine, hot_after: u32, card: CardMode, stop: &AtomicBool) -> 
         }
         let script_end = script.get(next).map_or(end, |(at, _)| (origin + seconds_to_cycles(*at)).min(end));
         let target = script_end.min(fork.cycles + CHUNK_CYCLES).max(fork.cycles + 1);
+        if card == CardMode::Vc2 {
+            let dsp = &mut fork.board.dsp;
+            let frames = (CHUNK_CYCLES * SAMPLE_RATE / CPU_HZ) as usize;
+            while dsp.ext_audio_backlog() < frames {
+                let sample = if input_index % 201 < 100 { 1 << 26 } else { -(1 << 26) };
+                dsp.push_ext_audio([sample, sample]);
+                input_index += 1;
+            }
+        }
         fork.run_cycles(target);
-        fork.board.dsp.take_capture();
+        drop(fork.board.dsp.drain_capture());
     }
     Ok(fork.jit.as_ref().map(|j| j.block_keys()))
 }
@@ -232,12 +245,13 @@ pub(crate) fn warm_up(m: &mut Machine, config: &Config, hash: &str, stop: &Atomi
     let opts = &config.options;
     let cache_dir = &config.cache_dir;
     let card = config.card;
+    let realtime = opts.target_fill_frames <= crate::worker::REALTIME_MAX_FILL;
     let hot = opts.jit_hot_after.max(1);
     let Some(jit) = m.jit.as_deref_mut() else {
         return;
     };
     jit.set_hot_after(hot);
-    if !opts.warm_jit {
+    if !opts.warm_jit || (card == CardMode::Vc2 && !realtime) {
         return;
     }
     let started = std::time::Instant::now();
@@ -256,10 +270,11 @@ pub(crate) fn warm_up(m: &mut Machine, config: &Config, hash: &str, stop: &Atomi
     let added = keys.len() - scripted;
     let found = started.elapsed();
     let queued = precompile(m, &keys, hot, stop);
-    if card == CardMode::Vc1
+    if (card == CardMode::Vc1 || realtime)
         && let Some(jit) = m.jit.as_deref_mut()
     {
-        let deadline = std::time::Instant::now() + VC1_COMPILE_HEAD_START;
+        let head_start = if realtime { REALTIME_COMPILE_HEAD_START } else { COMPILE_HEAD_START };
+        let deadline = std::time::Instant::now() + head_start;
         while jit.pending_count() > 0 && !stop.load(Ordering::Relaxed) {
             jit.install_ready(&mut m.board);
             if jit.pending_count() == 0 || std::time::Instant::now() >= deadline {

@@ -99,22 +99,23 @@ struct Regs {
 }
 
 impl Regs {
+    fn misc(c: &Cpu) -> [u32; 13] {
+        [c.sr, c.gbr, c.vbr, c.ssr, c.spc, c.sgr, c.dbr, c.mach, c.macl, c.pr, c.pc, c.fpscr, c.fpul]
+    }
+
     fn of(c: &Cpu) -> Self {
-        Self {
-            r: c.r,
-            bank: c.r_bank,
-            misc: [
-                c.sr, c.gbr, c.vbr, c.ssr, c.spc, c.sgr, c.dbr, c.mach, c.macl, c.pr, c.pc, c.fpscr, c.fpul,
-            ],
-            fr: c.fr,
-        }
+        Self { r: c.r, bank: c.r_bank, misc: Self::misc(c), fr: c.fr }
+    }
+
+    fn matches(&self, c: &Cpu) -> bool {
+        self.r == c.r && self.bank == c.r_bank && self.misc == Self::misc(c) && self.fr == c.fr
     }
 }
 
 /// The last visit of one loop head.
 #[derive(Clone, Copy, Debug, Default)]
 struct Visit {
-    valid: bool,
+    generation: u64,
     pc: u32,
     regs: Regs,
     /// Rejections so far at this head (sets the back-off).
@@ -185,6 +186,7 @@ pub enum Reject {
 /// Loop-head bookkeeping. Transient: never serialised.
 #[derive(Debug)]
 pub struct Detector {
+    generation: u64,
     slots: Vec<Visit>,
     /// The last accepted proof per head slot (kept across [`Detector::reset`]).
     cached: Vec<Option<CachedProof>>,
@@ -197,6 +199,7 @@ pub struct Detector {
 impl Default for Detector {
     fn default() -> Self {
         Self {
+            generation: 1,
             slots: vec![Visit::default(); SLOTS],
             cached: vec![None; SLOTS],
             profile: BTreeMap::new(),
@@ -208,8 +211,12 @@ impl Default for Detector {
 impl Detector {
     /// Forget every visit; called whenever the machine skips or an event may change the picture.
     pub fn reset(&mut self) {
-        for s in &mut self.slots {
-            s.valid = false;
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            for slot in &mut self.slots {
+                slot.generation = 0;
+            }
+            self.generation = 1;
         }
     }
 
@@ -234,13 +241,12 @@ impl Detector {
     /// equals the state at the previous visit of the same head, and the head is not backing off.
     pub fn candidate(&mut self, cpu: &Cpu) -> bool {
         let pc = cpu.pc;
-        let regs = Regs::of(cpu);
+        let generation = self.generation;
         let slot = self.slot(pc);
-        let same = slot.valid && slot.pc == pc && slot.regs == regs;
-        slot.valid = true;
-        slot.pc = pc;
-        slot.regs = regs;
-        if !same {
+        if slot.generation != generation || slot.pc != pc || !slot.regs.matches(cpu) {
+            slot.generation = generation;
+            slot.pc = pc;
+            slot.regs = Regs::of(cpu);
             return false;
         }
         if slot.quiet > 0 {
@@ -282,8 +288,9 @@ impl Detector {
     ) {
         let pc = cpu.pc;
         let regs = Regs::of(cpu);
+        let generation = self.generation;
         let slot = *self.slot(pc);
-        let same_state = slot.valid && slot.pc == pc && slot.regs == regs;
+        let same_state = slot.generation == generation && slot.pc == pc && slot.regs == regs;
         if !(same_state && slot.stores == stores && slot.devices == devices) {
             let stat = self.profile.entry(pc).or_default();
             if same_state {
@@ -297,7 +304,7 @@ impl Detector {
             } else {
                 stat.changed += 1;
             }
-            *self.slot(pc) = Visit { valid: true, pc, regs, stores, devices, cycles, retired, ..Visit::default() };
+            *self.slot(pc) = Visit { generation, pc, regs, stores, devices, cycles, retired, ..Visit::default() };
             return;
         }
         let iter_instr = retired - slot.retired;

@@ -37,6 +37,9 @@ const PATCH_SETTLE_CYCLES: u64 = CPU_HZ / 10;
 const CARD_REFRESH_CYCLES: u64 = CPU_HZ * 3 / 2;
 /// Sleep when the ring is full.
 const IDLE_SLEEP: Duration = Duration::from_micros(500);
+/// Real-time mode can recover some headroom without jumping to tens of milliseconds of latency.
+pub(crate) const REALTIME_MAX_FILL: usize = 384;
+const REALTIME_FILL_STEP: usize = 32;
 /// Framebuffer publishing interval (~60 Hz for snappy HD & LCD responsiveness).
 const FB_INTERVAL: Duration = Duration::from_millis(16);
 /// How often the native DSP's counters are published.
@@ -129,14 +132,11 @@ pub(crate) fn run(
         } else {
             prepare(&mut m, &config.options)?;
         }
-        let warm_supported = matches!(config.card, CardMode::VSynth | CardMode::Vc1);
-        if warm_supported {
-            crate::warm::warm_up(&mut m, config, &hash, stop);
-        }
+        crate::warm::warm_up(&mut m, config, &hash, stop);
         if stop.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let learner = (warm_supported && config.options.warm_jit).then(|| {
+        let learner = config.options.warm_jit.then(|| {
             Learner::new(crate::warm::learned_path(&config.cache_dir, &hash, config.card), &m)
         });
         // Publish static catalog (512 patches + PCM waveforms), initial live synth state, and an
@@ -404,6 +404,7 @@ impl FillControl {
         if base != self.base {
             self.target = if base > self.base { self.target.max(base) } else { base };
             self.base = base;
+            self.shortfall = 0;
         }
     }
 
@@ -417,17 +418,21 @@ impl FillControl {
         if lacked > 0 {
             self.quiet_since = now;
         }
+        let realtime = self.base <= REALTIME_MAX_FILL;
+        let max = if realtime { self.max.min(REALTIME_MAX_FILL) } else { self.max };
         if self.shortfall > 0 {
             if now.duration_since(self.last_grow) >= FILL_GROW_INTERVAL {
-                let by = self.shortfall.div_ceil(FILL_GROW_STEP).max(1) * FILL_GROW_STEP;
-                self.target = (self.target + by).min(self.max);
+                let step = if realtime { REALTIME_FILL_STEP } else { FILL_GROW_STEP };
+                let growth = self.shortfall.div_ceil(step).saturating_mul(step);
+                self.target = self.target.saturating_add(growth).min(max);
                 self.shortfall = 0;
                 self.last_grow = now;
                 self.quiet_since = now;
             }
         } else if self.target > self.base && now.duration_since(self.quiet_since) >= FILL_DECAY_AFTER {
             self.quiet_since = now;
-            self.target = self.target.saturating_sub(FILL_SHRINK_STEP).max(self.base);
+            let step = if realtime { REALTIME_FILL_STEP } else { FILL_SHRINK_STEP };
+            self.target = self.target.saturating_sub(step).max(self.base);
         }
     }
 }
@@ -661,7 +666,8 @@ fn play(
         fill.step(lacked, prerolled, Instant::now());
         shared.fill_live.store(fill.target, Ordering::Relaxed);
         let target = fill.target;
-        let goal = if prerolled { target } else { ring.preroll.max(target) };
+        let realtime = fill.base <= REALTIME_MAX_FILL;
+        let goal = if prerolled || realtime { target } else { ring.preroll.max(target) };
         if ring.capacity - frames.slots() >= goal {
             if !prerolled {
                 // The audio side starts only once the ring holds the target fill, so the first host
@@ -678,7 +684,7 @@ fn play(
                 let start = m.cycles;
                 feed_ext_audio(m, in_frames, ext_keep);
                 run_chunk(m, start + opts.chunk_cycles, &mut pending, false);
-                let _ = m.board.dsp.take_capture();
+                drop(m.board.dsp.drain_capture());
                 origin += m.cycles - start;
                 state::serve(m, &state);
                 card.pump(m, shared);
@@ -687,7 +693,13 @@ fn play(
                 continue;
             }
             publish_display(m, shared, &config.framebuffer, synth_sync, &mut last_fb);
-            std::thread::sleep(IDLE_SLEEP);
+            if realtime {
+                // Consuming a block wakes us immediately. The timeout still services panel and
+                // state requests while the host is stopped.
+                std::thread::park_timeout(IDLE_SLEEP);
+            } else {
+                std::thread::sleep(IDLE_SLEEP);
+            }
             continue;
         }
         while ring.capacity - frames.slots() < goal && !stop.load(Ordering::Relaxed) {
@@ -711,7 +723,7 @@ fn play(
             state::serve(m, &state);
             card.pump(m, shared);
             let mut produced = 0u64;
-            for [l, r] in m.board.dsp.take_capture() {
+            for [l, r] in m.board.dsp.drain_capture() {
                 if frames.push([to_f32(l), to_f32(r)]).is_ok() {
                     produced += 1;
                 } else {
@@ -1215,6 +1227,15 @@ mod tests {
         assert_eq!(f.target, after_first, "no second increase before the interval has passed");
         f.step(0, true, t0 + FILL_GROW_INTERVAL * 2);
         assert_eq!(f.target, after_first + 1024, "the 600 frames lacked in between make two steps");
+    }
+
+    #[test]
+    fn realtime_fill_recovers_in_small_steps_without_exceeding_its_limit() {
+        let (mut f, start) = fill(256, 22_050);
+        f.step(1, true, start + FILL_GROW_INTERVAL);
+        assert_eq!(f.target, 288);
+        f.step(1000, true, start + FILL_GROW_INTERVAL * 2);
+        assert_eq!(f.target, REALTIME_MAX_FILL);
     }
 
     #[test]

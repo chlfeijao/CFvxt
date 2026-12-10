@@ -970,12 +970,15 @@ fn engine_section(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
     };
     let (dropouts, frames) = snap.stats.map_or((0, 0), |s| (s.underrun_calls, s.underrun_frames));
     let latency = format!("{:.1} ms", state.hub.latency_ms());
+    let queue = snap.stats.filter(|_| ready).map(|s| {
+        format!("Queue {:.1} ms", s.target_fill_frames as f64 * 1000.0 / ENGINE_RATE)
+    });
     row(ui, "ENGINE", |ui| {
         ui.columns(4, |cols| {
             readout(&mut cols[0], "SPEED", &speed, None);
             readout(&mut cols[1], "CPU", &load, None);
             readout(&mut cols[2], "DROPOUTS", &dropouts.to_string(), Some(format!("{frames} frames")));
-            readout(&mut cols[3], "LATENCY", &latency, None);
+            readout(&mut cols[3], "LATENCY", &latency, queue);
         });
     });
 }

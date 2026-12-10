@@ -44,7 +44,7 @@ The LCD skin is the front panel, with the synth's own screen, for when you'd rat
 
 ## Good to know
 
-- Latency is set under SETUP → BUFFER: about 93 ms on NORMAL, 46 ms on LOW and 23 ms on LOWEST, plus the resampler. The lower settings can drop out on a busy machine; after a dropout the plugin adds a little margin by itself.
+- Latency is set under SETUP → BUFFER. NORMAL starts at about 93 ms, LOW at 46 ms, LOWEST at 23 ms, and REALTIME at 5.8 ms with a 44.1 kHz host and a small host block. The host buffer and any resampling add latency. The engine can add margin after a dropout. SETUP → ENGINE shows its current queue target.
 - In Logic Pro and GarageBand, reload the plugin after changing BUFFER. The Audio Unit can't tell Logic about the new latency while it runs, so Logic keeps compensating for the old one until then.
 - The emulator has to run faster than real time, so an older machine may struggle.
 - macOS on Apple silicon is where this gets played and tested day to day. The Windows and Linux builds come straight from CI and have had much less use, so bug reports are welcome.

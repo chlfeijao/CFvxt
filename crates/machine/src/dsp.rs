@@ -197,6 +197,24 @@ impl Chip {
         }
     }
 
+    fn read_gram_batch<const N: usize>(&self, offsets: [u8; N]) -> [i32; N] {
+        match self {
+            Self::Interpreter(c) => offsets.map(|offset| c.read_gram(offset)),
+            Self::Native(c) => c.read_gram_batch(&offsets),
+        }
+    }
+
+    fn write_gram_batch<const N: usize>(&mut self, offsets: [u8; N], values: [i32; N]) {
+        match self {
+            Self::Interpreter(c) => {
+                for (offset, value) in offsets.into_iter().zip(values) {
+                    c.write_gram(value, offset);
+                }
+            }
+            Self::Native(c) => c.write_gram_batch(&offsets, &values),
+        }
+    }
+
     fn read_dint(&self) -> u8 {
         match self {
             Self::Interpreter(c) => c.read_dint(),
@@ -410,6 +428,11 @@ impl Dsp {
         std::mem::take(&mut self.capture)
     }
 
+    /// Drain captured frames without releasing the buffer used by the next audio chunk.
+    pub fn drain_capture(&mut self) -> std::vec::Drain<'_, [i32; 2]> {
+        self.capture.drain(..)
+    }
+
     /// Run every frame that is due by absolute CPU cycle `now`.
     pub fn catch_up(&mut self, now: u64) {
         let due = cycle_to_frames(now);
@@ -444,8 +467,8 @@ impl Dsp {
         self.chip.run_program();
         self.run_time += start.elapsed();
         // The chip's 24-bit samples are left-justified in the 32-bit DMA word, as the DMA reads them.
-        let dac_outs = OUTPUT_TAPS.map(|o| self.chip.read_gram(o) << 8);
-        let dma_outs = DMA_RETURN_TAPS.map(|o| self.chip.read_gram(o) << 8);
+        let dac_outs = self.chip.read_gram_batch(OUTPUT_TAPS).map(|v| v << 8);
+        let dma_outs = self.chip.read_gram_batch(DMA_RETURN_TAPS).map(|v| v << 8);
         (dac_outs, dma_outs)
     }
 
@@ -455,20 +478,19 @@ impl Dsp {
     /// FIFO is left alone, so a frame is never split. Then the frame boundary.
     pub(crate) fn frame_inputs(&mut self) {
         let whole = self.in_words.len() >= INPUT_OFFSETS.len();
-        if !whole {
+        // The DMA word carries the 24-bit sample above an 8-bit tail.
+        let words = if whole {
+            std::array::from_fn(|_| self.in_words.pop_front().unwrap_or(0) >> 8)
+        } else {
             self.underruns += 1;
-        }
-        for &k in &INPUT_OFFSETS {
-            let v = if whole { self.in_words.pop_front().unwrap_or(0) } else { 0 };
-            // The DMA word carries the 24-bit sample above a 8-bit tail (the output is shifted back).
-            self.chip.write_gram(v >> 8, k);
-        }
+            [0; INPUT_OFFSETS.len()]
+        };
+        self.chip.write_gram_batch(INPUT_OFFSETS, words);
         // Only once external audio is connected: an underrun then reads as silence (0), not as a
         // held sample.
         if self.ext_active {
             let ext = self.ext_in_frames.pop_front().unwrap_or([0, 0]);
-            self.chip.write_gram(ext[0] >> 8, EXT_INPUT_OFFSETS[0]);
-            self.chip.write_gram(ext[1] >> 8, EXT_INPUT_OFFSETS[1]);
+            self.chip.write_gram_batch(EXT_INPUT_OFFSETS, ext.map(|v| v >> 8));
         }
         self.chip.sync();
         self.frames += 1;

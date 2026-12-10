@@ -472,7 +472,7 @@ impl Board {
     /// Frames before the returned cycle may be run by the caller in one `advance_devices` span.
     #[must_use]
     pub(crate) fn quiet_horizon(&self, fp: &idle::Footprint, horizon: u64) -> u64 {
-        if !self.dreq_pending() {
+        if !self.dreq_pending() || self.dsp.next_frame_cycle() >= horizon {
             return horizon;
         }
         let mut dmac = self.soc.dmac.clone();
