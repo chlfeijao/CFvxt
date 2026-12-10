@@ -100,7 +100,10 @@ impl Default for Buffer {
 pub fn floor_frames(max_block: usize, host_rate: f64) -> usize {
     let block = (max_block as f64 * ENGINE_RATE / host_rate).ceil() as usize;
     let pull = if (host_rate - ENGINE_RATE).abs() < 0.5 { 0 } else { PULL_FRAMES };
-    block + pull + CHUNK_MARGIN
+    // A native-rate 256-frame callback can use the full 384-frame REALTIME
+    // budget from the start, rather than waiting for an underrun to grow it.
+    let margin = if pull == 0 && block == 256 { 128 } else { CHUNK_MARGIN };
+    block + pull + margin
 }
 
 /// The setting the hub and the engine are running with. Atomics only, so the audio thread reads it.
@@ -300,6 +303,7 @@ mod tests {
         // 512 host frames at 48 kHz are 470.4 engine frames.
         assert_eq!(floor_frames(512, 48_000.0), 471 + 256 + 64);
         assert_eq!(floor_frames(128, 44_100.0), 128 + 64);
+        assert_eq!(floor_frames(256, 44_100.0), 384);
         let setting = Setting::new();
         setting.set_buffer(Buffer::Lowest);
         setting.set_floor(floor_frames(2048, 44_100.0));

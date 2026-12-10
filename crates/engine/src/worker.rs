@@ -1263,7 +1263,7 @@ fn publish_display(
     // Only rasterize the 320×240 VRAM LCD when in LCD skin OR when no native synth state is active
     // (e.g., VC-1 D-50 or VC-2 Vocal Designer mode). In Native HD V-Synth mode, zero VRAM cost!
     if (!hd_on || !has_synth)
-        && let Ok(mut buf) = shared.framebuffer.lock()
+        && let Ok(mut buf) = shared.framebuffer.try_lock()
     {
         buf.resize(fb.pixels(), 0);
         m.board.video.render(&mut buf, fb.width, fb.height, fb.base, fb.stride);

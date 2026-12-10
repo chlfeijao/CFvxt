@@ -6,31 +6,49 @@ use std::sync::Arc;
 
 use crate::shared::Shared;
 
-/// Length of the fade at the start and at the end of a gap in the frames, in engine frames (5 ms).
-const FADE_FRAMES: f32 = 220.5;
+/// Length of the transition across a gap, in engine frames (about 1 ms).
+const FADE_FRAMES: f32 = 44.0;
 
-/// Gain envelope on what the port hands out. Frames from the ring pass at the gain, which rises to
-/// one. While the ring is empty, the last frame is held and faded to zero, so a gap is a short dip
-/// with no step in it. The gain moves the same way in both directions, so a gap that ends mid-fade
-/// continues smoothly.
-#[derive(Clone, Copy, Debug)]
+/// Fade the last output toward zero during a gap, then blend from the actual
+/// gap output into the resumed audio. A short gap may end before reaching zero.
+#[derive(Clone, Copy, Debug, Default)]
 struct Fade {
-    gain: f32,
-    hold: [f32; 2],
+    last: [f32; 2],
+    anchor: [f32; 2],
+    remaining: f32,
+    in_gap: bool,
 }
 
 impl Fade {
     const STEP: f32 = 1.0 / FADE_FRAMES;
 
     fn live(&mut self, frame: [f32; 2]) -> [f32; 2] {
-        self.gain = (self.gain + Self::STEP).min(1.0);
-        self.hold = frame;
-        [frame[0] * self.gain, frame[1] * self.gain]
+        if self.in_gap {
+            self.in_gap = false;
+            self.anchor = self.last;
+            self.remaining = 1.0;
+        }
+        self.last = if self.remaining > 0.0 { self.blend(frame) } else { frame };
+        self.last
     }
 
     fn gap(&mut self) -> [f32; 2] {
-        self.gain = (self.gain - Self::STEP).max(0.0);
-        [self.hold[0] * self.gain, self.hold[1] * self.gain]
+        if !self.in_gap {
+            self.in_gap = true;
+            self.anchor = self.last;
+            self.remaining = 1.0;
+        }
+        self.last = self.blend([0.0; 2]);
+        self.last
+    }
+
+    fn blend(&mut self, to: [f32; 2]) -> [f32; 2] {
+        self.remaining = (self.remaining - Self::STEP).max(0.0);
+        let progress = 1.0 - self.remaining;
+        [
+            self.anchor[0] * self.remaining + to[0] * progress,
+            self.anchor[1] * self.remaining + to[1] * progress,
+        ]
     }
 }
 
@@ -68,7 +86,7 @@ impl AudioPort {
         midi: rtrb::Producer<TimedMidi>,
         shared: Arc<Shared>,
     ) -> Self {
-        Self { frames, in_frames, midi, shared, worker: None, consumed: 0, fade: Fade { gain: 1.0, hold: [0.0; 2] } }
+        Self { frames, in_frames, midi, shared, worker: None, consumed: 0, fade: Fade::default() }
     }
 
     pub(crate) fn set_worker_thread(&mut self, thread: std::thread::Thread) {
@@ -137,9 +155,13 @@ impl AudioPort {
     /// faded to zero), never with a hard cut to silence.
     pub fn pop_frames(&mut self, out: &mut [[f32; 2]]) -> usize {
         let n = out.len().min(self.frames.slots());
-        for slot in &mut out[..n] {
-            let frame = self.frames.pop().unwrap_or([0.0; 2]);
-            *slot = self.fade.live(frame);
+        if n > 0 {
+            let chunk = self.frames.read_chunk(n).expect("the consumer still owns these frames");
+            let (first, second) = chunk.as_slices();
+            for (slot, &frame) in out[..n].iter_mut().zip(first.iter().chain(second)) {
+                *slot = self.fade.live(frame);
+            }
+            chunk.commit_all();
         }
         if n < out.len() {
             for slot in &mut out[n..] {
@@ -236,6 +258,21 @@ impl AudioPort {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_short_gap_blends_from_the_previous_output_even_when_polarity_flips() {
+        let (mut port, mut frames) = AudioPort::detached(64);
+        frames.push([1.0; 2]).unwrap();
+        let mut first = [[0.0; 2]; 2];
+        assert_eq!(port.pop_frames(&mut first), 1);
+        for _ in 0..48 {
+            frames.push([-1.0; 2]).unwrap();
+        }
+        let mut resumed = [[0.0; 2]; 48];
+        assert_eq!(port.pop_frames(&mut resumed), 48);
+        assert!((resumed[0][0] - first[1][0]).abs() < 0.05);
+        assert_eq!(resumed[47], [-1.0; 2]);
+    }
 
     #[test]
     fn a_stopping_port_is_no_longer_ready() {
