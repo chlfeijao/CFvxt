@@ -63,9 +63,7 @@ const HOST_IDLE_AFTER: Duration = Duration::from_millis(250);
 /// Extra external input frames kept beyond one chunk's worth, so a chunk never runs short of input.
 const EXT_INPUT_MARGIN_FRAMES: usize = 256;
 
-/// Compile threads once the warm-up queue has drained. Two threads drain the warm list at start (one
-/// thread tripled the startup dropout at the Lowest buffer); after that one thread spreads the
-/// program-change compile bursts out, which lowers the process's CPU peaks.
+/// Compile threads during low-latency playback, or after the warm-up queue has drained in other modes.
 const STEADY_COMPILE_THREADS: usize = 1;
 
 /// A MIDI message with the machine cycle at which it takes effect.
@@ -764,7 +762,7 @@ fn play(
             }
             Shared::add(&shared.produced_frames, produced);
             if !narrowed && prerolled && let Some(jit) = m.jit.as_deref_mut()
-                && jit.pending_count() == 0
+                && (realtime || jit.pending_count() == 0)
             {
                 narrowed = true;
                 jit.set_compile_threads(STEADY_COMPILE_THREADS);

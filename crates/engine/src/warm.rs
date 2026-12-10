@@ -246,7 +246,8 @@ pub(crate) fn warm_up(m: &mut Machine, config: &Config, hash: &str, stop: &Atomi
     let cache_dir = &config.cache_dir;
     let card = config.card;
     let realtime = opts.target_fill_frames <= crate::worker::REALTIME_MAX_FILL;
-    let hot = opts.jit_hot_after.max(1);
+    // Keep single-use firmware paths from starting compiles during low-latency playback.
+    let hot = opts.jit_hot_after.max(if realtime { 3 } else { 1 });
     let Some(jit) = m.jit.as_deref_mut() else {
         return;
     };
