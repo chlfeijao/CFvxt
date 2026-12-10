@@ -231,6 +231,10 @@ pub struct Stats {
     pub skipped_cycles: u64,
     /// Nanoseconds the worker spent running the machine (excluding sleeps), since start.
     pub worker_busy_nanos: u64,
+    /// Longest emulation chunk since playback began.
+    pub peak_chunk_nanos: u64,
+    /// Background state requests held back while audio was active.
+    pub deferred_states: u64,
     /// Steps the JIT ran inside compiled blocks, and steps the host interpreted instead.
     pub jit_block_steps: u64,
     pub jit_fallback_steps: u64,
@@ -421,6 +425,8 @@ impl EngineHandle {
             cycles: self.shared.cycles.load(Ordering::Relaxed),
             skipped_cycles: self.shared.skipped_cycles.load(Ordering::Relaxed),
             worker_busy_nanos: self.shared.busy_nanos.load(Ordering::Relaxed),
+            peak_chunk_nanos: self.shared.peak_chunk_nanos.load(Ordering::Relaxed),
+            deferred_states: self.shared.deferred_states.load(Ordering::Relaxed),
             jit_block_steps: self.shared.jit_block_steps.load(Ordering::Relaxed),
             jit_fallback_steps: self.shared.jit_fallback_steps.load(Ordering::Relaxed),
             jit_compiled: self.shared.jit_compiled.load(Ordering::Relaxed),

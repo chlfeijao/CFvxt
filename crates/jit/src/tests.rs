@@ -651,6 +651,24 @@ fn async_random_programs_match_interpreter() {
     }
 }
 
+#[test]
+fn an_exhausted_install_budget_leaves_compiles_for_a_later_pass() {
+    let mut bus = TestBus::new();
+    bus.load(0x0001_0000, &[NOP, NOP, 0x000B, NOP]);
+    let mut jit = Jit::new().expect("cranelift host");
+    jit.set_async(true).expect("compile worker");
+    let mut cpu = Cpu::new();
+    cpu.pc = 0x0001_0000;
+    cpu.set_sr(sr::MD);
+    let key = Key::of_cpu(&cpu);
+    jit.set_install_budget(0);
+    assert!(jit.lookup(&mut bus, cpu.pc, key).is_none());
+    assert!(jit.lookup(&mut bus, cpu.pc, key).is_none());
+    assert_eq!(jit.pending_count(), 1);
+    jit.wait_pending(&mut bus);
+    assert!(jit.lookup(&mut bus, cpu.pc, key).is_some());
+}
+
 /// A block whose code is stored into while its compile is queued: the cancelled request never
 /// installs, and the block that is installed later runs the new bytes.
 #[test]

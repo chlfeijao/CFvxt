@@ -366,7 +366,12 @@ impl Hub {
         let Some(requester) = self.ready_requester() else {
             return Refresh::NotReady;
         };
-        match requester.request_timed(timeout) {
+        let result = if self.buffer() == crate::buffer::Buffer::Realtime {
+            requester.request_when_quiet_timed(timeout)
+        } else {
+            requester.request_timed(timeout)
+        };
+        match result {
             Ok((delta, timing)) => {
                 self.saved.store(&delta);
                 Refresh::Taken(timing)
@@ -585,7 +590,7 @@ fn engine_line(prev: &vxt_engine::Stats, now: &vxt_engine::Stats, wall: Duration
     let block = now.jit_block_steps.saturating_sub(prev.jit_block_steps);
     let fallback = now.jit_fallback_steps.saturating_sub(prev.jit_fallback_steps);
     format!(
-        "t={:.3} engine speed={:.2}x busy={:.0}% run_mhz={:.0} interp={:.1}% skip={:.1}% jit_compiled=+{} total={} underrun_frames=+{} produced=+{} queue_frames={} dsp_interp=+{} dsp_native=+{} dsp_compiles=+{} dsp_failed=+{}",
+        "t={:.3} engine speed={:.2}x busy={:.0}% run_mhz={:.0} interp={:.1}% skip={:.1}% jit_compiled=+{} total={} underrun_frames=+{} produced=+{} queue_frames={} peak_chunk_ms={:.2} state_deferred=+{} dsp_interp=+{} dsp_native=+{} dsp_compiles=+{} dsp_failed=+{}",
         wall_secs(),
         cycles / wall / 240e6,
         busy / wall * 100.0,
@@ -597,6 +602,8 @@ fn engine_line(prev: &vxt_engine::Stats, now: &vxt_engine::Stats, wall: Duration
         now.underrun_frames.saturating_sub(prev.underrun_frames),
         now.produced_frames.saturating_sub(prev.produced_frames),
         now.target_fill_frames,
+        now.peak_chunk_nanos as f64 / 1e6,
+        now.deferred_states.saturating_sub(prev.deferred_states),
         now.dsp_interpreted.saturating_sub(prev.dsp_interpreted),
         now.dsp_native.saturating_sub(prev.dsp_native),
         now.dsp_compiles.saturating_sub(prev.dsp_compiles),

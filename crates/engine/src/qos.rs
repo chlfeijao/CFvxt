@@ -31,9 +31,26 @@ pub fn set_user_initiated() -> bool {
 
 /// Put the calling thread in the utility `QoS` class, so it never competes with the audio threads.
 /// Returns `false` if the platform has no such class or the system refused it.
+#[cfg(not(windows))]
 #[must_use]
 pub fn set_utility() -> bool {
     set_class(UTILITY)
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code, reason = "changes the current background helper's scheduling priority")]
+#[must_use]
+pub fn set_utility() -> bool {
+    use std::ffi::c_void;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> *mut c_void;
+        fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32;
+    }
+    const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
+    // SAFETY: the pseudo-handle names this thread and needs no release.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) != 0 }
 }
 
 #[cfg(target_os = "macos")]

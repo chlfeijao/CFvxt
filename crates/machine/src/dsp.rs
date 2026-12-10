@@ -275,6 +275,7 @@ pub struct Dsp {
     dint_total: u64,
     /// Wall time spent in the chip's program pass, per frame (diagnostics, not snapshotted).
     run_time: std::time::Duration,
+    measure_program_time: bool,
 }
 
 /// The DSP cost report of [`Dsp::cost`].
@@ -309,6 +310,7 @@ impl Dsp {
             irq0_total: 0,
             dint_total: 0,
             run_time: std::time::Duration::ZERO,
+            measure_program_time: true,
         }
     }
 
@@ -441,6 +443,11 @@ impl Dsp {
         }
     }
 
+    /// Enable or disable collecting wall-clock timings for each DSP program pass.
+    pub fn set_measure_program_time(&mut self, enabled: bool) {
+        self.measure_program_time = enabled;
+    }
+
     /// Diagnostics: the DSP cost so far (frames, wall time in the chip's program pass, and for the native
     /// engine its kernel bookkeeping and the kernel gate's last decision). Not snapshotted.
     #[must_use]
@@ -463,9 +470,11 @@ impl Dsp {
     /// the program pass, then the read of the eight DAC outputs (`0xa0..0xae`) and eight DMA ch0
     /// return outputs (`0x90..0x9e`). The DMA may run between the phases.
     pub(crate) fn frame_program(&mut self) -> ([i32; 8], [i32; 8]) {
-        let start = std::time::Instant::now();
+        let start = self.measure_program_time.then(std::time::Instant::now);
         self.chip.run_program();
-        self.run_time += start.elapsed();
+        if let Some(start) = start {
+            self.run_time += start.elapsed();
+        }
         // The chip's 24-bit samples are left-justified in the 32-bit DMA word, as the DMA reads them.
         let dac_outs = self.chip.read_gram_batch(OUTPUT_TAPS).map(|v| v << 8);
         let dma_outs = self.chip.read_gram_batch(DMA_RETURN_TAPS).map(|v| v << 8);

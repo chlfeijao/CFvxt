@@ -222,7 +222,21 @@ fn background_qos() {
     let _ = unsafe { pthread_set_qos_class_self_np(UTILITY, 0) };
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+fn background_qos() {
+    use std::ffi::c_void;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> *mut c_void;
+        fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32;
+    }
+    const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
+    // SAFETY: the pseudo-handle names this thread and needs no release.
+    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn background_qos() {}
 
 #[cfg(test)]

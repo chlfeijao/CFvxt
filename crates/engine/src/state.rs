@@ -87,11 +87,11 @@ pub enum RestoreReport {
     Fresh(String),
 }
 
-/// A request from a caller to the worker: send back the state at the next chunk boundary.
+/// A request for a consistent state, optionally deferred until live audio is quiet.
 pub(crate) struct StateRequest {
     reply: mpsc::Sender<Captured>,
-    /// A buffer for the payload, recycled from an earlier request (see [`StateRequester`]).
-    buffer: Vec<u8>,
+    deadline: std::time::Instant,
+    quiet_only: bool,
 }
 
 /// What the worker sends back: the state payload and the facts the delta needs.
@@ -126,6 +126,7 @@ pub(crate) struct StateQueue<'a> {
     pub package: String,
     /// The cached boot snapshot the delta is made against.
     pub snap: PathBuf,
+    pub deferred: Option<StateRequest>,
 }
 
 /// Do the first state encode now, before the engine reports ready, and keep its buffer for the
@@ -140,21 +141,48 @@ pub(crate) fn prepare(m: &Machine, shared: &Shared) {
     *spare_lock(&shared.state_buffer) = Some(buffer);
 }
 
-/// Answer every queued request with the machine's current state. Called by the worker between
-/// chunks, where the state is consistent. Does nothing when nobody asks.
-pub(crate) fn serve(m: &Machine, queue: &StateQueue<'_>) {
+/// Service requests after publishing audio. A quiet request can wait without taking the reusable
+/// buffer. Expired requests are discarded before they can stall a later audio callback.
+pub(crate) fn serve(m: &Machine, shared: &Shared, queue: &mut StateQueue<'_>, quiet: bool) {
+    let now = std::time::Instant::now();
+    if queue.deferred.as_ref().is_some_and(|request| request.deadline <= now) {
+        queue.deferred = None;
+    }
+    if quiet && let Some(request) = queue.deferred.take() {
+        capture(m, shared, queue, request);
+        return;
+    }
     while let Ok(request) = queue.rx.try_recv() {
-        let started = std::time::Instant::now();
-        let mut payload = request.buffer;
-        m.payload_into(&mut payload);
-        let captured = Captured {
-            payload,
-            package: queue.package.clone(),
-            snap: queue.snap.clone(),
-            encode: started.elapsed(),
-        };
-        // The caller may have timed out and gone; that is not an error for the worker.
-        let _gone = request.reply.send(captured);
+        if request.deadline <= std::time::Instant::now() {
+            continue;
+        }
+        if request.quiet_only && !quiet {
+            if queue.deferred.is_none() {
+                queue.deferred = Some(request);
+                Shared::add(&shared.deferred_states, 1);
+            }
+        } else {
+            capture(m, shared, queue, request);
+            break;
+        }
+    }
+}
+
+fn capture(m: &Machine, shared: &Shared, queue: &StateQueue<'_>, request: StateRequest) {
+    if request.deadline <= std::time::Instant::now() {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let mut payload = spare_lock(&shared.state_buffer).take().unwrap_or_default();
+    m.payload_into(&mut payload);
+    let captured = Captured {
+        payload,
+        package: queue.package.clone(),
+        snap: queue.snap.clone(),
+        encode: started.elapsed(),
+    };
+    if let Err(expired) = request.reply.send(captured) {
+        *spare_lock(&shared.state_buffer) = Some(expired.0.payload);
     }
 }
 
@@ -245,14 +273,25 @@ impl StateRequester {
     /// # Errors
     /// As for [`request`](Self::request).
     pub fn request_timed(&self, timeout: Duration) -> Result<(Vec<u8>, StateTiming), String> {
-        let deadline = std::time::Instant::now() + timeout;
-        let (reply, captured) = mpsc::channel();
-        let buffer = spare_lock(&self.shared.state_buffer).take().unwrap_or_default();
+        self.request_with_policy(timeout, false)
+    }
+
+    /// Like `request_timed`, but defer a full capture while the engine is rendering live audio.
+    ///
+    /// # Errors
+    /// Fails if the engine does not become quiet before the timeout or if the state cannot be read.
+    pub fn request_when_quiet_timed(&self, timeout: Duration) -> Result<(Vec<u8>, StateTiming), String> {
+        self.request_with_policy(timeout, true)
+    }
+
+    fn request_with_policy(&self, timeout: Duration, quiet_only: bool) -> Result<(Vec<u8>, StateTiming), String> {
         let sent = std::time::Instant::now();
-        self.tx.send(StateRequest { reply, buffer }).map_err(|_| "the engine has stopped".to_string())?;
-        let captured = captured.recv_timeout(timeout).map_err(|e| match e {
+        let deadline = sent + timeout;
+        let (reply, captured) = mpsc::channel();
+        self.tx.send(StateRequest { reply, deadline, quiet_only }).map_err(|_| "the engine has stopped".to_string())?;
+        let captured = captured.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).map_err(|e| match e {
             mpsc::RecvTimeoutError::Timeout => "the engine did not pause in time".to_string(),
-            mpsc::RecvTimeoutError::Disconnected => "the engine stopped".to_string(),
+            mpsc::RecvTimeoutError::Disconnected => "the state request expired or the engine stopped".to_string(),
         })?;
         let wait = sent.elapsed();
         let encode = captured.encode;
@@ -344,6 +383,28 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
+
+    #[test]
+    fn a_timed_out_quiet_request_never_encodes_state() {
+        let (tx, rx) = mpsc::channel();
+        let (reply, result) = mpsc::channel();
+        let mut queue = StateQueue {
+            rx: &rx, package: String::new(), snap: PathBuf::new(), deferred: None,
+        };
+        let shared = Shared::new(0, 192);
+        let machine = Machine::new(vec![0; 16], machine::Model::VSynth, None);
+        tx.send(StateRequest {
+            reply, deadline: Instant::now() + Duration::from_secs(10), quiet_only: true,
+        }).unwrap();
+        serve(&machine, &shared, &mut queue, false);
+        assert!(queue.deferred.is_some());
+        assert_eq!(shared.deferred_states.load(Ordering::Relaxed), 1);
+        assert!(matches!(result.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        queue.deferred.as_mut().unwrap().deadline = Instant::now();
+        serve(&machine, &shared, &mut queue, true);
+        assert!(queue.deferred.is_none());
+        assert!(matches!(result.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+    }
 
     /// A delta still computing when the engine stops is waited for, and no delta thread starts
     /// after the stop: none can run on after the library that holds its code is unloaded.

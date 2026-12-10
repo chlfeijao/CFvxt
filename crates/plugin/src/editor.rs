@@ -392,7 +392,11 @@ fn refresh_lcd(ctx: &egui::Context, state: &mut State) {
     state.card_ui.audio_muted = state.hub.mute_acknowledged();
     state.card_ui.sysex_queued = state.hub.sysex_queued();
 
-    if !shows_native_ui(state) {
+    let native = shows_native_ui(state);
+    // The cards' native editors read SysEx state, so their hidden LCD need not be rasterized.
+    // V-Synth still uses the framebuffer publisher to deliver its live synth state.
+    state.hub.set_framebuffer_wanted(state.card == CardMode::VSynth || !native);
+    if !native {
         let Some(framebuffer) = state.hub.framebuffer() else {
             return;
         };
@@ -973,9 +977,11 @@ fn engine_section(ui: &mut egui::Ui, state: &mut State, snap: &Snapshot) {
     let queue = snap.stats.filter(|_| ready).map(|s| {
         format!("Queue {:.1} ms", s.target_fill_frames as f64 * 1000.0 / ENGINE_RATE)
     });
+    let largest_block = state.hub.largest_host_block();
+    let host_block = (largest_block > 0).then(|| format!("Max block {largest_block}"));
     row(ui, "ENGINE", |ui| {
         ui.columns(4, |cols| {
-            readout(&mut cols[0], "SPEED", &speed, None);
+            readout(&mut cols[0], "SPEED", &speed, host_block);
             readout(&mut cols[1], "CPU", &load, None);
             readout(&mut cols[2], "DROPOUTS", &dropouts.to_string(), Some(format!("{frames} frames")));
             readout(&mut cols[3], "LATENCY", &latency, queue);

@@ -277,6 +277,7 @@ pub struct Jit {
     next_req: u64,
     /// Jobs sent to the worker whose results have not been received yet (cancelled ones included).
     in_flight: usize,
+    install_budget: Option<usize>,
     /// Step PCs of the pending requests, with the number of requests that cover each. An entry
     /// reached inside a pending block is interpreted, not requested: the interpreter runs the
     /// block's steps, and only the block's successors are looked up (as a chain would).
@@ -348,6 +349,7 @@ impl Jit {
             failed: std::collections::HashSet::new(),
             next_req: 0,
             in_flight: 0,
+            install_budget: None,
             covered: HashMap::new(),
             interior: HashMap::new(),
             ran: false,
@@ -535,8 +537,8 @@ impl Jit {
     /// Never, unless the cache's own bookkeeping is broken (an indexed entry is not live).
     pub fn lookup<B: Bus>(&mut self, bus: &mut B, pc: u32, key: Key) -> Option<BlockId> {
         let from_run = std::mem::take(&mut self.ran);
-        if self.worker.is_some() {
-            self.install_ready(bus);
+        if self.in_flight != 0 {
+            self.install_for_lookup(bus);
         }
         let slot = direct_slot(pc, key);
         let d = self.direct[slot];
@@ -630,6 +632,27 @@ impl Jit {
         if let Some(worker) = self.worker.as_mut() {
             worker.submit(Job { id, region, profile: self.profile, block_timing: self.block_timing });
             self.in_flight += 1;
+        }
+    }
+
+    /// Set the number of completed blocks the live engine can install during its next audio chunk.
+    /// Explicit warm-up can still drain the full queue through `install_ready`.
+    pub fn set_install_budget(&mut self, blocks: usize) {
+        self.install_budget = Some(blocks);
+    }
+
+    fn install_for_lookup<B: Bus>(&mut self, bus: &mut B) {
+        let Some(budget) = self.install_budget else {
+            self.install_ready(bus);
+            return;
+        };
+        // Bound the work of both one lookup and the whole audio chunk.
+        for _ in 0..budget.min(2) {
+            let Some(done) = self.worker.as_ref().and_then(Worker::try_recv) else {
+                break;
+            };
+            self.accept(bus, done);
+            self.install_budget = self.install_budget.map(|left| left - 1);
         }
     }
 

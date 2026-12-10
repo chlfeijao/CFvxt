@@ -39,7 +39,13 @@ const CARD_REFRESH_CYCLES: u64 = CPU_HZ * 3 / 2;
 const IDLE_SLEEP: Duration = Duration::from_micros(500);
 /// Real-time mode can recover some headroom without jumping to tens of milliseconds of latency.
 pub(crate) const REALTIME_MAX_FILL: usize = 384;
-const REALTIME_FILL_STEP: usize = 32;
+const REALTIME_FILL_STEP: usize = 16;
+/// Low-latency reserve ceiling when the host actually sends small blocks.
+const LIVE_FILL_CEILING: usize = 224;
+/// The state capture may take longer than a live queue can cover.
+const STATE_QUIET_AFTER: Duration = Duration::from_millis(500);
+/// Maximum JIT results integrated while producing one chunk.
+const JIT_INSTALLS_PER_CHUNK: usize = 16;
 /// Framebuffer publishing interval (~60 Hz for snappy HD & LCD responsiveness).
 const FB_INTERVAL: Duration = Duration::from_millis(16);
 /// How often the native DSP's counters are published.
@@ -153,7 +159,7 @@ pub(crate) fn run(
             preroll: config.options.preroll_frames,
             max_target: config.options.max_fill_frames.max(config.options.target_fill_frames),
         };
-        let state_queue = StateQueue { rx: inputs.state, package: hash.clone(), snap: snap.clone() };
+        let state_queue = StateQueue { rx: inputs.state, package: hash.clone(), snap: snap.clone(), deferred: None };
         let queues = Queues {
             frames,
             in_frames: &mut *inputs.in_frames,
@@ -419,7 +425,13 @@ impl FillControl {
             self.quiet_since = now;
         }
         let realtime = self.base <= REALTIME_MAX_FILL;
-        let max = if realtime { self.max.min(REALTIME_MAX_FILL) } else { self.max };
+        let max = if self.base <= LIVE_FILL_CEILING {
+            self.max.min(LIVE_FILL_CEILING)
+        } else if realtime {
+            self.max.min(REALTIME_MAX_FILL)
+        } else {
+            self.max
+        };
         if self.shortfall > 0 {
             if now.duration_since(self.last_grow) >= FILL_GROW_INTERVAL {
                 let step = if realtime { REALTIME_FILL_STEP } else { FILL_GROW_STEP };
@@ -583,12 +595,14 @@ fn play(
     card: &mut CardSync,
     mut learner: Option<Learner>,
 ) {
-    let Queues { frames, in_frames, midi, panel, state } = queues;
+    let Queues { frames, in_frames, midi, panel, mut state } = queues;
     let opts = &config.options;
     let mut pending: VecDeque<Scheduled> = VecDeque::new();
     let mut last_fb: Option<Instant> = None;
     let mut last_dsp: Option<Instant> = None;
     let mut prerolled = false;
+    let mut last_signal = Instant::now();
+    m.board.dsp.set_measure_program_time(cfg!(feature = "profiling"));
     // Set once the compile threads have been narrowed to `STEADY_COMPILE_THREADS`.
     let mut narrowed = false;
     // When the ring last became full without the worker having to make audio. `None` while the
@@ -653,12 +667,7 @@ fn play(
                 shared.file_pending_in.fetch_sub(file_count, Ordering::Release);
             }
         }
-        if card.catalog_at.is_some_and(|at| m.cycles >= at) {
-            card.catalog_at = None;
-            SynthSync::refresh_catalog(m, shared);
-        }
         card.pump(m, shared);
-        state::serve(m, &state);
         fill.set_base(shared.fill_setting.load(Ordering::Relaxed));
         let underruns = shared.underrun_frames.load(Ordering::Relaxed);
         let lacked = usize::try_from(underruns.saturating_sub(seen_underruns)).unwrap_or(usize::MAX);
@@ -676,17 +685,31 @@ fn play(
                 shared.ready.store(true, Ordering::Release);
             }
             let since = *full_since.get_or_insert_with(Instant::now);
-            if prerolled && since.elapsed() >= HOST_IDLE_AFTER && card.wants_time(m.cycles) {
+            let host_idle = since.elapsed() >= HOST_IDLE_AFTER;
+            let quiet = host_idle || (!shared.transport_playing.load(Ordering::Relaxed)
+                && pending.is_empty()
+                && last_signal.elapsed() >= STATE_QUIET_AFTER);
+            state::serve(m, shared, &mut state, quiet);
+            if card.catalog_at.is_some_and(|at| m.cycles >= at) {
+                card.catalog_at = None;
+                SynthSync::refresh_catalog(m, shared);
+            }
+            if (quiet || !realtime) && let Some(learner) = learner.as_mut() {
+                learner.step(m);
+            }
+            if prerolled && host_idle && card.wants_time(m.cycles) {
                 // The host has stopped pulling audio, so the ring stays full and no audio is
                 // queued. Card work (paced SysEx and its replies) still needs machine cycles, so run
                 // one chunk here instead of sleeping. Its audio is discarded, and the MIDI origin is
                 // moved past those cycles, since the host never hears them.
                 let start = m.cycles;
                 feed_ext_audio(m, in_frames, ext_keep);
+                if let Some(jit) = m.jit.as_deref_mut() {
+                    jit.set_install_budget(JIT_INSTALLS_PER_CHUNK);
+                }
                 run_chunk(m, start + opts.chunk_cycles, &mut pending, false);
                 drop(m.board.dsp.drain_capture());
                 origin += m.cycles - start;
-                state::serve(m, &state);
                 card.pump(m, shared);
                 shared.cycles.store(m.cycles, Ordering::Relaxed);
                 publish_display(m, shared, &config.framebuffer, synth_sync, &mut last_fb);
@@ -707,23 +730,27 @@ fn play(
             feed_ext_audio(m, in_frames, ext_keep);
             // Queued MIDI must be read before each chunk, or the chunk can run past its stamp.
             take_midi(midi, &mut pending, origin, card, shared);
-            let end = m.cycles + opts.chunk_cycles;
-            let busy = Instant::now();
-            run_chunk(m, end, &mut pending, !prerolled);
-            if !narrowed && prerolled && m.jit.as_ref().is_some_and(|jit| jit.pending_count() == 0) {
-                narrowed = true;
-                if let Some(jit) = m.jit.as_deref_mut() {
-                    jit.set_compile_threads(STEADY_COMPILE_THREADS);
+            let mut end = m.cycles + opts.chunk_cycles;
+            if realtime {
+                let missing = goal.saturating_sub(ring.capacity - frames.slots());
+                if missing > 0 {
+                    end = end.min(m.board.dsp.frame_cycle((missing - 1) as u64).max(m.cycles + 1));
                 }
             }
-            if prerolled && let Some(l) = learner.as_mut() {
-                l.step(m);
+            if let Some(jit) = m.jit.as_deref_mut() {
+                jit.set_install_budget(JIT_INSTALLS_PER_CHUNK);
             }
-            Shared::add(&shared.busy_nanos, busy.elapsed().as_nanos() as u64);
-            state::serve(m, &state);
-            card.pump(m, shared);
+            let busy = Instant::now();
+            run_chunk(m, end, &mut pending, !prerolled);
+            let busy_nanos = busy.elapsed().as_nanos() as u64;
+            Shared::add(&shared.busy_nanos, busy_nanos);
+            if prerolled {
+                shared.peak_chunk_nanos.fetch_max(busy_nanos, Ordering::Relaxed);
+            }
             let mut produced = 0u64;
+            let mut signal = false;
             for [l, r] in m.board.dsp.drain_capture() {
+                signal |= l.unsigned_abs().max(r.unsigned_abs()) >= 1 << 16;
                 if frames.push([to_f32(l), to_f32(r)]).is_ok() {
                     produced += 1;
                 } else {
@@ -731,6 +758,17 @@ fn play(
                 }
             }
             Shared::add(&shared.produced_frames, produced);
+            if !narrowed && prerolled && let Some(jit) = m.jit.as_deref_mut()
+                && jit.pending_count() == 0
+            {
+                narrowed = true;
+                jit.set_compile_threads(STEADY_COMPILE_THREADS);
+            }
+            if signal {
+                last_signal = Instant::now();
+            }
+            card.pump(m, shared);
+            state::serve(m, shared, &mut state, false);
             shared.cycles.store(m.cycles, Ordering::Relaxed);
             if let Some(j) = m.jit_stats() {
                 shared.jit_block_steps.store(j.block_steps, Ordering::Relaxed);
@@ -754,7 +792,6 @@ fn play(
             }
             shared.skipped_cycles.store(m.skipped_cycles, Ordering::Relaxed);
             publish_dsp(m, shared, &mut last_dsp);
-            publish_display(m, shared, &config.framebuffer, synth_sync, &mut last_fb);
         }
         publish_display(m, shared, &config.framebuffer, synth_sync, &mut last_fb);
     }
@@ -1231,11 +1268,11 @@ mod tests {
 
     #[test]
     fn realtime_fill_recovers_in_small_steps_without_exceeding_its_limit() {
-        let (mut f, start) = fill(256, 22_050);
+        let (mut f, start) = fill(192, 22_050);
         f.step(1, true, start + FILL_GROW_INTERVAL);
-        assert_eq!(f.target, 288);
+        assert_eq!(f.target, 208);
         f.step(1000, true, start + FILL_GROW_INTERVAL * 2);
-        assert_eq!(f.target, REALTIME_MAX_FILL);
+        assert_eq!(f.target, LIVE_FILL_CEILING);
     }
 
     #[test]

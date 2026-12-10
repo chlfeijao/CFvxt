@@ -18,7 +18,7 @@
 //! returns (see `helpers` and [`Hub::stop`]), because the host may unload the library right after.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -91,6 +91,7 @@ pub struct Hub {
     generation: AtomicU64,
     /// Latency reported to the host, in milliseconds, as `f32` bits.
     latency_ms: AtomicU32,
+    largest_host_block: AtomicUsize,
     /// The BUFFER choice and the host block's floor under it (see `buffer`).
     buffer: crate::buffer::Setting,
     /// Set by the editor's PANIC key; the audio thread sends all-notes-off and clears it.
@@ -132,6 +133,7 @@ impl Hub {
             hd_wanted: AtomicBool::new(true),
             generation: AtomicU64::new(0),
             latency_ms: AtomicU32::new(0),
+            largest_host_block: AtomicUsize::new(0),
             buffer: crate::buffer::Setting::new(),
             all_notes_off: AtomicBool::new(false),
             saved: {
@@ -232,8 +234,6 @@ impl Hub {
         let restore = if discard_pending_restore { None } else { pending };
         match Self::start(package, card, restore, self.fill_frames()) {
             Ok(mut handle) => {
-                handle.set_framebuffer_enabled(self.framebuffer_wanted.load(Ordering::Relaxed));
-                handle.set_hd_enabled(self.hd_wanted.load(Ordering::Relaxed));
                 let audio = handle.take_audio();
                 let mut slot = self.lock_slot();
                 if self.saved.is_stopping() {
@@ -241,6 +241,8 @@ impl Hub {
                     self.stop_in_background(handle);
                     return;
                 }
+                handle.set_framebuffer_enabled(self.framebuffer_wanted.load(Ordering::Relaxed));
+                handle.set_hd_enabled(self.hd_wanted.load(Ordering::Relaxed));
                 let displaced = slot.engine.replace(handle);
                 slot.engine_card = card;
                 if let Some(audio) = audio {
@@ -489,9 +491,11 @@ impl Hub {
 
     /// Turn framebuffer publishing on or off. Applied now and to every engine started later.
     pub fn set_framebuffer_wanted(&self, on: bool) {
-        self.framebuffer_wanted.store(on, Ordering::Relaxed);
+        if self.framebuffer_wanted.swap(on, Ordering::Relaxed) == on {
+            return;
+        }
         if let Some(engine) = self.lock_slot().engine.as_ref() {
-            engine.set_framebuffer_enabled(on);
+            engine.set_framebuffer_enabled(self.framebuffer_wanted.load(Ordering::Relaxed));
         }
     }
 
@@ -588,6 +592,14 @@ impl Hub {
     /// Engine frames the engine should keep queued: the choice, not below the floor.
     pub fn fill_frames(&self) -> usize {
         self.buffer.fill_frames()
+    }
+
+    pub fn set_largest_host_block(&self, frames: usize) {
+        self.largest_host_block.store(frames, Ordering::Relaxed);
+    }
+
+    pub fn largest_host_block(&self) -> usize {
+        self.largest_host_block.load(Ordering::Relaxed)
     }
 
     pub fn set_latency_ms(&self, ms: f32) {

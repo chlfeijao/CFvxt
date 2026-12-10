@@ -94,6 +94,11 @@ impl AudioPort {
         self.shared.clock_external.store(external, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Report whether the host is playing. The worker uses this to defer background checkpoints.
+    pub fn set_transport_playing(&self, playing: bool) {
+        self.shared.transport_playing.store(playing, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Stereo frames waiting in the ring.
     #[must_use]
     pub fn available(&self) -> usize {

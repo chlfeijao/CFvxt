@@ -122,6 +122,7 @@ pub struct VxtEmulator {
     daw_sync: bool,
     resampler: Option<HostResampler>,
     in_resampler: Option<InputResampler>,
+    input_enabled: bool,
     scratch: Vec<[f32; 2]>,
     in_scratch: Vec<[f32; 2]>,
     sample_rate: f64,
@@ -233,6 +234,7 @@ impl Default for VxtEmulator {
             perf: Arc::new(perf::Perf::default()),
             resampler: None,
             in_resampler: None,
+            input_enabled: false,
             scratch: Vec::new(),
             in_scratch: Vec::new(),
             sample_rate: ENGINE_RATE,
@@ -371,7 +373,7 @@ impl Plugin for VxtEmulator {
     )]
     fn initialize(
         &mut self,
-        _audio_io_layout: &AudioIOLayout,
+        audio_io_layout: &AudioIOLayout,
         buffer_config: &BufferConfig,
         context: &mut impl InitContext<Self>,
     ) -> bool {
@@ -379,7 +381,8 @@ impl Plugin for VxtEmulator {
         self.mute.set_sample_rate(buffer_config.sample_rate);
         let max_block = buffer_config.max_buffer_size as usize;
         self.scratch = vec![[0.0; 2]; max_block];
-        self.in_scratch = vec![[0.0; 2]; max_block];
+        self.input_enabled = audio_io_layout.main_input_channels.is_some();
+        self.in_scratch = if self.input_enabled { vec![[0.0; 2]; max_block] } else { Vec::new() };
         self.resampler = if (self.sample_rate - ENGINE_RATE).abs() < 0.5 {
             None
         } else {
@@ -391,7 +394,7 @@ impl Plugin for VxtEmulator {
                 }
             }
         };
-        self.in_resampler = if (self.sample_rate - ENGINE_RATE).abs() < 0.5 {
+        self.in_resampler = if !self.input_enabled || (self.sample_rate - ENGINE_RATE).abs() < 0.5 {
             None
         } else {
             match InputResampler::new(self.sample_rate, max_block) {
@@ -471,6 +474,7 @@ impl Plugin for VxtEmulator {
             self.relay.push(0, bytes, 3);
         }
         if let Some(a) = self.audio.as_mut() {
+            a.set_transport_playing(context.transport().playing);
             // Taken before the flush and the render of this block; it advances the resampler's
             // stamp state, so it runs once per block.
             let lead = self.resampler.as_mut().map_or(0, |r| r.stamp_lead(a.consumed()));
@@ -483,13 +487,21 @@ impl Plugin for VxtEmulator {
         let samples = buffer.samples();
         let n = samples.min(self.scratch.len());
         let ready = self.audio.as_ref().is_some_and(AudioPort::is_ready);
-        if ready
+        let input_gain = &self.params.input_gain.smoothed;
+        if ready && self.input_enabled
             && let Some(a) = self.audio.as_mut()
             && let [in_l, in_r] = buffer.as_slice()
         {
-            for i in 0..n {
-                let g = gain::to_gain(self.params.input_gain.smoothed.next());
-                self.in_scratch[i] = [in_l[i] * g, in_r[i] * g];
+            if input_gain.is_smoothing() {
+                for i in 0..n {
+                    let g = gain::to_gain(input_gain.next());
+                    self.in_scratch[i] = [in_l[i] * g, in_r[i] * g];
+                }
+            } else {
+                let g = gain::to_gain(input_gain.next());
+                for i in 0..n {
+                    self.in_scratch[i] = [in_l[i] * g, in_r[i] * g];
+                }
             }
             match self.in_resampler.as_mut() {
                 Some(r) => r.push(a, &self.in_scratch[..n]),
@@ -497,12 +509,9 @@ impl Plugin for VxtEmulator {
                     a.push_input_frames(&self.in_scratch[..n]);
                 }
             }
-        } else {
-            // The smoother advances every block, so the level stays in step with the host's
-            // automation while the engine is not taking input.
-            for _ in 0..n {
-                self.params.input_gain.smoothed.next();
-            }
+        } else if n != 0 {
+            // Advance the envelope even while the engine is not taking input.
+            input_gain.next_step(n as u32);
         }
         // Audio output: silence until the engine reports ready.
         match (ready, self.audio.as_mut()) {
@@ -521,10 +530,21 @@ impl Plugin for VxtEmulator {
         // The editor waits for the acknowledgement before it rewrites the patch.
         let fully_muted = self.mute.apply(&mut self.scratch[..n], self.hub.mute_wanted());
         self.hub.set_mute_acknowledged(fully_muted);
-        for frame in &mut self.scratch[..n] {
-            let g = gain::to_gain(self.params.output_gain.smoothed.next());
-            frame[0] *= g;
-            frame[1] *= g;
+        let output_gain = &self.params.output_gain.smoothed;
+        if output_gain.is_smoothing() {
+            for frame in &mut self.scratch[..n] {
+                let g = gain::to_gain(output_gain.next());
+                frame[0] *= g;
+                frame[1] *= g;
+            }
+        } else {
+            let g = gain::to_gain(output_gain.next());
+            if g != 1.0 {
+                for frame in &mut self.scratch[..n] {
+                    frame[0] *= g;
+                    frame[1] *= g;
+                }
+            }
         }
 
         let channels = buffer.as_slice();

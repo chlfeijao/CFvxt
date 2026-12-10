@@ -51,6 +51,7 @@ pub(crate) struct Shared {
     pub hd_enabled: AtomicBool,
     /// Set once the worker is producing audio.
     pub ready: AtomicBool,
+    pub transport_playing: AtomicBool,
     /// Set once the V-Synth's controller CC assignments have left the worker's `SysEx` outbox, so a CC
     /// sent after this reaches the OS after them. Only the V-Synth sets it.
     pub controllers_assigned: AtomicBool,
@@ -62,6 +63,8 @@ pub(crate) struct Shared {
     pub skipped_cycles: AtomicU64,
     /// Nanoseconds the worker has spent running the machine.
     pub busy_nanos: AtomicU64,
+    pub peak_chunk_nanos: AtomicU64,
+    pub deferred_states: AtomicU64,
     /// JIT counters as of the last chunk: steps run in compiled blocks, steps interpreted, blocks compiled.
     pub jit_block_steps: AtomicU64,
     pub jit_fallback_steps: AtomicU64,
@@ -130,11 +133,14 @@ impl Shared {
             framebuffer_enabled: AtomicBool::new(false),
             hd_enabled: AtomicBool::new(false),
             ready: AtomicBool::new(false),
+            transport_playing: AtomicBool::new(false),
             controllers_assigned: AtomicBool::new(false),
             clock_external: AtomicBool::new(false),
             cycles: AtomicU64::new(0),
             skipped_cycles: AtomicU64::new(0),
             busy_nanos: AtomicU64::new(0),
+            peak_chunk_nanos: AtomicU64::new(0),
+            deferred_states: AtomicU64::new(0),
             jit_block_steps: AtomicU64::new(0),
             jit_fallback_steps: AtomicU64::new(0),
             jit_compiled: AtomicU64::new(0),

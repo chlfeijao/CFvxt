@@ -30,7 +30,7 @@ pub enum Buffer {
     Low,
     /// 1024 frames, 23 ms.
     Lowest,
-    /// 256 engine frames, 5.8 ms at the native sample rate.
+    /// 192 engine frames, 4.4 ms at the native sample rate.
     Realtime,
 }
 
@@ -47,7 +47,7 @@ impl Buffer {
             Self::Normal => 4096,
             Self::Low => 2048,
             Self::Lowest => 1024,
-            Self::Realtime => 256,
+            Self::Realtime => 192,
         }
     }
 
@@ -246,6 +246,7 @@ impl VxtEmulator {
     /// then the high one on the next big block, and restart again, in a loop (issue #4).
     pub(crate) fn start_floor(&mut self, max_block: usize) {
         self.largest_block = self.largest_block.min(max_block);
+        self.hub.set_largest_host_block(self.largest_block);
         let block = if self.largest_block == 0 {
             max_block.min(FIRST_BLOCK_GUESS)
         } else {
@@ -259,6 +260,7 @@ impl VxtEmulator {
     fn note_block(&mut self, block: usize) {
         if block > self.largest_block {
             self.largest_block = block;
+            self.hub.set_largest_host_block(block);
             self.hub.set_fill_floor(floor_frames(block, self.sample_rate));
         }
     }
@@ -396,7 +398,7 @@ mod tests {
         plugin.hub.set_buffer(Buffer::Realtime);
         plugin.start_floor(4096);
         plugin.note_block(128);
-        assert_eq!(plugin.hub.fill_frames(), 256);
+        assert_eq!(plugin.hub.fill_frames(), 192);
         assert!(latency_ms(latency_samples(plugin.hub.fill_frames(), ENGINE_RATE, None), ENGINE_RATE) < 10.0);
         plugin.note_block(512);
         assert_eq!(plugin.hub.fill_frames(), 512 + CHUNK_MARGIN);
